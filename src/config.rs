@@ -119,9 +119,9 @@ pub struct Provider {
     ///
     /// It has to be a real executable, not a script that starts one.
     pub program: Option<PathBuf>,
-    /// The default model of tasks, or `None` for the usual one of the program.
+    /// The default model of tasks, or `None` for what the program itself is set to.
     pub model: Option<String>,
-    /// The default reasoning effort of tasks, or `None` for the usual one of the program.
+    /// The default reasoning effort of tasks, or `None` for what the program itself is set to.
     pub effort: Option<String>,
 }
 

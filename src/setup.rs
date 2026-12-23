@@ -21,6 +21,12 @@ const AGENTS: [(&str, &str, AdapterKind); 2] = [
     ("codex", "Codex", AdapterKind::Codex),
 ];
 
+/// Returns the name for people of the agent that `provider` stands for.
+pub fn title(provider: &str) -> &str {
+    let known = AGENTS.iter().find(|(name, ..)| *name == provider);
+    known.map_or(provider, |(_, title, _)| title)
+}
+
 /// The programs that heavy work waits for unless the settings say otherwise.
 const HEAVY_PROGRAMS: [&str; 2] = ["UnrealEditor.exe", "UnrealEditor-Cmd.exe"];
 
@@ -86,10 +92,10 @@ pub fn find_agents(search: Search) -> Vec<Agent> {
 pub struct Choice {
     /// The adapter.
     pub adapter: AdapterKind,
-    /// The model, or `None` for the usual one of the program.
+    /// The model, or `None` for what the program itself is set to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The reasoning effort, or `None` for the usual one of the program.
+    /// The reasoning effort, or `None` for what the program itself is set to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }

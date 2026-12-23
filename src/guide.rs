@@ -27,7 +27,9 @@ pub fn render(home: &Home, state: &State, program: &str) -> String {
         Ok(settings) => {
             for (name, provider) in &settings.providers {
                 let choice = provider.default_choice();
-                line(format!("- Provider `{name}`, default model: {choice}"));
+                line(format!(
+                    "- Provider `{name}`, unless a handoff says otherwise: {choice}"
+                ));
             }
         }
         Err(error) => line(format!("- The settings can't be used: {error}")),

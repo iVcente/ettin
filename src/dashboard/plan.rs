@@ -168,7 +168,7 @@ fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice) {
                 ui.label(weak("Effort").small());
                 ui.label(effort);
             }
-            None => choose_effort(ui, &spec.id, &mut choice.effort),
+            None => choose_effort(ui, &spec.provider, &spec.id, &mut choice.effort),
         }
         if !spec.wanted.is_empty() {
             ui.label(weak("set by the handoff").small());

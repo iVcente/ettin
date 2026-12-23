@@ -118,7 +118,7 @@ impl ModelChoice {
 
 impl fmt::Display for ModelChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.model.as_deref().unwrap_or("usual model"))?;
+        f.write_str(self.model.as_deref().unwrap_or("its own default model"))?;
         match &self.effort {
             Some(effort) => write!(f, ", {effort} effort"),
             None => Ok(()),

@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-/// What to show for a choice that is left to the agent program.
-const USUAL: &str = "usual";
+/// Returns what to show for a choice that is left to the agent program of `provider`.
+fn own_default(provider: &str) -> String {
+    format!("{}'s default", setup::title(provider))
+}
 
 /// An agent on the setup page.
 #[derive(Debug)]
@@ -215,11 +217,16 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
     ui.horizontal(|ui| {
         choose_model(ui, provider, provider, &mut row.choice.model);
         ui.add_space(12.0);
-        choose_effort(ui, provider, &mut row.choice.effort);
+        choose_effort(ui, provider, provider, &mut row.choice.effort);
     });
     ui.add(
         Label::new(
-            weak("The default. A handoff or you can choose differently for a task.").small(),
+            weak(format!(
+                "With \"{}\", ettin names nothing and the program uses its own settings. A handoff or \
+                you can still choose differently for a task.",
+                own_default(provider)
+            ))
+            .small(),
         )
         .wrap(),
     );
@@ -230,30 +237,38 @@ pub(super) fn choose_model(ui: &mut Ui, provider: &str, key: &str, model: &mut O
     // Only the short names of Claude stay valid. For others a person has to type one.
     if provider == "claude" {
         let models = ["fable", "opus", "sonnet", "haiku"];
-        return choose(ui, "Model", key, model, &models);
+        return choose(ui, "Model", provider, key, model, &models);
     }
     let label = ui.label(weak("Model").small());
     let mut text = model.clone().unwrap_or_default();
-    let field = TextEdit::singleline(&mut text).hint_text(USUAL);
-    ui.add(field.desired_width(140.0)).labelled_by(label.id);
+    let field = TextEdit::singleline(&mut text).hint_text(own_default(provider));
+    ui.add(field.desired_width(150.0)).labelled_by(label.id);
     *model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
 }
 
 /// Draws the choice of a reasoning effort. The `key` tells several of them apart.
-pub(super) fn choose_effort(ui: &mut Ui, key: &str, effort: &mut Option<String>) {
+pub(super) fn choose_effort(ui: &mut Ui, provider: &str, key: &str, effort: &mut Option<String>) {
     let efforts = ["low", "medium", "high", "xhigh"];
-    choose(ui, "Effort", key, effort, &efforts);
+    choose(ui, "Effort", provider, key, effort, &efforts);
 }
 
 /// Draws a list called `title` that sets `value` to one of `options`, or to nothing.
-fn choose(ui: &mut Ui, title: &str, key: &str, value: &mut Option<String>, options: &[&str]) {
+fn choose(
+    ui: &mut Ui,
+    title: &str,
+    provider: &str,
+    key: &str,
+    value: &mut Option<String>,
+    options: &[&str],
+) {
+    let own = own_default(provider);
     let label = ui.label(weak(title).small());
-    let shown = value.clone().unwrap_or_else(|| USUAL.to_owned());
+    let shown = value.clone().unwrap_or_else(|| own.clone());
     let list = ComboBox::from_id_salt((title, key))
         .selected_text(shown)
-        .width(110.0)
+        .width(160.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, USUAL);
+            ui.selectable_value(value, None, own);
             for option in options {
                 ui.selectable_value(value, Some((*option).to_owned()), *option);
             }

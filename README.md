@@ -172,7 +172,7 @@ read = ["code"]
 
 Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
 
-**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run, and the settings decide what is chosen at first. The same goes for the effort. The first approval fixes both. ettin can't check whether a model exists, so a wrong name fails when the task starts.
+**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run, and the settings decide what is chosen at first. If nobody chooses one, ettin names none and the agent program uses its own settings, shown as "Claude Code's default" or "Codex's default". The same goes for the effort. The first approval fixes both. ettin can't check whether a model exists, so a wrong name fails when the task starts.
 
 ## How it works
 
