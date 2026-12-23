@@ -5,11 +5,13 @@
 use crate::config::Home;
 use crate::files;
 use crate::model::Attempt;
+use crate::process;
 use crate::report::RunView;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -18,7 +20,7 @@ const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What a client can ask for.
 ///
-/// There is deliberately no request that approves a run. A controller could send it too.
+/// Everyone may send these, except [`Request::Approve`], which only the dashboard can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "request")]
 pub enum Request {
@@ -70,6 +72,15 @@ pub enum Request {
     },
     /// Finish the current attempts and end the scheduler.
     Drain,
+    /// Ask how the scheduler itself is doing.
+    Status,
+    /// Allow a run to start. Refused unless the dashboard sends it.
+    Approve {
+        /// The run.
+        run: String,
+        /// The digest of the plan that the person saw.
+        digest: String,
+    },
 }
 
 /// Why a request failed.
@@ -82,6 +93,8 @@ pub enum ErrorCode {
     NotFound,
     /// The request doesn't fit the current state.
     Conflict,
+    /// This client may not ask for that.
+    Forbidden,
 }
 
 /// The answer to a [`Request`].
@@ -114,6 +127,13 @@ pub enum Reply {
     Attempt {
         /// The attempt.
         attempt: Box<Attempt>,
+    },
+    /// The scheduler is running.
+    Status {
+        /// Its process ID.
+        pid: u32,
+        /// Whether it ends after the current attempts.
+        draining: bool,
     },
     /// The request was carried out.
     Done {
@@ -157,10 +177,12 @@ fn pipe_name(home: &Home) -> io::Result<Name<'static>> {
 
 /// Starts to accept clients in the background and returns the requests they send.
 ///
+/// Approvals are only passed on when they come from a process that runs the program `dashboard`.
+///
 /// # Errors
 ///
 /// Returns an error if the pipe can't be created.
-pub fn listen(home: &Home) -> io::Result<Receiver<Call>> {
+pub fn listen(home: &Home, dashboard: PathBuf) -> io::Result<Receiver<Call>> {
     let listener = ListenerOptions::new()
         .name(pipe_name(home)?)
         .create_sync()?;
@@ -170,9 +192,9 @@ pub fn listen(home: &Home) -> io::Result<Receiver<Call>> {
             match connection {
                 Ok(stream) => {
                     // A client that never sends anything only blocks its own thread.
-                    let sender = sender.clone();
+                    let (sender, dashboard) = (sender.clone(), dashboard.clone());
                     thread::spawn(move || {
-                        if let Err(error) = serve(stream, &sender) {
+                        if let Err(error) = serve(stream, &sender, &dashboard) {
                             tracing::debug!(%error, "A client connection failed.");
                         }
                     });
@@ -185,7 +207,8 @@ pub fn listen(home: &Home) -> io::Result<Receiver<Call>> {
 }
 
 /// Reads one request from `stream`, passes it on and sends the answer back.
-fn serve(stream: Stream, calls: &Sender<Call>) -> io::Result<()> {
+fn serve(stream: Stream, calls: &Sender<Call>, dashboard: &Path) -> io::Result<()> {
+    let trusted = runs_program(&stream, dashboard);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
@@ -193,6 +216,10 @@ fn serve(stream: Stream, calls: &Sender<Call>) -> io::Result<()> {
         .take(MAX_REQUEST_BYTES)
         .read_line(&mut line)?;
     let reply = match serde_json::from_str(&line) {
+        Ok(Request::Approve { .. }) if !trusted => Reply::error(
+            ErrorCode::Forbidden,
+            "only a person can approve a run, in the dashboard",
+        ),
         Ok(request) => {
             let (sender, receiver) = mpsc::channel();
             let gone = |_| io::Error::new(io::ErrorKind::BrokenPipe, "the scheduler is ending");
@@ -210,6 +237,19 @@ fn serve(stream: Stream, calls: &Sender<Call>) -> io::Result<()> {
         ),
     };
     write_line(reader.get_mut(), &reply)
+}
+
+/// Returns true if the process behind `stream` runs `program`. Any doubt counts as no.
+fn runs_program(stream: &Stream, program: &Path) -> bool {
+    let caller = || -> io::Result<PathBuf> {
+        let pid = stream.peer_creds()?.pid();
+        let pid = pid.ok_or_else(|| io::Error::other("the client has no process ID"))?;
+        std::fs::canonicalize(process::program_of(pid)?)
+    };
+    match (caller(), std::fs::canonicalize(program)) {
+        (Ok(caller), Ok(program)) => caller == program,
+        _ => false,
+    }
 }
 
 /// Writes `value` as one line of JSON.
@@ -240,6 +280,9 @@ pub fn call(home: &Home, request: &Request) -> io::Result<Option<Reply>> {
     let mut reader = BufReader::new(stream);
     write_line(reader.get_mut(), request)?;
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        let text = "the scheduler ended before it answered";
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, text));
+    }
     Ok(Some(serde_json::from_str(&line)?))
 }

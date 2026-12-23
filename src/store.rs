@@ -106,6 +106,17 @@ impl Store {
         Ok(records)
     }
 
+    /// Returns a number that changes whenever another connection saved something.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn stamp(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .0
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// Saves everything that differs between `before` and `after`, together with `events`.
     ///
     /// # Errors

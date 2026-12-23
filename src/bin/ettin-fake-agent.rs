@@ -35,6 +35,8 @@ struct Step {
     edit_after: Vec<PathBuf>,
     /// A file to wait for, so a test can decide when the agent goes on.
     wait_for: Option<PathBuf>,
+    /// How many seconds to work.
+    seconds: u64,
     /// Report paid overage, then go on.
     overage: bool,
     /// End at the usage limit.
@@ -103,6 +105,7 @@ fn act(step: &Step) -> Result<(), Box<dyn Error>> {
         Command::new(&program).arg("check").arg(name).output()?;
     }
     write_files(&step.edit_after)?;
+    std::thread::sleep(Duration::from_secs(step.seconds));
     if step.overage {
         print_event(&FakeEvent::Overage {
             resets_at: step.resets_at,

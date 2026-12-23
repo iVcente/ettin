@@ -110,6 +110,12 @@ impl Home {
         Self(path.into())
     }
 
+    /// Returns the usual place, `Ettin` in the local application data of the user.
+    pub fn usual() -> Option<Self> {
+        let data = std::env::var_os("LOCALAPPDATA")?;
+        Some(Self(PathBuf::from(data).join("Ettin")))
+    }
+
     /// Returns the folder itself.
     pub fn path(&self) -> &Path {
         &self.0
@@ -128,6 +134,13 @@ impl Home {
     /// Returns the log file of the scheduler.
     pub fn log(&self) -> PathBuf {
         self.0.join("scheduler.log")
+    }
+
+    /// Returns the program of the dashboard that belongs to the `ettin` executable `program`.
+    ///
+    /// Both are always installed side by side.
+    pub fn dashboard_of(program: &Path) -> PathBuf {
+        program.with_file_name("ettin-ui.exe")
     }
 
     /// Returns the folder of the attempt with `id`.

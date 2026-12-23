@@ -3,7 +3,10 @@
 //! This is the only module with `unsafe` code.
 
 use crate::model::ProcessIdentity;
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
 };
@@ -13,10 +16,11 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-    WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
+use windows::core::PWSTR;
 
 /// The process creation flag that keeps a console program from opening a window.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -86,6 +90,23 @@ pub fn is_alive(identity: ProcessIdentity) -> bool {
             true
         }
     }
+}
+
+/// Returns the program file that the process with ID `pid` is running.
+///
+/// # Errors
+///
+/// Returns an error if the process is gone or Windows doesn't tell.
+pub fn program_of(pid: u32) -> io::Result<PathBuf> {
+    // SAFETY: OpenProcess() takes plain values and returns an owned handle.
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?);
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = u32::try_from(buffer.len()).expect("the buffer is small");
+    let text = PWSTR(buffer.as_mut_ptr());
+    // SAFETY: The handle allows queries, and `length` holds the size of the buffer behind `text`.
+    unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, text, &mut length) }?;
+    let length = usize::try_from(length).expect("the length fits the buffer");
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 /// Ends the process if it is still the same one.

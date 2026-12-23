@@ -2,38 +2,11 @@
 
 mod common;
 
-use common::{Fixture, approve, find, handoff, task, wait_for};
+use common::{Fixture, approve, client, ettin, find, handoff, task, wait_for};
+use ettin::ipc::{self, ErrorCode, Reply, Request};
 use ettin::model::TaskStatus;
 use std::fs;
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Output};
-
-/// Keeps test programs from opening windows.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Returns the `ettin` command for the home folder of `fixture`.
-fn ettin(fixture: &Fixture, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ettin"));
-    command
-        .arg("--home")
-        .arg(fixture.home.path())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW);
-    command
-}
-
-/// Runs a client command and returns its exit code and output.
-fn client(fixture: &Fixture, args: &[&str]) -> (i32, String) {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = ettin(fixture, args).output().unwrap();
-    (
-        status.code().unwrap(),
-        String::from_utf8(stdout).unwrap() + &String::from_utf8(stderr).unwrap(),
-    )
-}
+use std::process::Child;
 
 /// A scheduler process that ends with the test.
 struct Server(Child);
@@ -90,8 +63,26 @@ fn clients_talk_to_the_scheduler() {
     assert_eq!(client(&fixture, &["retry", "night", "a"]).0, 5);
     fs::write(file, "id = 'x'").unwrap();
     assert_eq!(client(&fixture, &["submit", file]).0, 3);
-    // Approval is not a command.
+    // Approval is not a command, and sending the request by hand doesn't help either.
     assert_eq!(client(&fixture, &["approve", "night"]).0, 2);
+    let digest = reply["run"]["digest"].as_str().unwrap().to_owned();
+    let approval = Request::Approve {
+        run: "night".to_owned(),
+        digest,
+    };
+    let answer = ipc::call(&fixture.home, &approval).unwrap().unwrap();
+    assert!(matches!(
+        answer,
+        Reply::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(
+        client(&fixture, &["show", "night"])
+            .1
+            .contains("waiting for approval")
+    );
 
     assert_eq!(client(&fixture, &["drain"]).0, 0);
     assert!(server.0.wait().unwrap().success());

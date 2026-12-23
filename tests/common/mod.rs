@@ -10,13 +10,15 @@ use ettin::model::{Attempt, Task, TaskStatus};
 use ettin::scheduler::Scheduler;
 use jiff::Timestamp;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The longest real time that a simulation may take.
-const PATIENCE: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A home folder with two projects, `alpha` and `beta`, and the providers `claude` and `codex`.
 ///
@@ -154,7 +156,15 @@ pub fn request(scheduler: &mut Scheduler, request: Request) -> Reply {
 /// Approves a run the way the dashboard will.
 pub fn approve(scheduler: &mut Scheduler, run: &str) {
     let digest = scheduler.state().runs[run].digest.clone();
-    scheduler.approve(run, &digest).unwrap().unwrap();
+    let approval = Request::Approve {
+        run: run.to_owned(),
+        digest,
+    };
+    let reply = request(scheduler, approval);
+    assert!(
+        matches!(reply, Reply::Done { .. }),
+        "unexpected reply {reply:?}"
+    );
 }
 
 /// Returns a task of a run.
@@ -178,4 +188,31 @@ pub fn order(scheduler: &Scheduler) -> Vec<String> {
 /// Returns `text` as a time.
 pub fn time(text: &str) -> Timestamp {
     text.parse().unwrap()
+}
+
+/// Keeps test programs from opening windows.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returns the `ettin` command for the home folder of `fixture`.
+pub fn ettin(fixture: &Fixture, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ettin"));
+    command
+        .arg("--home")
+        .arg(fixture.home.path())
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Runs a client command and returns its exit code and output.
+pub fn client(fixture: &Fixture, args: &[&str]) -> (i32, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = ettin(fixture, args).output().unwrap();
+    (
+        status.code().unwrap(),
+        String::from_utf8(stdout).unwrap() + &String::from_utf8(stderr).unwrap(),
+    )
 }

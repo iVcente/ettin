@@ -8,11 +8,13 @@
 //! - [`scheduler`] applies the engine to the real world: storage, processes and files.
 //! - [`host`] is the small process that owns one attempt of one task.
 //! - [`ipc`] carries requests from clients to the scheduler.
+//! - [`dashboard`] is the window for people, and the only place to approve a run.
 
 pub mod adapter;
 pub mod claim;
 pub mod clock;
 pub mod config;
+pub mod dashboard;
 pub mod engine;
 pub mod evidence;
 pub mod files;

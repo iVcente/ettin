@@ -153,9 +153,22 @@ pub fn gaps(
 /// Returns the latest record of every check in the attempt folder.
 fn latest_records(folder: &Path) -> io::Result<BTreeMap<String, CheckRecord>> {
     let mut latest: BTreeMap<String, CheckRecord> = BTreeMap::new();
+    for record in records(folder)? {
+        latest.insert(record.check.clone(), record);
+    }
+    Ok(latest)
+}
+
+/// Returns all check records of the attempt in `folder`, oldest first.
+///
+/// # Errors
+///
+/// Returns an error if a record can't be read.
+pub fn records(folder: &Path) -> io::Result<Vec<CheckRecord>> {
+    let mut records = Vec::new();
     let entries = match fs::read_dir(checks_folder(folder)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(latest),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(records),
         Err(error) => return Err(error),
     };
     for entry in entries {
@@ -163,15 +176,8 @@ fn latest_records(folder: &Path) -> io::Result<BTreeMap<String, CheckRecord>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let Some(record) = files::read_json::<CheckRecord>(&path)? else {
-            continue;
-        };
-        let newer = latest
-            .get(&record.check)
-            .is_none_or(|known| known.started_at < record.started_at);
-        if newer {
-            latest.insert(record.check.clone(), record);
-        }
+        records.extend(files::read_json::<CheckRecord>(&path)?);
     }
-    Ok(latest)
+    records.sort_by_key(|record| record.started_at);
+    Ok(records)
 }

@@ -5,7 +5,6 @@ use ettin::config::Home;
 use ettin::host::ATTEMPT_VARIABLE;
 use ettin::ipc::{self, ErrorCode, Reply, Request};
 use ettin::model::RunControl;
-use ettin::process::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 use ettin::report::{self, RunView};
 use ettin::store::Store;
 use ettin::{evidence, host, scheduler};
@@ -13,12 +12,9 @@ use jiff::Timestamp;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
 
 /// The request failed for a reason without its own code.
 const EXIT_ERROR: u8 = 1;
@@ -30,6 +26,8 @@ const EXIT_NOT_FOUND: u8 = 4;
 const EXIT_CONFLICT: u8 = 5;
 /// The request needs a running scheduler.
 const EXIT_NOT_RUNNING: u8 = 6;
+/// Only the dashboard may ask for this.
+const EXIT_FORBIDDEN: u8 = 8;
 /// The check ran and failed.
 const EXIT_CHECK_FAILED: u8 = 7;
 
@@ -63,6 +61,8 @@ enum Action {
         #[arg(long, default_value = "cli")]
         by: String,
     },
+    /// Tell whether the scheduler is running.
+    Status,
     /// List all runs.
     List,
     /// Show the tasks of a run and what they wait for.
@@ -135,15 +135,8 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         Action::Check { name } => return check(name),
         _ => {}
     }
-    let home = match cli.home {
-        Some(path) => Home::new(path),
-        None => Home::new(
-            PathBuf::from(
-                std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set, use --home")?,
-            )
-            .join("Ettin"),
-        ),
-    };
+    let usual = || Home::usual().ok_or("LOCALAPPDATA is not set, use --home");
+    let home = cli.home.map(Home::new).map_or_else(usual, Ok)?;
     let request = match cli.action {
         Action::Serve => return serve(home),
         Action::Start => return start(&home),
@@ -151,6 +144,7 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
             text: read_input(&file)?,
             by,
         },
+        Action::Status => Request::Status,
         Action::List => Request::List,
         Action::Show { run } => Request::Show { run },
         Action::Report { run } => Request::Report { run },
@@ -180,6 +174,10 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
             code: ErrorCode::Conflict,
             ..
         } => EXIT_CONFLICT,
+        Reply::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        } => EXIT_FORBIDDEN,
         _ => 0,
     })
 }
@@ -221,44 +219,16 @@ fn serve(home: Home) -> Result<u8, Box<dyn Error>> {
     Ok(result.map(|()| 0)?)
 }
 
-/// Starts the scheduler as a background process and waits until it answers.
+/// Starts the scheduler as a background process.
 fn start(home: &Home) -> Result<u8, Box<dyn Error>> {
-    fs::create_dir_all(home.path())?;
-    if ipc::call(home, &Request::List)?.is_some() {
-        println!("The scheduler is already running.");
-        return Ok(0);
-    }
-    // Terminals and agents can end everything they started, so the scheduler has to leave their job.
-    let child = Command::new(std::env::current_exe()?)
-        .arg("--home")
-        .arg(home.path())
-        .arg("serve")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Err(
-                "this terminal doesn't let programs outlive it, run 'ettin serve' in another one"
-                    .into(),
-            );
-        }
-        Err(error) => return Err(error.into()),
+    let started = scheduler::start_background(home, &std::env::current_exe()?)?;
+    let word = if started {
+        "running"
+    } else {
+        "already running"
     };
-    for _ in 0..100 {
-        thread::sleep(Duration::from_millis(100));
-        if ipc::call(home, &Request::List)?.is_some() {
-            println!("The scheduler is running, process {}.", child.id());
-            return Ok(0);
-        }
-        if child.try_wait()?.is_some() {
-            break;
-        }
-    }
-    Err(format!("the scheduler did not start, see {}", home.log().display()).into())
+    println!("The scheduler is {word}.");
+    Ok(0)
 }
 
 /// Runs a check of the attempt that this process belongs to.
@@ -294,6 +264,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Box<dyn Error>> {
         Reply::Report { text } => print!("{text}"),
         Reply::Attempt { attempt } => println!("{}", serde_json::to_string_pretty(attempt)?),
         Reply::Done { message } => println!("{message}"),
+        Reply::Status { pid, .. } => println!("The scheduler is running, process {pid}."),
         Reply::Error { message, .. } => eprintln!("error: {message}"),
     }
     Ok(())

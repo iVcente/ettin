@@ -6,8 +6,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
@@ -90,6 +90,33 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Returns the last lines of the text file at `path`, without secrets and at most `limit` bytes long.
+///
+/// A missing file counts as empty, since most output files appear late.
+///
+/// # Errors
+///
+/// Returns an error if the file exists but can't be read.
+pub fn tail(path: &Path, limit: u64) -> io::Result<String> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    let skipped = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A cut first line could hide the start of a secret from the patterns.
+    let whole = match text.split_once('\n') {
+        Some((_, rest)) if skipped > 0 => rest,
+        None if skipped > 0 => "",
+        _ => &text,
+    };
+    Ok(redact(whole))
 }
 
 /// Returns a digest of the files in `workspace` that changes whenever one is added, removed or edited.

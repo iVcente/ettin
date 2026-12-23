@@ -341,7 +341,6 @@ pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
                 workspaces: task.spec.workspaces.clone(),
                 machine: task.spec.machine,
                 reserved_at: now,
-                stop: None,
                 phase: Phase::Reserved,
             };
             let id = attempt.id();
@@ -364,14 +363,16 @@ pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
 /// Records that `host` owns the attempt with `id`.
 pub fn mark_running(state: &mut State, id: &str, host: ProcessIdentity) {
     if let Some(attempt) = state.attempts.get_mut(id) {
-        attempt.phase = Phase::Running { host };
+        attempt.phase = Phase::Running { host, stop: None };
     }
 }
 
 /// Records why the worker of the attempt with `id` is about to be ended.
 pub fn mark_stopping(state: &mut State, id: &str, reason: StopReason) {
-    if let Some(attempt) = state.attempts.get_mut(id) {
-        attempt.stop = Some(reason);
+    if let Some(attempt) = state.attempts.get_mut(id)
+        && let Phase::Running { stop, .. } = &mut attempt.phase
+    {
+        *stop = Some(reason);
     }
 }
 

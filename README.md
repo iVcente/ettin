@@ -6,14 +6,27 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-Milestone 1: the scheduler and the command line, proven with simulated agents. There is no dashboard yet and **no adapter for a real agent**, so Ettin can't spend anything.
+Milestones 1 and 2: the scheduler, the command line and the dashboard, proven with simulated agents. There is **no adapter for a real agent** yet, so Ettin can't spend anything.
 
-Only a person may approve a run, and that will happen in the dashboard (milestone 2). Until then, only the tests can approve. Any program under your Windows account could still edit the database, so this prevents accidents, not attacks.
+## Try it
+
+```
+powershell -ExecutionPolicy RemoteSigned -File scripts/demo.ps1
+```
+
+This opens the dashboard with two simulated runs that wait for approval. Everything stays in `target/demo`. Press "Stop after current work" before you close the window, or the demo scheduler keeps running.
+
+## Dashboard
+
+`ettin-ui.exe` shows the runs, what each task is waiting for, its attempts, checks and output, and the morning report. It can start the scheduler, approve, pause, resume, retry and stop. Closing it changes nothing for the scheduler.
+
+**Only the dashboard can approve a run.** The scheduler checks which program sends the approval and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
 
 ## Commands
 
 ```
 ettin start                    # start the scheduler in the background
+ettin status
 ettin submit handoff.toml      # add a handoff, which then waits for approval
 ettin list
 ettin show <run>               # tasks, and what each one is waiting for
@@ -38,6 +51,7 @@ ettin drain                    # finish current attempts, then end the scheduler
 | 5 | Doesn't fit the current state |
 | 6 | The scheduler isn't running |
 | 7 | A check ran and failed |
+| 8 | Only the dashboard may do this |
 
 ## Files
 
@@ -103,6 +117,7 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | `adapter` | What differs between providers |
 | `handoff`, `config` | What people and controllers write |
 | `ipc`, `report`, `main` | Clients |
+| `dashboard` | The window. It reads the database and sends requests like any other client |
 
 - **No duplicate writer.** The reservation is saved before a host starts. The host must create a claim file before it starts the agent, and the scheduler must create the same file before it gives up on a host. Only one can succeed.
 - **Locks can't go stale.** There is no lock table. An attempt that isn't finished holds its workspaces, its provider and its share of the machine.
@@ -114,6 +129,8 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 cargo test
 cargo test morning_report -- --nocapture    # read a simulated report
 ```
+
+Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboard tests.
 
 ## Before real agents
 

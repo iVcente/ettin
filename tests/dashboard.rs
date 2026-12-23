@@ -1,0 +1,230 @@
+//! The dashboard, clicked through without a window, next to the real command line.
+//!
+//! Set `ETTIN_SCREENSHOTS` to a folder to keep pictures of what the tests see.
+
+mod common;
+
+use common::{Fixture, PATIENCE, client, handoff, submit, task};
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use ettin::dashboard::Dashboard;
+use ettin::ipc;
+use ettin::model::State;
+use ettin::store::Store;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Runs the scheduler of `fixture` on a thread until it is drained.
+///
+/// The pipe trusts this test program in place of the dashboard, since the window runs inside it.
+fn serve(fixture: &Fixture) -> JoinHandle<()> {
+    let mut scheduler = fixture.open();
+    let calls = ipc::listen(&fixture.home, std::env::current_exe().unwrap()).unwrap();
+    thread::spawn(move || scheduler.run(&calls).unwrap())
+}
+
+/// Opens the dashboard of `fixture`.
+fn open(fixture: &Fixture) -> Harness<'static, Dashboard> {
+    let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_ettin"));
+    let size = egui::vec2(1280.0, 760.0);
+    let builder = Harness::builder().with_size(size).wgpu();
+    builder.build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, program, clock))
+}
+
+/// Draws the window again and again until `text` is part of it.
+fn wait_for_text(harness: &mut Harness<'_, Dashboard>, text: &str) {
+    let started = Instant::now();
+    while harness.query_all_by_label_contains(text).next().is_none() {
+        assert!(started.elapsed() < PATIENCE, "'{text}' never appeared");
+        thread::sleep(Duration::from_millis(20));
+        harness.step();
+    }
+    harness.run_steps(2);
+}
+
+/// Clicks the first element that is called exactly `label`.
+fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
+    wait_for_text(harness, label);
+    harness.query_all_by_label(label).next().unwrap().click();
+    harness.run_steps(3);
+}
+
+/// Saves a picture if a folder for them is set.
+fn picture(harness: &mut Harness<'_, Dashboard>, name: &str) {
+    if let Some(folder) = std::env::var_os("ETTIN_SCREENSHOTS") {
+        let image = harness.render().unwrap();
+        image
+            .save(Path::new(&folder).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+/// Reads the saved state, as any other program could.
+fn saved(fixture: &Fixture) -> State {
+    Store::open_read_only(&fixture.home.database())
+        .unwrap()
+        .load()
+        .unwrap()
+}
+
+/// Checks one run that is submitted by command, approved in the window and controlled from both.
+#[test]
+fn both_clients_share_a_run() {
+    let fixture = Fixture::new();
+    let gate = fixture.path("alpha", "gate");
+    let slow = format!(
+        "[[attempt]]\ncheck = ['build']\nwait_for = '{}'",
+        gate.display()
+    );
+    let tasks = task(
+        "build",
+        "claude",
+        "write = ['code']\nchecks = ['build']\nmachine = 'heavy'\ncriteria = ['loads-old-files']",
+        &slow,
+    ) + &task(
+        "review",
+        "codex",
+        "depends_on = ['build']\nreviews = 'build'\nread = ['code']",
+        "",
+    );
+    let file = fixture.path("alpha", "handoff.toml");
+    fs::write(&file, handoff("night", "alpha", &tasks)).unwrap();
+    let file = file.to_str().unwrap();
+    let server = serve(&fixture);
+    assert!(
+        client(&fixture, &["submit", file, "--by", "codex"])
+            .1
+            .starts_with("Submitted")
+    );
+    assert!(
+        client(&fixture, &["submit", file, "--by", "codex"])
+            .1
+            .starts_with("Already submitted")
+    );
+
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Scheduler is running");
+    wait_for_text(&mut window, "waiting for approval");
+    assert_eq!(saved(&fixture).runs.len(), 1);
+
+    // Looking at the plan and closing it again must not approve anything.
+    click(&mut window, "Review and approve");
+    wait_for_text(&mut window, "May edit");
+    picture(&mut window, "approval");
+    click(&mut window, "Cancel");
+    assert!(
+        saved(&fixture).attempts.is_empty() && saved(&fixture).runs["night"].approved_at.is_none()
+    );
+    click(&mut window, "Review and approve");
+    click(&mut window, "Approve and start");
+    wait_for_text(&mut window, "Run 'night' is approved.");
+    wait_for_text(&mut window, "working on night/build/1");
+
+    // The work goes on without the window, and a new one finds it again.
+    drop(window);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "working on night/build/1");
+    click(&mut window, "build");
+    wait_for_text(&mut window, "build passed");
+    picture(&mut window, "running");
+
+    // A pause from the command line shows up here, and this window can end it.
+    assert_eq!(client(&fixture, &["pause", "night"]).0, 0);
+    wait_for_text(&mut window, "the run is paused");
+    fs::write(gate, "").unwrap();
+    wait_for_text(&mut window, "1 of 2 done");
+    assert_eq!(
+        saved(&fixture).runs["night"]
+            .task("review")
+            .unwrap()
+            .attempts,
+        0
+    );
+    click(&mut window, "Resume");
+    wait_for_text(&mut window, "2 of 2 done");
+    assert!(
+        client(&fixture, &["report", "night"])
+            .1
+            .contains("2 of 2 tasks done")
+    );
+
+    click(&mut window, "Report");
+    wait_for_text(&mut window, "2 of 2 tasks done");
+    click(&mut window, "Stop after current work");
+    server.join().unwrap();
+    wait_for_text(&mut window, "Scheduler is off");
+}
+
+/// Checks that failures explain themselves and can be retried, and that providers can be resumed.
+#[test]
+fn problems_are_visible() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let finding = "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\nsummary = 'Two licenses would work.'\nfindings = [{ severity = 'minor', kind = 'technical', description = 'A typo is left in the header.' }]\n[[attempt]]";
+    let tasks = task("choose", "claude", "", finding)
+        + &task(
+            "import",
+            "codex",
+            "write = ['code']\nchecks = ['build']",
+            "[[attempt]]\ncheck = ['build']\nedit_after = ['asset.bin']",
+        )
+        + &task(
+            "apply",
+            "claude",
+            "depends_on = ['choose']",
+            "[[attempt]]\nsigned_out = true\n[[attempt]]",
+        )
+        + &task("polish", "codex", "", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    submit(
+        &mut scheduler,
+        &handoff("next", "beta", &task("a", "claude", "", "")),
+    );
+    fixture.finish(&mut scheduler);
+    drop(scheduler);
+
+    // Everything can be read while no scheduler is running, but not changed.
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Scheduler is off");
+    click(&mut window, "night");
+    click(&mut window, "import");
+    wait_for_text(&mut window, "Files changed after the last check 'build'.");
+    picture(&mut window, "problem");
+    click(&mut window, "Retry this task");
+    assert_eq!(
+        saved(&fixture).runs["night"]
+            .task("import")
+            .unwrap()
+            .retries,
+        0
+    );
+
+    let server = serve(&fixture);
+    wait_for_text(&mut window, "Scheduler is running");
+    click(&mut window, "choose");
+    wait_for_text(&mut window, "Minor: A typo is left in the header.");
+    click(&mut window, "Retry this task");
+    wait_for_text(&mut window, "claude needs attention");
+    picture(&mut window, "halted");
+    click(&mut window, "Resume claude");
+    wait_for_text(&mut window, "3 of 4 done");
+    click(&mut window, "Report");
+    wait_for_text(&mut window, "3 of 4 tasks done");
+    picture(&mut window, "report");
+    click(&mut window, "Stop after current work");
+    server.join().unwrap();
+}
+
+/// Checks the first start, before anything exists.
+#[test]
+fn empty_installation() {
+    let fixture = Fixture::new();
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Scheduler is off");
+    wait_for_text(&mut window, "No runs yet");
+    picture(&mut window, "empty");
+}

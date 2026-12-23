@@ -207,6 +207,8 @@ pub enum Phase {
     Running {
         /// The host process.
         host: ProcessIdentity,
+        /// Set before the scheduler ends the worker, so the reason survives a crash.
+        stop: Option<StopReason>,
     },
     /// It ended and was judged.
     Finished {
@@ -248,8 +250,6 @@ pub struct Attempt {
     pub machine: Machine,
     /// When it was reserved.
     pub reserved_at: Timestamp,
-    /// Set before the scheduler ends the worker, so the reason survives a crash.
-    pub stop: Option<StopReason>,
     /// How far it has come.
     pub phase: Phase,
 }

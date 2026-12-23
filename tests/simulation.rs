@@ -73,12 +73,17 @@ fn submission_never_starts_work() {
             ..
         }
     ));
-    assert!(
-        scheduler
-            .approve("night", "another digest")
-            .unwrap()
-            .is_err()
-    );
+    let outdated = Request::Approve {
+        run: "night".to_owned(),
+        digest: "another digest".to_owned(),
+    };
+    assert!(matches!(
+        request(&mut scheduler, outdated),
+        Reply::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
     fixture.finish(&mut scheduler);
     assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 0));
 

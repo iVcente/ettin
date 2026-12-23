@@ -24,13 +24,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a host process may take to claim its attempt.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a new background process may take to answer.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often running attempts are looked at.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -150,22 +154,6 @@ impl Scheduler {
         Ok(result)
     }
 
-    /// Records that a person approved the plan of `run` with `digest`.
-    ///
-    /// No client request reaches this function yet. The dashboard will be the only way to it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the change can't be saved. The inner error means that it was refused.
-    pub fn approve(
-        &mut self,
-        run: &str,
-        digest: &str,
-    ) -> Result<Result<(), EngineError>, StoreError> {
-        let now = self.clock.now();
-        self.commit(|state| engine::approve(state, run, digest, now))
-    }
-
     /// Does everything that is due now.
     ///
     /// # Errors
@@ -193,7 +181,7 @@ impl Scheduler {
         for attempt in open {
             match attempt.phase {
                 Phase::Reserved => self.observe_reserved(&attempt)?,
-                Phase::Running { host } => self.observe_running(&attempt, host)?,
+                Phase::Running { host, stop } => self.observe_running(&attempt, host, stop)?,
                 Phase::Finished { .. } => {}
             }
         }
@@ -219,7 +207,7 @@ impl Scheduler {
             Ok(Some(Claim::Host(host))) => {
                 self.launched.remove(&id);
                 self.commit(|state| engine::mark_running(state, &id, host))?;
-                self.observe_running(attempt, host)
+                self.observe_running(attempt, host, None)
             }
             Ok(Some(Claim::Withdrawn)) => {
                 self.launched.remove(&id);
@@ -240,14 +228,15 @@ impl Scheduler {
         &mut self,
         attempt: &Attempt,
         host: ProcessIdentity,
+        stop: Option<StopReason>,
     ) -> Result<(), StoreError> {
         let id = attempt.id();
         if !process::is_alive(host) {
             return self.judge(&id);
         }
         let limit = attempt.reserved_at + minutes(self.settings.limits.attempt_minutes);
-        let reason = if attempt.stop.is_some() {
-            attempt.stop
+        let reason = if stop.is_some() {
+            stop
         } else if self.find_overage(attempt) {
             Some(StopReason::PaidOverage)
         } else if self.clock.now() >= limit {
@@ -299,7 +288,11 @@ impl Scheduler {
         };
         let folder = self.home.attempt(id);
         let session = self.read_session(&attempt);
-        let ending = match (attempt.stop, session.ending) {
+        let stop = match attempt.phase {
+            Phase::Running { stop, .. } => stop,
+            Phase::Reserved | Phase::Finished { .. } => None,
+        };
+        let ending = match (stop, session.ending) {
             (Some(StopReason::PaidOverage), _) => Ending::Quota {
                 resets_at: session.overage.flatten(),
             },
@@ -320,7 +313,7 @@ impl Scheduler {
             tracing::warn!(attempt = id, %error, "Could not write a result file.");
         }
         // A session can finish before anyone notices that it cost extra. The next one must wait.
-        let overage = session.overage.filter(|_| attempt.stop.is_none());
+        let overage = session.overage.filter(|_| stop.is_none());
         self.finish(id, ending, gaps)?;
         if let Some(resets_at) = overage {
             let (limits, now) = (self.settings.limits.clone(), self.clock.now());
@@ -531,6 +524,20 @@ impl Scheduler {
                     message,
                 )
             }
+            // The pipe only lets the dashboard through with this one.
+            Request::Approve { run, digest } => {
+                let message = format!("Run '{run}' is approved.");
+                (
+                    self.commit(|state| engine::approve(state, &run, &digest, now))?,
+                    message,
+                )
+            }
+            Request::Status => {
+                return Ok(Reply::Status {
+                    pid: std::process::id(),
+                    draining: self.draining,
+                });
+            }
             Request::Drain => {
                 self.draining = true;
                 (
@@ -626,12 +633,58 @@ impl Scheduler {
 ///
 /// Returns an error if the scheduler can't start or a change can't be saved.
 pub fn serve(home: Home, program: PathBuf) -> Result<(), SchedulerError> {
+    let dashboard = Home::dashboard_of(&program);
     let mut scheduler = Scheduler::open(home.clone(), Clock::System, program)?;
-    let calls = ipc::listen(&home)?;
+    let calls = ipc::listen(&home, dashboard)?;
     tracing::info!("The scheduler started.");
     scheduler.run(&calls)?;
     tracing::info!("The scheduler ended.");
     Ok(())
+}
+
+/// Starts the scheduler of `home` as a background process and waits until it answers.
+///
+/// Returns false if one was running already.
+///
+/// # Errors
+///
+/// Returns an error if the process can't be started or doesn't answer in time.
+pub fn start_background(home: &Home, program: &Path) -> io::Result<bool> {
+    fs::create_dir_all(home.path())?;
+    if ipc::call(home, &Request::Status)?.is_some() {
+        return Ok(false);
+    }
+    // Terminals and agents can end everything they started, so the scheduler has to leave their job.
+    let child = Command::new(program)
+        .arg("--home")
+        .arg(home.path())
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(process::CREATE_NO_WINDOW | process::CREATE_BREAKAWAY_FROM_JOB)
+        .spawn();
+    let mut child = child.map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => io::Error::other(
+            "this terminal doesn't let programs outlive it, run 'ettin serve' in another one",
+        ),
+        _ => error,
+    })?;
+    let started = Instant::now();
+    while started.elapsed() < START_TIMEOUT {
+        thread::sleep(Duration::from_millis(100));
+        if ipc::call(home, &Request::Status)?.is_some() {
+            return Ok(true);
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+    }
+    let log = home.log();
+    Err(io::Error::other(format!(
+        "the scheduler did not start, see {}",
+        log.display()
+    )))
 }
 
 /// Returns `ending` without secrets.
