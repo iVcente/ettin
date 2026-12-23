@@ -32,7 +32,9 @@ fn open(fixture: &Fixture) -> Harness<'static, Dashboard> {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_ettin"));
     let size = egui::vec2(1280.0, 760.0);
     let builder = Harness::builder().with_size(size).wgpu();
-    builder.build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, program, clock))
+    builder.build_eframe(move |creation| {
+        Dashboard::new(&creation.egui_ctx, home, program, None, clock)
+    })
 }
 
 /// Draws the window again and again until `text` is part of it.

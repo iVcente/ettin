@@ -11,6 +11,7 @@ use crate::ipc::{self, Reply, Request};
 use crate::model::State;
 use crate::scheduler;
 use crate::store::{Store, StoreError};
+use crate::update::{Installation, Package, UpdateError, Version};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -30,6 +31,8 @@ pub enum Command {
     Send(Request),
     /// Start the scheduler in the background.
     StartScheduler,
+    /// Look for a new version and install it.
+    CheckForUpdate,
     /// Watch the files of an attempt, or none.
     Watch(Option<Watched>),
 }
@@ -57,6 +60,26 @@ pub enum Connection {
     Draining,
 }
 
+/// How far the update to a new version is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateStage {
+    /// These programs were not installed, so they are never replaced.
+    #[default]
+    Unavailable,
+    /// The latest release is being looked up and downloaded.
+    Checking,
+    /// There is no newer version.
+    Latest,
+    /// The new version waits until no agent is running.
+    Waiting(Version),
+    /// The programs are being replaced.
+    Installing(Version),
+    /// The new version is open in its own window, so this one can close.
+    Installed(Version),
+    /// It didn't work, for the given reason.
+    Failed(String),
+}
+
 /// The files of an attempt that are worth showing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttemptFiles {
@@ -75,6 +98,8 @@ pub enum Update {
     State(Box<State>),
     /// The scheduler came, went or began to drain.
     Connection(Connection),
+    /// The update got further.
+    Stage(UpdateStage),
     /// The watched files changed.
     Files(AttemptFiles),
     /// A command was carried out.
@@ -95,13 +120,24 @@ pub struct Backend {
 impl Backend {
     /// Starts the thread for `home`. The `program` is the ettin executable that can be started.
     ///
-    /// `wake` is called after every update, so the window can draw it.
-    pub fn start(home: Home, program: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
+    /// The programs of the `installation` are kept up to date, if there is one. `wake` is called
+    /// after every update, so the window can draw it.
+    pub fn start(
+        home: Home,
+        program: PathBuf,
+        installation: Option<Installation>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let mut worker = Worker {
             home,
             program,
+            installation,
+            download: None,
+            package: None,
+            restart: false,
+            busy: false,
             store: None,
             stamp: None,
             connection: Connection::Unknown,
@@ -122,6 +158,16 @@ struct Worker {
     home: Home,
     /// The ettin executable.
     program: PathBuf,
+    /// The installed programs, if these belong to them.
+    installation: Option<Installation>,
+    /// Where the result of a running download arrives.
+    download: Option<Receiver<Result<Option<Package>, UpdateError>>>,
+    /// The new version that waits to be installed.
+    package: Option<Package>,
+    /// Whether the scheduler was stopped for an update and has to be started again.
+    restart: bool,
+    /// Whether an attempt is open.
+    busy: bool,
     /// The database, once it exists.
     store: Option<Store>,
     /// The stamp of the state that was sent last.
@@ -143,8 +189,12 @@ struct Worker {
 impl Worker {
     /// Works until the window is gone.
     fn run(&mut self, commands: &Receiver<Command>) {
+        self.check_for_update();
         loop {
             let result = self.refresh();
+            if result.is_ok() {
+                self.advance_update();
+            }
             let problem = result.err().map(|error| error.to_string());
             if problem != self.problem {
                 if let Some(text) = &problem {
@@ -215,10 +265,85 @@ impl Worker {
         let stamp = store.stamp()?;
         if self.stamp != Some(stamp) {
             let state = store.load()?;
+            self.busy = state.open_attempts().next().is_some();
             self.stamp = Some(stamp);
             self.send(Update::State(Box::new(state)));
         }
         Ok(())
+    }
+
+    /// Starts to look for a new version, unless that is already going on.
+    fn check_for_update(&mut self) {
+        let Some(installation) = self.installation.clone() else {
+            return;
+        };
+        if self.download.is_some() || self.package.is_some() {
+            return;
+        }
+        self.send(Update::Stage(UpdateStage::Checking));
+        let (sender, receiver) = mpsc::channel();
+        self.download = Some(receiver);
+        thread::spawn(move || {
+            // If the window is gone, nobody needs the result.
+            let _ = sender.send(installation.download(Version::own()));
+        });
+    }
+
+    /// Takes the next step of an update, if it is time for one.
+    fn advance_update(&mut self) {
+        if let Some(result) = self
+            .download
+            .as_ref()
+            .and_then(|found| found.try_recv().ok())
+        {
+            self.download = None;
+            let stage = match result {
+                Ok(Some(package)) => {
+                    let version = package.version;
+                    self.package = Some(package);
+                    UpdateStage::Waiting(version)
+                }
+                Ok(None) => UpdateStage::Latest,
+                Err(error) => UpdateStage::Failed(error.to_string()),
+            };
+            self.send(Update::Stage(stage));
+        }
+        if self.package.is_none() || self.busy {
+            return;
+        }
+        match self.connection {
+            Connection::Unknown | Connection::Draining => {}
+            Connection::Running => match ipc::call(&self.home, &Request::Drain) {
+                Ok(_) => self.restart = true,
+                Err(error) => self.send(Update::Failure(error.to_string())),
+            },
+            Connection::Off => self.install_update(),
+        }
+    }
+
+    /// Installs the new version while no scheduler is running, and brings the scheduler back.
+    fn install_update(&mut self) {
+        let Some((installation, package)) = self.installation.clone().zip(self.package.take())
+        else {
+            return;
+        };
+        let version = package.version;
+        self.send(Update::Stage(UpdateStage::Installing(version)));
+        // An open database could not be replaced if the old version has to come back.
+        self.store = None;
+        self.stamp = None;
+        let result = installation
+            .install(&package)
+            .and_then(|()| installation.open_dashboard());
+        if std::mem::take(&mut self.restart)
+            && let Err(error) = scheduler::start_background(&self.home, &self.program)
+        {
+            self.send(Update::Failure(error.to_string()));
+        }
+        self.send(Update::Stage(match result {
+            Ok(()) => UpdateStage::Installed(version),
+            Err(error) => UpdateStage::Failed(error.to_string()),
+        }));
     }
 
     /// Sends the watched files if they changed.
@@ -249,6 +374,10 @@ impl Worker {
         let update = match command {
             Command::Watch(attempt) => {
                 self.watched = attempt;
+                return;
+            }
+            Command::CheckForUpdate => {
+                self.check_for_update();
                 return;
             }
             Command::StartScheduler => {

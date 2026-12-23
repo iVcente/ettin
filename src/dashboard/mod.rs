@@ -15,7 +15,8 @@ use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
 use crate::report;
-use backend::{AttemptFiles, Update, Watched};
+use crate::update::{Installation, Version};
+use backend::{AttemptFiles, Update, UpdateStage, Watched};
 use egui::{Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
@@ -51,6 +52,8 @@ pub struct Dashboard {
     state: State,
     /// Whether the scheduler is running.
     connection: Connection,
+    /// How far an update is.
+    stage: UpdateStage,
     /// The files of the selected attempt.
     files: AttemptFiles,
     /// Only runs of this project are listed, if set.
@@ -73,14 +76,23 @@ pub struct Dashboard {
 
 impl Dashboard {
     /// Creates the dashboard of `home` inside `context`. The `program` is the ettin executable.
-    pub fn new(context: &egui::Context, home: Home, program: PathBuf, clock: Clock) -> Self {
+    ///
+    /// The programs of the `installation` are kept up to date, if there is one.
+    pub fn new(
+        context: &egui::Context,
+        home: Home,
+        program: PathBuf,
+        installation: Option<Installation>,
+        clock: Clock,
+    ) -> Self {
         theme::install(context);
         let waker = context.clone();
         Self {
-            backend: Backend::start(home, program, move || waker.request_repaint()),
+            backend: Backend::start(home, program, installation, move || waker.request_repaint()),
             clock,
             state: State::default(),
             connection: Connection::Unknown,
+            stage: UpdateStage::default(),
             files: AttemptFiles::default(),
             project: None,
             run: None,
@@ -109,6 +121,7 @@ impl Dashboard {
             match update {
                 Update::State(state) => self.state = *state,
                 Update::Connection(connection) => self.connection = connection,
+                Update::Stage(stage) => self.stage = stage,
                 Update::Files(files) => self.files = files,
                 Update::Success(text) => {
                     self.notice = Some(Notice {
@@ -182,6 +195,9 @@ impl Dashboard {
     /// Draws the whole window.
     pub fn show(&mut self, ui: &mut Ui) {
         self.receive();
+        if matches!(self.stage, UpdateStage::Installed(_)) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let now = self.clock.now();
         Panel::top("status")
             .frame(theme::panel())
@@ -244,6 +260,7 @@ impl Dashboard {
     fn show_status(&mut self, ui: &mut Ui, now: Timestamp) {
         ui.horizontal(|ui| {
             ui.heading("ettin");
+            ui.label(weak(Version::own().to_string()));
             ui.add_space(8.0);
             let (color, text) = match self.connection {
                 Connection::Unknown => (theme::WEAK, "Looking for the scheduler"),
@@ -271,6 +288,9 @@ impl Dashboard {
                 Connection::Unknown | Connection::Draining => {}
             });
         });
+        if self.stage != UpdateStage::Unavailable {
+            ui.horizontal(|ui| self.show_update(ui));
+        }
         let mut names: Vec<String> = self.state.providers.keys().cloned().collect();
         let tasks = self.state.runs.values().flat_map(|run| &run.tasks);
         names.extend(tasks.map(|task| task.spec.provider.clone()));
@@ -281,6 +301,34 @@ impl Dashboard {
                 self.show_provider(ui, &name, now);
             }
         });
+    }
+
+    /// Draws how far an update is and the button that looks for one.
+    fn show_update(&mut self, ui: &mut Ui) {
+        let (idle, text) = match &self.stage {
+            UpdateStage::Unavailable => return,
+            UpdateStage::Checking => (false, weak("Looking for a new version")),
+            UpdateStage::Latest => (true, weak("This is the latest version")),
+            UpdateStage::Waiting(version) => (
+                false,
+                weak(format!(
+                    "Version {version} is ready and gets installed once no agent is running"
+                )),
+            ),
+            UpdateStage::Installing(version) => (false, weak(format!("Installing {version}"))),
+            UpdateStage::Installed(version) => {
+                (false, weak(format!("Version {version} is installed")))
+            }
+            UpdateStage::Failed(reason) => (
+                true,
+                RichText::new(format!("No update: {reason}")).color(theme::WARNING),
+            ),
+        };
+        let button = ui.add_enabled(idle, Button::new("Check for updates").small());
+        if button.clicked() {
+            self.command(Command::CheckForUpdate);
+        }
+        ui.add(Label::new(text).truncate());
     }
 
     /// Draws what the provider called `name` is doing.

@@ -8,6 +8,15 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code has fixed a one-line bug and Codex has reviewed the fix. **Edits by Codex, reviews that send work back and usage limits are only proven with simulated agents.**
 
+## Install
+
+1. Download `ettin-<version>-win-x64.zip` from the [latest release](https://github.com/iVcente/ettin/releases/latest).
+2. Unpack it into `%LOCALAPPDATA%\ettin\app`.
+3. Write `config.toml` and a project, see [Files](#files).
+4. Open `ettin-ui.exe`.
+
+**Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the package against the checksum that GitHub publishes, replaces both programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
+
 ## Try it
 
 ```
@@ -54,7 +63,21 @@ ettin drain                    # finish current attempts, then end the scheduler
 
 ## Files
 
-`config.toml` in the home folder lists the providers. The adapters are `claude`, `codex` and `fake`.
+Everything is in the home folder:
+
+```
+%LOCALAPPDATA%\ettin\
+  app\                    the programs, replaced by updates
+  config.toml             providers and limits
+  ettin.db, ettin.log     the history and the log of the scheduler
+  projects\<project>\
+    project.toml          what handoffs may use
+    runs\<run>\           the handoff, its documents, the report and every attempt
+```
+
+It is outside of your projects on purpose. An agent that edits a project could otherwise change its own checks.
+
+`config.toml` lists the providers. The adapters are `claude`, `codex` and `fake`.
 
 ```toml
 [providers.claude]
@@ -74,13 +97,16 @@ stall_minutes = 30           # no output and no processor use for this long ends
 heavy_programs = ["UnrealEditor.exe", "UnrealEditor-Cmd.exe"] # heavy and quiet tasks wait while one runs
 ```
 
-`projects/<id>.toml` lists what handoffs may use. A handoff can only name these things, never define them.
+`projects/<id>/project.toml` lists what handoffs may use. A handoff can only name these things, never define them.
 
 ```toml
 ignore = ["Binaries", "Intermediate", "Saved"]
 
 [workspaces]
 code = 'C:\Projects\Example'
+
+[documents]                  # optional, files or folders that agents may get copies of
+planning = 'C:\Users\You\Documents\Example'
 
 [checks.build]
 program = 'C:\Tools\build.exe'
@@ -95,6 +121,7 @@ id = "example-001"
 project = "example"
 title = "Fix the loader"
 window_hours = 10            # optional, counted from the approval
+documents = ["planning/loader.md"] # optional, copied into the run and readable by every task
 
 [[task]]
 id = "fix"
@@ -114,7 +141,7 @@ reviews = "fix"              # blocking technical findings reopen the task once
 read = ["code"]
 ```
 
-Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
+Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
 
 ## How it works
 
@@ -128,6 +155,7 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | `adapter` | What differs between providers |
 | `tools` | The tool server that lets an agent ask for the checks of its task |
 | `handoff`, `config` | What people and controllers write |
+| `update` | Downloads, checks and installs new versions |
 | `ipc`, `report`, `main` | Clients |
 | `dashboard` | The window. It reads the database and sends requests like any other client |
 
@@ -160,8 +188,15 @@ cargo test morning_report -- --nocapture    # read a simulated report
 
 Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboard tests.
 
+## Release
+
+1. Raise the version in `Cargo.toml` and commit it.
+2. Run `scripts/package.ps1`. It builds `dist\ettin-<version>-win-x64.zip`.
+3. Create a GitHub release with the tag `v<version>` and attach the package under exactly that name.
+
 ## Known gaps
 
+- Releases aren't signed. The checksum shows that a download is complete, but someone who controls the GitHub account could publish any program.
 - Checks run without a sandbox, and a build or a test runs code that the agent just wrote. Only a check that runs no project code avoids that.
 - Codex needs a Windows version with its `mxc` sandbox. The other kinds need an administrator or protect less.
 - Ending an attempt ends every process it started, except one that asks Windows to leave the job, like Unreal's shared Zen server. An agent with a shell could start such a process too. It stays inside the agent's sandbox.

@@ -10,6 +10,7 @@
 //! - [`tools`] lets the agent in an attempt run the checks of its task.
 //! - [`ipc`] carries requests from clients to the scheduler.
 //! - [`dashboard`] is the window for people, and the only place to approve a run.
+//! - [`update`] replaces the installed programs with a new version.
 
 pub mod adapter;
 pub mod claim;
@@ -28,3 +29,4 @@ pub mod report;
 pub mod scheduler;
 pub mod store;
 pub mod tools;
+pub mod update;

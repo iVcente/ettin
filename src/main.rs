@@ -1,10 +1,12 @@
 //! The `ettin` command: the scheduler, its clients and the helpers that attempts call.
 
 use clap::{Parser, Subcommand};
+use ettin::clock::Clock;
 use ettin::config::Home;
 use ettin::ipc::{self, ErrorCode, Reply, Request};
 use ettin::model::RunControl;
 use ettin::report::{self, RunView};
+use ettin::scheduler::Scheduler;
 use ettin::store::Store;
 use ettin::{host, scheduler, tools};
 use jiff::Timestamp;
@@ -107,6 +109,9 @@ enum Action {
         /// The folder of the attempt.
         folder: PathBuf,
     },
+    /// Open everything without starting any work. An update calls this to try the new version.
+    #[command(hide = true)]
+    Verify,
     /// Own one attempt. The scheduler calls this.
     #[command(hide = true)]
     Host {
@@ -140,6 +145,10 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
     let home = cli.home.map(Home::new).map_or_else(usual, Ok)?;
     let request = match cli.action {
         Action::Serve => return serve(home),
+        Action::Verify => {
+            Scheduler::open(home, Clock::System, std::env::current_exe()?)?;
+            return Ok(0);
+        }
         Action::Start => return start(&home),
         Action::Submit { file, by } => Request::Submit {
             text: read_input(&file)?,

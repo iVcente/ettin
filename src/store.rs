@@ -121,6 +121,17 @@ impl Store {
         Ok(records)
     }
 
+    /// Copies the whole database to the new file `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists or can't be written.
+    pub fn back_up(&self, target: &Path) -> Result<(), StoreError> {
+        self.0
+            .execute("VACUUM INTO ?1", params![target.to_string_lossy()])?;
+        Ok(())
+    }
+
     /// Returns a number that changes whenever another connection saved something.
     ///
     /// # Errors

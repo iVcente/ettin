@@ -6,6 +6,7 @@
 //! Started with the arguments of a real agent, it answers in the format of that agent. Started with
 //! `linger <file>`, it only waits for that file, like a program that someone left open. Started with
 //! `start-service <copy>`, it starts a copy of itself that does so, the way Unreal starts its server.
+//! It can also stand in for a new version of ettin.
 
 use ettin::adapter::FakeEvent;
 use ettin::files;
@@ -24,6 +25,9 @@ use std::time::{Duration, Instant};
 
 /// The variable that gives the simulated Codex account credits.
 const CREDITS_VARIABLE: &str = "ETTIN_FAKE_CREDITS";
+
+/// The version that this program claims when a test installs it as an update.
+const NEW_VERSION: &str = "99.0.0";
 
 /// The output format of an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +102,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             let service = std::env::args_os().nth(2).ok_or("no service to start")?;
             return Ok(start_service(Path::new(&service))?);
         }
+        Some("--version") => {
+            println!("ettin {NEW_VERSION}");
+            return Ok(());
+        }
+        Some("--home") => return pretend_installed(),
         Some("--print") => Dialect::Claude,
         Some("exec") => Dialect::Codex,
         _ => Dialect::Own,
@@ -134,6 +143,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .to_owned();
     let criteria = criteria(&prompt);
     print_result(dialect, result(&step, task, &criteria))
+}
+
+/// Behaves like a new version of ettin or its dashboard, for the tests of the updates.
+///
+/// The files `broken-program` and `broken-window` in the home folder make it fail.
+fn pretend_installed() -> Result<(), Box<dyn Error>> {
+    let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+    let home = PathBuf::from(arguments.first().ok_or("no home folder")?);
+    if home.join("broken-program").exists() {
+        std::fs::write(home.join("ettin.db"), "damaged")?;
+        return Err("it is broken on purpose".into());
+    }
+    match arguments.get(2) {
+        Some(sign) if !home.join("broken-window").exists() => Ok(std::fs::write(sign, "")?),
+        Some(_) => Err("the window is broken on purpose".into()),
+        None => Ok(()),
+    }
 }
 
 /// Answers questions about the simulated Codex account until the input closes.

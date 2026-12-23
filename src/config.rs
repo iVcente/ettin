@@ -141,7 +141,7 @@ impl Home {
         Self(std::path::absolute(&path).unwrap_or(path))
     }
 
-    /// Returns the usual place, `ettin` in the local application data of the user.
+    /// Returns the usual place, the folder `ettin` in the local application data of the user.
     pub fn usual() -> Option<Self> {
         let data = std::env::var_os("LOCALAPPDATA")?;
         Some(Self(PathBuf::from(data).join("ettin")))
@@ -150,6 +150,11 @@ impl Home {
     /// Returns the folder itself.
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    /// Returns the folder with the installed programs.
+    pub fn app(&self) -> PathBuf {
+        self.0.join("app")
     }
 
     /// Returns the database file.
