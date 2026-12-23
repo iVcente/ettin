@@ -5,6 +5,7 @@ mod common;
 use common::{Fixture, approve, client, ettin, find, handoff, task, wait_for};
 use ettin::ipc::{self, ErrorCode, Reply, Request};
 use ettin::model::TaskStatus;
+use ettin::store::Store;
 use std::fs;
 use std::process::Child;
 
@@ -204,4 +205,33 @@ fn manual_fits_the_installation() {
     let handoff = ettin::handoff::parse(example.trim_start()).unwrap();
     assert_eq!(handoff.tasks.len(), 2);
     assert!(text.is_ascii());
+}
+
+/// Checks that a reader in another process sees every change, whoever opened the database first.
+#[test]
+fn readers_see_changes_of_another_process() {
+    for reader_first in [true, false] {
+        let fixture = Fixture::new();
+        assert_eq!(client(&fixture, &["verify"]).0, 0);
+        let open = || Store::open_read_only(&fixture.home.database()).unwrap();
+        let early = reader_first.then(open);
+        if let Some(reader) = &early {
+            reader.stamp().unwrap();
+            assert!(reader.load().unwrap().runs.is_empty());
+        }
+        let _server = Server::start(&fixture);
+        let reader = early.unwrap_or_else(open);
+        for run in ["one", "two"] {
+            let before = reader.stamp().unwrap();
+            let file = fixture.path("alpha", "handoff.toml");
+            fs::write(&file, handoff(run, "alpha", &task("a", "claude", "", ""))).unwrap();
+            assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
+            let news = reader.stamp().unwrap() != before;
+            let seen = reader.load().unwrap().runs.contains_key(run);
+            assert!(
+                news && seen,
+                "{run}, reader first: {reader_first}, {news}, {seen}"
+            );
+        }
+    }
 }

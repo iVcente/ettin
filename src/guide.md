@@ -74,7 +74,7 @@ Review the fix. Compare with before/code.diff in the workspace "documents".
 
 ## Approval
 
-Each project has a setting in the ettin window. Either the user approves every run there, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
+Each project has the checkbox "Start runs automatically" on the left of the ettin window. Either the user approves every run there, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
 
 ## When something goes wrong
 

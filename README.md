@@ -32,7 +32,7 @@ Tell Claude Code or Codex to "use ettin". ettin adds a short skill to both, whic
 
 A night without you looks like this:
 
-1. Switch on "Start new runs automatically" for the project, and "Start with Windows" once.
+1. Tick "Start runs automatically" at the project on the left, and "Start with Windows" in the settings, once.
 2. An agent writes a folder of handoffs. `after` in a handoff names the runs that have to succeed first. Runs without it may work at the same time.
 3. `ettin check <folder>` finds mistakes, `ettin submit <folder>` adds all of them or none.
 4. If a run fails, those that build on it wait, and the others go on.
@@ -49,7 +49,8 @@ A night without you looks like this:
 | Keep in tray when closed | Off |
 | Keep the computer awake while there is work | On |
 | Tell agents about ettin | On |
-| Start new runs automatically, for each project | Off |
+
+**Each project has the checkbox "Start runs automatically"** on the left of the window. It is off at first, so every run waits for you.
 
 **Only the dashboard can approve a run or switch on the automatic start.** The scheduler checks which program asks for it and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
 

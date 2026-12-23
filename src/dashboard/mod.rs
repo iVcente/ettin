@@ -20,7 +20,8 @@ use crate::report;
 use crate::update::Version;
 use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
 use egui::{
-    Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui, ViewportCommand,
+    Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Ui,
+    ViewportCommand,
 };
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
@@ -479,6 +480,7 @@ impl Dashboard {
             .values()
             .map(|run| run.project.clone())
             .collect();
+        projects.extend(self.options.projects.iter().cloned());
         projects.sort();
         projects.dedup();
         let before = self.project.clone();
@@ -502,7 +504,7 @@ impl Dashboard {
             if ui.small_button("Add project").clicked() {
                 self.adding = Some(ProjectDialog::default());
             }
-            let hint = "Start with Windows, automatic runs and more.";
+            let hint = "Start with Windows, keep in tray and more.";
             if ui.small_button("Settings").on_hover_text(hint).clicked() {
                 self.showing_settings = true;
             }
@@ -516,6 +518,7 @@ impl Dashboard {
         });
         ui.add_space(4.0);
         ScrollArea::vertical().show(ui, |ui| {
+            self.show_projects(ui);
             for run in &runs {
                 let selected = self.run.as_ref() == Some(&run.id);
                 let done = run
@@ -544,6 +547,47 @@ impl Dashboard {
                 }
             }
         });
+    }
+
+    /// Draws the projects with the choice between approval and automatic start.
+    fn show_projects(&mut self, ui: &mut Ui) {
+        let online = self.connection == Connection::Running;
+        let hint = "Off: every run waits until you approve it. On: whatever an agent submits to this \
+            project starts right away, within the folders and checks of its project file. Runs that \
+            already wait still need your approval.";
+        for project in self.options.projects.clone() {
+            if self.project.as_ref().is_some_and(|only| *only != project) {
+                continue;
+            }
+            let known = self.state.projects.get(&project);
+            let mut automatic = known.is_some_and(|project| project.automatic);
+            let (color, text) = if automatic {
+                (theme::WARNING, "New runs start without you")
+            } else {
+                (theme::SUCCESS, "New runs wait for your approval")
+            };
+            let changed = theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(Label::new(RichText::new(&project).strong()).truncate());
+                ui.horizontal(|ui| {
+                    dot(ui, color);
+                    ui.label(weak(text).small());
+                });
+                // An empty box has the color of the card and needs an outline.
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::WEAK);
+                let choice = egui::Checkbox::new(&mut automatic, "Start runs automatically");
+                let response = ui.add_enabled(online, choice);
+                response
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Start the scheduler to change this.")
+                    .changed()
+            });
+            if changed.inner {
+                self.command(Command::Send(Request::SetAutomatic { project, automatic }));
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(weak("Runs").small());
     }
 
     /// Draws the selected run.

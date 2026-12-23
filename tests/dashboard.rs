@@ -66,6 +66,14 @@ fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
     harness.run_steps(3);
 }
 
+/// Clicks the checkbox of the second project, `beta`.
+fn choose_automatic(harness: &mut Harness<'_, Dashboard>) {
+    let label = "Start runs automatically";
+    wait_for_text(harness, label);
+    harness.query_all_by_label(label).nth(1).unwrap().click();
+    harness.run_steps(3);
+}
+
 /// Saves a picture if a folder for them is set.
 fn picture(harness: &mut Harness<'_, Dashboard>, name: &str) {
     if let Some(folder) = std::env::var_os("ETTIN_SCREENSHOTS") {
@@ -320,7 +328,7 @@ fn settings_can_be_switched() {
     common::wait_for(|| skill.exists());
 
     click(&mut window, "Settings");
-    wait_for_text(&mut window, "beta");
+    wait_for_text(&mut window, "Keep in tray when closed");
     picture(&mut window, "settings");
     click(&mut window, "Start with Windows");
     common::wait_for(|| desktop.starts_with_windows());
@@ -335,12 +343,11 @@ fn settings_can_be_switched() {
         let projects = saved(&fixture).projects;
         projects.get(name).is_some_and(|project| project.automatic)
     };
-    click(&mut window, "beta");
+    click(&mut window, "Close");
+    choose_automatic(&mut window);
     common::wait_for(|| automatic("beta"));
     assert!(!automatic("alpha"));
     wait_for_text(&mut window, "start by themselves from now on");
-    picture(&mut window, "settings-changed");
-    click(&mut window, "Close");
 
     // A run of that project needs nobody.
     let file = fixture.path("beta", "handoff.toml");
@@ -360,4 +367,35 @@ fn settings_can_be_switched() {
     server.join().unwrap();
     desktop.start_with_windows(false).unwrap();
     ettin::process::delete_registry_key(&key).unwrap();
+}
+
+/// Checks that every project is listed before it has runs, and that its choice can be taken back.
+#[test]
+fn automatic_start_can_be_taken_back() {
+    let fixture = Fixture::new();
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Scheduler is running");
+    let automatic = || {
+        let projects = saved(&fixture).projects;
+        projects
+            .get("beta")
+            .is_some_and(|project| project.automatic)
+    };
+    for wanted in [true, false, true, false] {
+        choose_automatic(&mut window);
+        common::wait_for(|| automatic() == wanted);
+        // The message and the text at the project have to agree with what was saved.
+        let (news, shown) = if wanted {
+            ("start by themselves from now on", 1)
+        } else {
+            ("wait for your approval from now on", 0)
+        };
+        wait_for_text(&mut window, news);
+        let texts = window.query_all_by_label("New runs start without you");
+        assert_eq!(texts.count(), shown);
+        picture(&mut window, news);
+    }
+    click(&mut window, "Stop after current work");
+    server.join().unwrap();
 }

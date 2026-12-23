@@ -1,8 +1,7 @@
 //! The settings dialog: what a person can switch on and off.
 
-use super::{Command, Connection, Dashboard, primary, theme, weak};
-use crate::ipc::Request;
-use egui::{Id, Label, Modal, RichText, ScrollArea, Stroke, Ui};
+use super::{Command, Dashboard, primary, theme, weak};
+use egui::{Id, Label, Modal, ScrollArea, Stroke, Ui};
 
 /// Draws a checkbox called `title` with a `hint` below. Returns the new value if it was clicked.
 fn switch(ui: &mut Ui, title: &str, hint: &str, value: bool) -> Option<bool> {
@@ -34,7 +33,6 @@ impl Dashboard {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.show_computer_settings(ui, &mut commands);
-                    self.show_project_settings(ui, &mut commands);
                 });
             ui.add_space(8.0);
             close = primary(ui, "Close").clicked();
@@ -51,7 +49,6 @@ impl Dashboard {
     fn show_computer_settings(&self, ui: &mut Ui, commands: &mut Vec<Command>) {
         let options = &self.options;
         let preferences = &options.preferences;
-        ui.label(RichText::new("This computer").strong());
         ui.add_enabled_ui(options.starts_with_windows.is_some(), |ui| {
             let hint = if options.starts_with_windows.is_some() {
                 "Starts the scheduler when you sign in. An agent can then submit work even if you \
@@ -79,36 +76,6 @@ impl Dashboard {
         changed.introduce_to_agents = told.unwrap_or(changed.introduce_to_agents);
         if changed != *preferences {
             commands.push(Command::SavePreferences(changed));
-        }
-    }
-
-    /// Draws the choice between approval and automatic start for every project.
-    fn show_project_settings(&self, ui: &mut Ui, commands: &mut Vec<Command>) {
-        ui.add_space(6.0);
-        ui.label(RichText::new("Start new runs automatically").strong());
-        let hint = "Without this, every run waits for your approval. With it, whatever an agent submits \
-            to the project starts right away, within the folders and checks of its project file. Runs \
-            that already wait still need your approval.";
-        ui.add(Label::new(weak(hint).small()).wrap());
-        if self.options.projects.is_empty() {
-            ui.label(weak("There are no projects yet."));
-        }
-        let online = self.connection == Connection::Running;
-        ui.add_enabled_ui(online, |ui| {
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::WEAK);
-            for project in &self.options.projects {
-                let known = self.state.projects.get(project);
-                let mut automatic = known.is_some_and(|project| project.automatic);
-                if ui.checkbox(&mut automatic, project).changed() {
-                    commands.push(Command::Send(Request::SetAutomatic {
-                        project: project.clone(),
-                        automatic,
-                    }));
-                }
-            }
-        });
-        if !online {
-            ui.label(weak("Start the scheduler to change this.").small());
         }
     }
 }
