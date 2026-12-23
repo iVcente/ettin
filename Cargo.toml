@@ -5,6 +5,7 @@ edition = "2024"
 description = "Coordinates coding agents across local projects."
 default-run = "ettin"
 repository = "https://github.com/iVcente/ettin"
+license = "MIT"
 publish = false
 
 [dependencies]

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 /// A problem with a settings file.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// The folder of the project has another spelling, which Windows treats as the same.
+    #[error("the project is spelled '{0}'")]
+    Spelling(String),
     /// The file can't be read.
     #[error("can't read {path}")]
     Read {
@@ -227,9 +230,16 @@ impl Home {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is missing or isn't valid.
+    /// Returns an error if the file is missing or isn't valid, or the spelling differs.
     pub fn project(&self, id: &str) -> Result<Project, ConfigError> {
-        read_toml(self.project_folder(id).join("project.toml"))
+        let folder = self.project_folder(id);
+        let project = read_toml(folder.join("project.toml"))?;
+        // Otherwise 'game' and 'Game' would share a folder but look like two projects.
+        let full = std::fs::canonicalize(&folder).unwrap_or(folder);
+        match full.file_name().map(|name| name.to_string_lossy()) {
+            Some(name) if name != id => Err(ConfigError::Spelling(name.into_owned())),
+            _ => Ok(project),
+        }
     }
 }
 

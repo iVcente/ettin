@@ -990,3 +990,17 @@ fn documents_are_copied_into_the_run() {
     let kept = fs::read_to_string(fixture.home.handoff("alpha", "night")).unwrap();
     assert_eq!(kept, text);
 }
+
+/// Checks that another spelling of a project isn't taken for another project.
+#[test]
+fn projects_have_one_spelling() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let text = handoff("night", "Alpha", &task("a", "claude", "", ""));
+    let by = "test".to_owned();
+    let reply = request(&mut scheduler, Request::Submit { text, by });
+    assert!(
+        matches!(&reply, Reply::Error { code: ErrorCode::Refused, message } if message.contains("spelled 'alpha'")),
+        "{reply:?}"
+    );
+}

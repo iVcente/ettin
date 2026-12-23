@@ -75,6 +75,8 @@ Everything is in the home folder:
     runs\<run>\           the handoff, its documents, the report and every attempt
 ```
 
+You choose the name of each project folder. It doesn't come from the location, so two projects that are both called `Game` need two names here, such as `game` and `game-remake`. Run IDs are unique across all projects.
+
 It is outside of your projects on purpose. An agent that edits a project could otherwise change its own checks.
 
 `config.toml` lists the providers. The adapters are `claude`, `codex` and `fake`.
