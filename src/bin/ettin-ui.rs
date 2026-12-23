@@ -24,6 +24,9 @@ struct Cli {
     opened: Option<PathBuf>,
 }
 
+/// The icon of the window and its button in the taskbar.
+const ICON: &[u8] = include_bytes!("../../assets/icon.png");
+
 fn main() -> Result<(), Box<dyn Error>> {
     let usual = || Home::usual().ok_or("LOCALAPPDATA is not set, use --home");
     let cli = Cli::parse();
@@ -40,7 +43,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         installation,
         search: adapter::find_program,
     };
+    let icon = eframe::icon_data::from_png_bytes(ICON)?;
     let viewport = egui::ViewportBuilder::default()
+        .with_icon(icon)
         .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([900.0, 500.0]);
     let options = eframe::NativeOptions {

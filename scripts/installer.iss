@@ -28,6 +28,7 @@ UninstallDisplayName={#AppName}
 AppMutex=ettin-dashboard
 CloseApplications=no
 WizardStyle=modern
+SetupIconFile={#SourcePath}\..\assets\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir={#Output}
