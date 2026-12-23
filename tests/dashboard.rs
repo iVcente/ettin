@@ -6,6 +6,7 @@ mod common;
 
 use common::{Fixture, PATIENCE, client, handoff, submit, task};
 use eframe::egui;
+use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use ettin::config::AdapterKind;
@@ -88,7 +89,7 @@ fn both_clients_share_a_run() {
     let tasks = task(
         "build",
         "claude",
-        "write = ['code']\nchecks = ['build']\nmachine = 'heavy'\ncriteria = ['loads-old-files']",
+        "write = ['code']\nchecks = ['build']\nmachine = 'heavy'\ncriteria = ['loads-old-files']\nmodel = 'opus'\neffort = 'high'",
         &slow,
     ) + &task(
         "review",
@@ -125,9 +126,25 @@ fn both_clients_share_a_run() {
         saved(&fixture).attempts.is_empty() && saved(&fixture).runs["night"].approved_at.is_none()
     );
     click(&mut window, "Review and approve");
+    // The handoff fixes the model of the first task and leaves the other one open.
+    wait_for_text(&mut window, "set by the handoff");
+    let field = |window: &mut Harness<'_, Dashboard>, change: fn(&egui_kittest::Node<'_>)| {
+        change(&window.get_by_role_and_label(Role::TextInput, "Model"));
+        window.run_steps(2);
+    };
+    field(&mut window, |field| field.focus());
+    field(&mut window, |field| field.type_text("special-model"));
+    window.run_steps(3);
+    picture(&mut window, "models");
     click(&mut window, "Approve and start");
     wait_for_text(&mut window, "Run 'night' is approved.");
     wait_for_text(&mut window, "working on night/build/1");
+
+    let models = ["build", "review"].map(|task| {
+        let task = saved(&fixture).runs["night"].task(task).unwrap().clone();
+        task.choice.to_string()
+    });
+    assert_eq!(models, ["opus, high effort", "special-model"]);
 
     // The work goes on without the window, and a new one finds it again.
     drop(window);

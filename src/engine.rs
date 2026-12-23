@@ -6,10 +6,12 @@
 use crate::clock::{local, minutes};
 use crate::config::Limits;
 use crate::model::{
-    Access, Attempt, ClaimedStatus, Ending, FailureKind, Finding, Machine, Phase, ProcessIdentity,
-    Run, RunControl, Severity, State, StopReason, Task, TaskStatus, WorkerResult, Workspace,
+    Access, Attempt, ClaimedStatus, Ending, FailureKind, Finding, Machine, ModelChoice, Phase,
+    ProcessIdentity, Run, RunControl, Severity, State, StopReason, Task, TaskStatus, WorkerResult,
+    Workspace,
 };
 use jiff::Timestamp;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// The repairs a task gets without anyone asking.
@@ -35,6 +37,9 @@ pub enum EngineError {
     /// There is nothing known about the provider.
     #[error("there is no provider '{0}' to resume")]
     UnknownProvider(String),
+    /// A person chose a model that can't be one.
+    #[error("{0}")]
+    BadChoice(String),
     /// The ID belongs to a different plan.
     #[error("run '{0}' already exists with a different plan, submit the new plan under a new ID")]
     DifferentPlan(String),
@@ -166,18 +171,32 @@ pub fn submit(state: &mut State, run: Run) -> Result<bool, EngineError> {
 
 /// Records that a person approved the plan with `digest`. Approving again opens a new time window.
 ///
+/// The first approval also fixes the models. The `choices` replace the defaults of the tasks they
+/// name, but never what the handoff says.
+///
 /// # Errors
 ///
-/// Returns an error if the run doesn't exist or has a different plan.
+/// Returns an error if the run doesn't exist, has a different plan or a choice can't be used.
 pub fn approve(
     state: &mut State,
     run: &str,
     digest: &str,
+    choices: &BTreeMap<String, ModelChoice>,
     now: Timestamp,
 ) -> Result<(), EngineError> {
     let run = run_mut(state, run)?;
     if run.digest != digest {
         return Err(EngineError::ApprovalMismatch(run.id.clone()));
+    }
+    if let Some(problem) = choices.values().find_map(ModelChoice::problem) {
+        return Err(EngineError::BadChoice(problem));
+    }
+    if run.approved_at.is_none() {
+        for task in &mut run.tasks {
+            if let Some(choice) = choices.get(&task.spec.id) {
+                task.choice = task.spec.wanted.or(choice);
+            }
+        }
     }
     run.approved_at = Some(now);
     Ok(())

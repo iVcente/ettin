@@ -21,6 +21,7 @@ use backend::{AttemptFiles, Update, UpdateStage, Watched};
 use egui::{Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
+use plan::Approval;
 use setup::{ProjectDialog, SetupPage};
 use std::time::Duration;
 
@@ -69,8 +70,8 @@ pub struct Dashboard {
     watched: Option<Watched>,
     /// The page of the selected run.
     page: Page,
-    /// The run and the plan digest in the approval dialog, while it is open.
-    approving: Option<(String, String)>,
+    /// The approval dialog, while it is open.
+    approving: Option<Approval>,
     /// Whether there are no settings yet.
     needs_setup: bool,
     /// The page of the first start.
@@ -491,7 +492,7 @@ impl Dashboard {
             if let Some(text) = approval
                 && primary(ui, text).clicked()
             {
-                self.approving = Some((id.clone(), run.digest.clone()));
+                self.approving = Some(Approval::new(run));
             }
             if run.approved_at.is_some() {
                 let (text, request) = match run.control {

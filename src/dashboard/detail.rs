@@ -46,7 +46,7 @@ impl Dashboard {
                 }
             }
             title(ui, "Plan");
-            theme::card().show(ui, |ui| plan::show_task(ui, &task.spec));
+            theme::card().show(ui, |ui| plan::show_task(ui, task, None));
         });
     }
 

@@ -1,8 +1,9 @@
 //! Reading and checking the handoffs that controllers submit.
 
-use crate::config::Project;
+use crate::config::{Project, Provider};
 use crate::model::{
-    Access, CheckCommand, Machine, Run, RunControl, Task, TaskSpec, TaskStatus, Workspace,
+    Access, CheckCommand, Machine, ModelChoice, Run, RunControl, Task, TaskSpec, TaskStatus,
+    Workspace,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -78,6 +79,10 @@ pub struct HandoffTask {
     pub checks: Vec<String>,
     /// The task whose work this one reviews.
     pub reviews: Option<String>,
+    /// The model. Without it, the person who approves the run can choose one.
+    pub model: Option<String>,
+    /// The reasoning effort, like the model.
+    pub effort: Option<String>,
 }
 
 /// Why a handoff was refused, with every problem that was found.
@@ -191,7 +196,7 @@ fn read_document(wanted: &str, project: &Project) -> Result<(PathBuf, Vec<u8>), 
 pub fn resolve(
     handoff: Handoff,
     project: &Project,
-    providers: &BTreeSet<String>,
+    providers: &BTreeMap<String, Provider>,
     documents: &Documents,
     submitted_by: &str,
     now: Timestamp,
@@ -256,7 +261,10 @@ pub fn resolve(
         approved_at: None,
         window_hours: handoff.window_hours,
         control: RunControl::Active,
-        tasks: specs.into_iter().map(new_task).collect(),
+        tasks: specs
+            .into_iter()
+            .map(|spec| new_task(spec, providers))
+            .collect(),
     })
 }
 
@@ -290,13 +298,13 @@ fn plain_path(path: &Path) -> PathBuf {
 fn resolve_task(
     task: &HandoffTask,
     project: &Project,
-    providers: &BTreeSet<String>,
+    providers: &BTreeMap<String, Provider>,
     known: &BTreeSet<&str>,
     folders: &BTreeMap<String, PathBuf>,
     problems: &mut Vec<String>,
 ) -> TaskSpec {
     let id = &task.id;
-    if !providers.contains(&task.provider) {
+    if !providers.contains_key(&task.provider) {
         problems.push(format!(
             "task '{id}' names the unknown provider '{}'",
             task.provider
@@ -345,6 +353,13 @@ fn resolve_task(
             }
         }
     }
+    let wanted = ModelChoice {
+        model: task.model.clone(),
+        effort: task.effort.clone(),
+    };
+    if let Some(problem) = wanted.problem() {
+        problems.push(format!("task '{id}': {problem}"));
+    }
     TaskSpec {
         id: id.clone(),
         provider: task.provider.clone(),
@@ -355,6 +370,7 @@ fn resolve_task(
         criteria: task.criteria.clone(),
         checks,
         reviews: task.reviews.clone(),
+        wanted,
     }
 }
 
@@ -402,8 +418,13 @@ fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> Strin
 }
 
 /// Returns the progress record of a task that was never tried.
-fn new_task(spec: TaskSpec) -> Task {
+///
+/// The defaults in `providers` are copied, so later changes of the settings don't alter a plan.
+fn new_task(spec: TaskSpec, providers: &BTreeMap<String, Provider>) -> Task {
+    let default = providers.get(&spec.provider);
+    let default = default.map_or_else(ModelChoice::default, Provider::default_choice);
     Task {
+        choice: spec.wanted.or(&default),
         spec,
         status: TaskStatus::Pending,
         attempts: 0,

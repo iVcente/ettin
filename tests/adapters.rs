@@ -5,7 +5,8 @@ mod common;
 use common::{Fixture, find, progress, submit, task, wait_for};
 use ettin::config::AdapterKind;
 use ettin::host::{self, Exit, Launch};
-use ettin::model::{Ending, TaskStatus};
+use ettin::ipc::{ErrorCode, Reply, Request};
+use ettin::model::{Ending, ModelChoice, TaskStatus};
 use ettin::{files, tools};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -230,7 +231,7 @@ fn own_files_are_out_of_reach() {
             "alpha",
             &task("a", "claude", &format!("read = ['{name}']"), ""),
         );
-        let request = ettin::ipc::Request::Submit {
+        let request = Request::Submit {
             text,
             by: "test".to_owned(),
         };
@@ -241,4 +242,78 @@ fn own_files_are_out_of_reach() {
         &mut scheduler,
         &common::handoff("y", "beta", &task("a", "claude", "read = ['code']", "")),
     ));
+}
+
+/// Checks who decides about the model: the handoff, then the person who approves, then the settings.
+#[test]
+fn models_are_chosen_in_order() {
+    let fixture = real_adapters();
+    let settings = fixture.home.settings_file();
+    let text = fs::read_to_string(&settings).unwrap();
+    let default = "[providers.claude]\nmodel = 'sonnet'\neffort = 'low'\n";
+    fs::write(&settings, text.replace("[providers.claude]\n", default)).unwrap();
+    let mut scheduler = fixture.open();
+    let read = |id: &str, more: &str| task(id, "claude", &format!("read = ['code']\n{more}"), "");
+    let tasks = read("fixed", "model = 'opus'")
+        + &read("chosen", "")
+        + &read("usual", "")
+        + &read("default", "");
+    common::submit(&mut scheduler, &common::handoff("night", "alpha", &tasks));
+
+    let choice = |model: Option<&str>, effort: Option<&str>| ModelChoice {
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+    };
+    let approval = |choices: &[(&str, ModelChoice)]| Request::Approve {
+        run: "night".to_owned(),
+        digest: scheduler_digest(&fixture),
+        choices: choices
+            .iter()
+            .map(|(task, choice)| ((*task).to_owned(), choice.clone()))
+            .collect(),
+    };
+    let bad = approval(&[("chosen", choice(Some("--tools"), None))]);
+    let reply = common::request(&mut scheduler, bad);
+    assert!(matches!(
+        reply,
+        Reply::Error {
+            code: ErrorCode::Refused,
+            ..
+        }
+    ));
+    let good = approval(&[
+        ("fixed", choice(Some("haiku"), Some("high"))),
+        ("chosen", choice(Some("haiku"), Some("high"))),
+        ("usual", choice(None, None)),
+    ]);
+    let reply = common::request(&mut scheduler, good);
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    fixture.finish(&mut scheduler);
+
+    for (id, model, effort) in [
+        ("fixed", Some("opus"), Some("high")),
+        ("chosen", Some("haiku"), Some("high")),
+        ("usual", None, None),
+        ("default", Some("sonnet"), Some("low")),
+    ] {
+        let folder = fixture.attempt(&format!("night/{id}/1"));
+        let launch: Launch = files::read_json(&host::launch_file(&folder))
+            .unwrap()
+            .unwrap();
+        let after = |flag: &str| {
+            let index = launch.args.iter().position(|text| text == flag)?;
+            launch.args.get(index + 1).map(String::as_str)
+        };
+        assert_eq!(
+            (after("--model"), after("--effort")),
+            (model, effort),
+            "{id}"
+        );
+    }
+}
+
+/// Returns the digest of the run `night`, as any program can read it.
+fn scheduler_digest(fixture: &Fixture) -> String {
+    let store = ettin::store::Store::open_read_only(&fixture.home.database()).unwrap();
+    store.load().unwrap().runs["night"].digest.clone()
 }

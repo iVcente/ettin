@@ -77,6 +77,7 @@ fn submission_never_starts_work() {
     let outdated = Request::Approve {
         run: "night".to_owned(),
         digest: "another digest".to_owned(),
+        choices: Default::default(),
     };
     assert!(matches!(
         request(&mut scheduler, outdated),

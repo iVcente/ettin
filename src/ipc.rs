@@ -4,12 +4,13 @@
 
 use crate::config::Home;
 use crate::files;
-use crate::model::Attempt;
+use crate::model::{Attempt, ModelChoice};
 use crate::process;
 use crate::report::RunView;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -80,6 +81,9 @@ pub enum Request {
         run: String,
         /// The digest of the plan that the person saw.
         digest: String,
+        /// The models of tasks for which the handoff leaves them open.
+        #[serde(default)]
+        choices: BTreeMap<String, ModelChoice>,
     },
 }
 

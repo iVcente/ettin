@@ -237,16 +237,22 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
             local(end)
         )),
     }
-    line("| Task | Provider | Status | Attempts | Latest |\n|---|---|---|---|---|".to_owned());
+    line(
+        "| Task | Provider | Model | Status | Attempts | Latest |\n|---|---|---|---|---|---|"
+            .to_owned(),
+    );
     for task in &view.tasks {
+        let choice = run.task(&task.id).map(|task| task.choice.to_string());
+        let choice = choice.unwrap_or_default();
         let news = match &task.waiting {
             Some(waiting) => format!("{} Now: {waiting}.", task.outcome),
             None => task.outcome.clone(),
         };
         line(format!(
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             task.id,
             task.provider,
+            choice,
             task.status,
             task.attempts,
             cell(&news)

@@ -7,7 +7,7 @@
 use crate::adapter::{self, Job, Session};
 use crate::claim::{self, Claim};
 use crate::clock::{Clock, minutes};
-use crate::config::{ConfigError, Home, Settings};
+use crate::config::{ConfigError, Home, Provider, Settings};
 use crate::engine::{self, EngineError};
 use crate::evidence;
 use crate::files;
@@ -472,6 +472,11 @@ impl Scheduler {
         let task = run.task(&attempt.task).ok_or_else(|| missing("task"))?;
         let provider = self.settings.providers.get(&attempt.provider);
         let provider = provider.ok_or_else(|| missing("provider in the settings"))?;
+        let provider = &Provider {
+            model: task.choice.model.clone(),
+            effort: task.choice.effort.clone(),
+            ..provider.clone()
+        };
         let folder = self.attempt_folder(id);
         fs::create_dir_all(&folder)?;
         let mut baseline = BTreeMap::new();
@@ -572,10 +577,14 @@ impl Scheduler {
                 )
             }
             // The pipe only lets the dashboard through with this one.
-            Request::Approve { run, digest } => {
+            Request::Approve {
+                run,
+                digest,
+                choices,
+            } => {
                 let message = format!("Run '{run}' is approved.");
                 (
-                    self.commit(|state| engine::approve(state, &run, &digest, now))?,
+                    self.commit(|state| engine::approve(state, &run, &digest, &choices, now))?,
                     message,
                 )
             }
@@ -660,11 +669,11 @@ impl Scheduler {
             .home
             .project(&handoff.project)
             .map_err(|error| Refused(vec![error.to_string()]))?;
-        let providers: BTreeSet<String> = self.settings.providers.keys().cloned().collect();
+        let providers = &self.settings.providers;
         let folder = self.home.documents(&handoff.project, &handoff.id);
         let documents = handoff::read_documents(&handoff, &project, folder)?;
         let now = self.clock.now();
-        let run = handoff::resolve(handoff, &project, &providers, &documents, by, now)?;
+        let run = handoff::resolve(handoff, &project, providers, &documents, by, now)?;
         self.refuse_own_files(&run, &documents.folder)?;
         Ok((run, documents))
     }
@@ -831,6 +840,7 @@ fn refusal(error: &EngineError) -> Reply {
         | EngineError::ApprovalMismatch(_)
         | EngineError::NotRetryable { .. }
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
+        EngineError::BadChoice(_) => ErrorCode::Refused,
     };
     Reply::error(code, error.to_string())
 }

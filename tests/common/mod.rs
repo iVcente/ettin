@@ -169,6 +169,7 @@ pub fn approve(scheduler: &mut Scheduler, run: &str) {
     let approval = Request::Approve {
         run: run.to_owned(),
         digest,
+        choices: Default::default(),
     };
     let reply = request(scheduler, approval);
     assert!(

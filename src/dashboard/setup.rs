@@ -1,7 +1,7 @@
 //! The first start and the dialog that adds a project.
 
 use super::{Command, Dashboard, dot, primary, theme, weak};
-use crate::config::AdapterKind;
+use crate::model::ModelChoice;
 use crate::setup::{self, Agent, Choice};
 use egui::{ComboBox, Id, Label, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui};
 use std::collections::BTreeMap;
@@ -19,10 +19,8 @@ struct Row {
     agent: Agent,
     /// Whether to use it.
     wanted: bool,
-    /// The model. Empty means the usual one.
-    model: String,
-    /// The reasoning effort. Empty means the usual one.
-    effort: String,
+    /// The default model of its tasks.
+    choice: ModelChoice,
 }
 
 /// The state of the setup page.
@@ -40,21 +38,19 @@ impl SetupPage {
         let row = |agent: Agent| Row {
             wanted: agent.problem.is_none(),
             agent,
-            model: String::new(),
-            effort: String::new(),
+            choice: ModelChoice::default(),
         };
         self.rows = Some(agents.into_iter().map(row).collect());
     }
 
     /// Returns the chosen agents.
     fn choices(&self) -> BTreeMap<String, Choice> {
-        let given = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
         let rows = self.rows.iter().flatten().filter(|row| row.wanted);
         rows.map(|row| {
             let choice = Choice {
                 adapter: row.agent.adapter,
-                model: given(&row.model),
-                effort: given(&row.effort),
+                model: row.choice.model.clone(),
+                effort: row.choice.effort.clone(),
             };
             (row.agent.provider.to_owned(), choice)
         })
@@ -217,43 +213,50 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
     }
     let provider = row.agent.provider;
     ui.horizontal(|ui| {
-        let label = ui.label(weak("Model"));
-        match models(row.agent.adapter) {
-            [] => {
-                let field = TextEdit::singleline(&mut row.model).hint_text(USUAL);
-                ui.add(field.desired_width(140.0)).labelled_by(label.id);
-            }
-            models => choose(ui, &format!("{provider} model"), &mut row.model, models),
-        }
+        choose_model(ui, provider, provider, &mut row.choice.model);
         ui.add_space(12.0);
-        ui.label(weak("Effort"));
-        let efforts = ["low", "medium", "high", "xhigh"];
-        choose(ui, &format!("{provider} effort"), &mut row.effort, &efforts);
+        choose_effort(ui, provider, &mut row.choice.effort);
     });
+    ui.add(
+        Label::new(
+            weak("The default. A handoff or you can choose differently for a task.").small(),
+        )
+        .wrap(),
+    );
 }
 
-/// Returns the lasting model names of an agent. Without any, a person has to type one.
-fn models(kind: AdapterKind) -> &'static [&'static str] {
-    match kind {
-        AdapterKind::Claude => &["opus", "sonnet", "haiku"],
-        AdapterKind::Codex | AdapterKind::Fake => &[],
+/// Draws the choice of a model for an agent. The `key` tells several of them apart.
+pub(super) fn choose_model(ui: &mut Ui, provider: &str, key: &str, model: &mut Option<String>) {
+    // Only the short names of Claude stay valid. For others a person has to type one.
+    if provider == "claude" {
+        let models = ["fable", "opus", "sonnet", "haiku"];
+        return choose(ui, "Model", key, model, &models);
     }
+    let label = ui.label(weak("Model").small());
+    let mut text = model.clone().unwrap_or_default();
+    let field = TextEdit::singleline(&mut text).hint_text(USUAL);
+    ui.add(field.desired_width(140.0)).labelled_by(label.id);
+    *model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
 }
 
-/// Draws a list that sets `value` to one of `options`, or to nothing.
-fn choose(ui: &mut Ui, name: &str, value: &mut String, options: &[&str]) {
-    let shown = if value.is_empty() {
-        USUAL
-    } else {
-        value.as_str()
-    };
-    ComboBox::from_id_salt(name)
-        .selected_text(shown.to_owned())
+/// Draws the choice of a reasoning effort. The `key` tells several of them apart.
+pub(super) fn choose_effort(ui: &mut Ui, key: &str, effort: &mut Option<String>) {
+    let efforts = ["low", "medium", "high", "xhigh"];
+    choose(ui, "Effort", key, effort, &efforts);
+}
+
+/// Draws a list called `title` that sets `value` to one of `options`, or to nothing.
+fn choose(ui: &mut Ui, title: &str, key: &str, value: &mut Option<String>, options: &[&str]) {
+    let label = ui.label(weak(title).small());
+    let shown = value.clone().unwrap_or_else(|| USUAL.to_owned());
+    let list = ComboBox::from_id_salt((title, key))
+        .selected_text(shown)
         .width(110.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, String::new(), USUAL);
+            ui.selectable_value(value, None, USUAL);
             for option in options {
-                ui.selectable_value(value, (*option).to_owned(), *option);
+                ui.selectable_value(value, Some((*option).to_owned()), *option);
             }
         });
+    list.response.labelled_by(label.id);
 }

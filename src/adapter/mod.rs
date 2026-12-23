@@ -280,6 +280,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             reviews: None,
+            wanted: Default::default(),
         };
         let provider = Provider {
             adapter: AdapterKind::Fake,

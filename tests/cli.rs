@@ -69,6 +69,7 @@ fn clients_talk_to_the_scheduler() {
     let approval = Request::Approve {
         run: "night".to_owned(),
         digest,
+        choices: Default::default(),
     };
     let answer = ipc::call(&fixture.home, &approval).unwrap().unwrap();
     assert!(matches!(

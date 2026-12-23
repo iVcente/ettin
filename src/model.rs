@@ -76,6 +76,54 @@ pub struct TaskSpec {
     pub checks: BTreeMap<String, CheckCommand>,
     /// The task whose work this one reviews, if it is a review.
     pub reviews: Option<String>,
+    /// What the handoff says about the model. Nobody can change that.
+    #[serde(default, skip_serializing_if = "ModelChoice::is_empty")]
+    pub wanted: ModelChoice,
+}
+
+/// The model of an agent and how hard it thinks. The agent program decides what is missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelChoice {
+    /// The model.
+    pub model: Option<String>,
+    /// The reasoning effort.
+    pub effort: Option<String>,
+}
+
+impl ModelChoice {
+    /// Returns true if everything is left to the agent program.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Returns this choice with the gaps filled from `other`.
+    pub fn or(&self, other: &Self) -> Self {
+        Self {
+            model: self.model.clone().or_else(|| other.model.clone()),
+            effort: self.effort.clone().or_else(|| other.effort.clone()),
+        }
+    }
+
+    /// Returns what is wrong with the names, or `None`. They become arguments of the agent program.
+    pub fn problem(&self) -> Option<String> {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c);
+        let bad = |name: &&String| {
+            !name.starts_with(|c: char| c.is_ascii_alphanumeric()) || !name.chars().all(allowed)
+        };
+        let name = self.model.iter().chain(&self.effort).find(bad)?;
+        Some(format!("'{name}' is not a valid model or effort"))
+    }
+}
+
+impl fmt::Display for ModelChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.model.as_deref().unwrap_or("usual model"))?;
+        match &self.effort {
+            Some(effort) => write!(f, ", {effort} effort"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Where a task stands.
@@ -111,6 +159,9 @@ impl fmt::Display for TaskStatus {
 pub struct Task {
     /// What was approved.
     pub spec: TaskSpec,
+    /// The model of every attempt. It is fixed by the first approval.
+    #[serde(default)]
+    pub choice: ModelChoice,
     /// Where it stands.
     pub status: TaskStatus,
     /// The number of attempts created so far.

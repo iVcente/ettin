@@ -85,7 +85,7 @@ It is outside of your projects on purpose. An agent that edits a project could o
 ```toml
 [providers.claude]
 adapter = "claude"
-model = "opus"               # optional, like effort
+model = "opus"               # optional default of its tasks, like effort
 
 [providers.codex]
 adapter = "codex"
@@ -132,6 +132,7 @@ brief = "What to do."
 write = ["code"]             # or read = [...]
 machine = "heavy"            # light, heavy or quiet
 criteria = ["loads-old-files"]
+model = "opus"               # optional, like effort = "high"
 checks = ["build"]
 
 [[task]]
@@ -144,6 +145,8 @@ read = ["code"]
 ```
 
 Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
+
+**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run, and the settings decide what is chosen at first. The same goes for the effort. The first approval fixes both. ettin can't check whether a model exists, so a wrong name fails when the task starts.
 
 ## How it works
 
