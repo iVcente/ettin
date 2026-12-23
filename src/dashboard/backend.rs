@@ -31,7 +31,16 @@ pub enum Command {
     /// Start the scheduler in the background.
     StartScheduler,
     /// Watch the files of an attempt, or none.
-    Watch(Option<String>),
+    Watch(Option<Watched>),
+}
+
+/// An attempt on the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    /// The project of its run.
+    pub project: String,
+    /// Its ID.
+    pub attempt: String,
 }
 
 /// Whether a scheduler answers.
@@ -84,7 +93,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Starts the thread for `home`. The `program` is the Ettin executable that can be started.
+    /// Starts the thread for `home`. The `program` is the ettin executable that can be started.
     ///
     /// `wake` is called after every update, so the window can draw it.
     pub fn start(home: Home, program: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
@@ -111,7 +120,7 @@ impl Backend {
 struct Worker {
     /// The folder of the installation.
     home: Home,
-    /// The Ettin executable.
+    /// The ettin executable.
     program: PathBuf,
     /// The database, once it exists.
     store: Option<Store>,
@@ -120,7 +129,7 @@ struct Worker {
     /// The connection that was sent last.
     connection: Connection,
     /// The attempt whose files are shown.
-    watched: Option<String>,
+    watched: Option<Watched>,
     /// The files that were sent last.
     shown: AttemptFiles,
     /// The refresh problem that was sent last, so it isn't repeated twice a second.
@@ -214,17 +223,17 @@ impl Worker {
 
     /// Sends the watched files if they changed.
     fn refresh_files(&mut self) -> io::Result<()> {
-        let Some(attempt) = &self.watched else {
+        let Some(watched) = &self.watched else {
             return Ok(());
         };
-        let folder = self.home.attempt(attempt);
+        let folder = self.home.attempt(&watched.project, &watched.attempt);
         let mut output = files::tail(&host::stream_file(&folder), OUTPUT_LIMIT)?;
         let errors = files::tail(&host::stderr_file(&folder), OUTPUT_LIMIT)?;
         if !errors.is_empty() {
             output = format!("{output}\n--- error output ---\n{errors}");
         }
         let current = AttemptFiles {
-            attempt: attempt.clone(),
+            attempt: watched.attempt.clone(),
             checks: evidence::records(&folder)?,
             output,
         };

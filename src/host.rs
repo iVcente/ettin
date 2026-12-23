@@ -36,7 +36,7 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The environment variable that tells the simulated agent which attempt it belongs to.
 pub const ATTEMPT_VARIABLE: &str = "ETTIN_ATTEMPT";
 
-/// The environment variable that tells the simulated agent where the Ettin program is.
+/// The environment variable that tells the simulated agent where the ettin program is.
 pub const PROGRAM_VARIABLE: &str = "ETTIN_PROGRAM";
 
 /// Everything a host needs to know, saved before it starts.

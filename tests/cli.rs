@@ -107,7 +107,7 @@ fn killed_scheduler_loses_nothing() {
     drop(scheduler);
 
     let server = Server::start(&fixture);
-    let stream = ettin::host::stream_file(&fixture.home.attempt("night/a/1"));
+    let stream = ettin::host::stream_file(&fixture.attempt("night/a/1"));
     wait_for(|| stream.exists());
     drop(server);
     let mut server = Server::start(&fixture);

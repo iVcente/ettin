@@ -107,7 +107,7 @@ pub enum AdapterKind {
     Fake,
 }
 
-/// A project, read from `projects/<id>.toml`.
+/// A project, read from `projects/<id>/project.toml`.
 ///
 /// A handoff can only name what is listed here, so submitting one never widens access.
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +115,9 @@ pub enum AdapterKind {
 pub struct Project {
     /// The folders that tasks may use, by name.
     pub workspaces: BTreeMap<String, PathBuf>,
+    /// The files, or folders with files, that handoffs can ask for, by name.
+    #[serde(default)]
+    pub documents: BTreeMap<String, PathBuf>,
     /// Names of generated folders that don't count as changes.
     #[serde(default)]
     pub ignore: Vec<String>,
@@ -123,7 +126,9 @@ pub struct Project {
     pub checks: BTreeMap<String, crate::model::CheckCommand>,
 }
 
-/// The folder that holds the settings, the database and the files of every attempt.
+/// The folder that holds everything: the settings, the database and one folder per project.
+///
+/// The folder of a project has its settings and the files of all its runs.
 #[derive(Debug, Clone)]
 pub struct Home(PathBuf);
 
@@ -136,10 +141,10 @@ impl Home {
         Self(std::path::absolute(&path).unwrap_or(path))
     }
 
-    /// Returns the usual place, `Ettin` in the local application data of the user.
+    /// Returns the usual place, `ettin` in the local application data of the user.
     pub fn usual() -> Option<Self> {
         let data = std::env::var_os("LOCALAPPDATA")?;
-        Some(Self(PathBuf::from(data).join("Ettin")))
+        Some(Self(PathBuf::from(data).join("ettin")))
     }
 
     /// Returns the folder itself.
@@ -169,14 +174,35 @@ impl Home {
         program.with_file_name("ettin-ui.exe")
     }
 
-    /// Returns the folder of the attempt with `id`.
-    pub fn attempt(&self, id: &str) -> PathBuf {
-        self.0.join("attempts").join(id)
+    /// Returns the folder with everything about the project called `project`.
+    fn project_folder(&self, project: &str) -> PathBuf {
+        self.0.join("projects").join(project)
     }
 
-    /// Returns the file that holds the latest report of `run`.
-    pub fn report(&self, run: &str) -> PathBuf {
-        self.0.join("reports").join(format!("{run}.md"))
+    /// Returns the folder with everything about a run of `project`.
+    pub fn run(&self, project: &str, run: &str) -> PathBuf {
+        self.project_folder(project).join("runs").join(run)
+    }
+
+    /// Returns the folder of the attempt with `id`, whose run belongs to `project`.
+    pub fn attempt(&self, project: &str, id: &str) -> PathBuf {
+        let (run, attempt) = id.split_once('/').unwrap_or((id, ""));
+        self.run(project, run).join("tasks").join(attempt)
+    }
+
+    /// Returns the file that holds the latest report of a run.
+    pub fn report(&self, project: &str, run: &str) -> PathBuf {
+        self.run(project, run).join("report.md")
+    }
+
+    /// Returns the file with the handoff of a run as it was submitted.
+    pub fn handoff(&self, project: &str, run: &str) -> PathBuf {
+        self.run(project, run).join("handoff.toml")
+    }
+
+    /// Returns the folder with the copies of the documents of a run.
+    pub fn documents(&self, project: &str, run: &str) -> PathBuf {
+        self.run(project, run).join("documents")
     }
 
     /// Reads the installation settings. A missing file means the defaults.
@@ -198,7 +224,7 @@ impl Home {
     ///
     /// Returns an error if the file is missing or isn't valid.
     pub fn project(&self, id: &str) -> Result<Project, ConfigError> {
-        read_toml(self.0.join("projects").join(format!("{id}.toml")))
+        read_toml(self.project_folder(id).join("project.toml"))
     }
 }
 

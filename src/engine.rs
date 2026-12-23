@@ -285,9 +285,9 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     conflict.or_else(outside)
 }
 
-/// Returns true if it matters now whether a heavy program runs outside of Ettin.
+/// Returns true if it matters now whether a heavy program runs outside of ettin.
 ///
-/// While heavy work of Ettin runs, such a program is most likely its own.
+/// While heavy work of ettin runs, such a program is most likely its own.
 pub fn needs_free_machine(state: &State) -> bool {
     let wants = |run: &Run| {
         let mut tasks = run.tasks.iter();

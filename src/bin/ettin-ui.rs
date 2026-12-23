@@ -9,11 +9,11 @@ use ettin::dashboard::Dashboard;
 use std::error::Error;
 use std::path::PathBuf;
 
-/// Show the runs of Ettin and approve new ones.
+/// Show the runs of ettin and approve new ones.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// The folder with settings and data. Defaults to Ettin in the local application data.
+    /// The folder with settings and data. Defaults to ettin in the local application data.
     #[arg(long, env = "ETTIN_HOME")]
     home: Option<PathBuf>,
 }
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     eframe::run_native(
-        "Ettin",
+        "ettin",
         options,
         Box::new(|creation| {
             Ok(Box::new(Dashboard::new(

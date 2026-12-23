@@ -11,11 +11,12 @@ use crate::config::{ConfigError, Home, Settings};
 use crate::engine::{self, EngineError};
 use crate::evidence;
 use crate::files;
-use crate::handoff::{self, Refused};
+use crate::handoff::{self, Documents, Refused};
 use crate::host::{self, Exit, Launch};
 use crate::ipc::{self, Call, ErrorCode, Reply, Request};
 use crate::model::{
-    Access, Attempt, Ending, Phase, ProcessIdentity, RunControl, State, StopReason, WorkerResult,
+    Access, Attempt, Ending, Phase, ProcessIdentity, Run, RunControl, State, StopReason,
+    WorkerResult,
 };
 use crate::process;
 use crate::report;
@@ -65,7 +66,7 @@ pub struct Scheduler {
     home: Home,
     /// The source of the current time.
     clock: Clock,
-    /// The Ettin program, which also contains the host.
+    /// The ettin program, which also contains the host.
     program: PathBuf,
     /// The settings read at the start.
     settings: Settings,
@@ -84,7 +85,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Opens the scheduler of `home`. The `program` is the Ettin executable that hosts attempts.
+    /// Opens the scheduler of `home`. The `program` is the ettin executable that hosts attempts.
     ///
     /// # Errors
     ///
@@ -123,6 +124,14 @@ impl Scheduler {
         &self.state
     }
 
+    /// Returns the folder of the attempt with `id`.
+    fn attempt_folder(&self, id: &str) -> PathBuf {
+        let run = id.split('/').next().unwrap_or(id);
+        let project = self.state.runs.get(run).map(|run| run.project.as_str());
+        // Runs are never removed, so an attempt always has one.
+        self.home.attempt(project.unwrap_or_default(), id)
+    }
+
     /// Applies `change` to a copy of the state, saves the difference and only then keeps it.
     fn commit<R>(&mut self, change: impl FnOnce(&mut State) -> R) -> Result<R, StoreError> {
         let mut after = self.state.clone();
@@ -145,8 +154,8 @@ impl Scheduler {
         {
             // The database is the truth. A report that can't be written must not stop the work.
             if let Err(error) = files::write_atomic(
-                &self.home.report(&run.id),
-                &report::render(&self.state, run, now),
+                &self.home.report(&run.project, &run.id),
+                report::render(&self.state, run, now),
             ) {
                 tracing::warn!(run = run.id, %error, "Could not write a report.");
             }
@@ -170,7 +179,7 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Finds out whether a program outside of Ettin needs the machine.
+    /// Finds out whether a program outside of ettin needs the machine.
     fn look_outside(&mut self) -> Result<(), StoreError> {
         let names = &self.settings.machine.heavy_programs;
         let program = if names.is_empty() || !engine::needs_free_machine(&self.state) {
@@ -210,7 +219,7 @@ impl Scheduler {
     /// Finds out whether a host claimed `attempt`, and withdraws it when none will.
     fn observe_reserved(&mut self, attempt: &Attempt) -> Result<(), StoreError> {
         let id = attempt.id();
-        let folder = self.home.attempt(&id);
+        let folder = self.attempt_folder(&id);
         let mut claim = claim::read(&folder);
         if let Ok(None) = claim {
             if let Some((child, since)) = self.launched.get_mut(&id)
@@ -279,9 +288,10 @@ impl Scheduler {
             return false;
         };
         let adapter = adapter::adapter(provider.adapter);
+        let stream = host::stream_file(&self.attempt_folder(&attempt.id()));
         let offset = self.searched.entry(attempt.id()).or_default();
         let read = || -> io::Result<Vec<u8>> {
-            let mut file = File::open(host::stream_file(&self.home.attempt(&attempt.id())))?;
+            let mut file = File::open(&stream)?;
             file.seek(SeekFrom::Start(*offset))?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -305,7 +315,7 @@ impl Scheduler {
         let Some(attempt) = self.state.attempts.get(id).cloned() else {
             return Ok(());
         };
-        let folder = self.home.attempt(id);
+        let folder = self.attempt_folder(id);
         let session = self.read_session(&attempt);
         let stop = match attempt.phase {
             Phase::Running { stop, .. } => stop,
@@ -345,7 +355,7 @@ impl Scheduler {
 
     /// Reads the output of an ended attempt with the adapter of its provider.
     fn read_session(&self, attempt: &Attempt) -> Session {
-        let folder = self.home.attempt(&attempt.id());
+        let folder = self.attempt_folder(&attempt.id());
         let crash = |detail: &str| Session {
             ending: Ending::Crash {
                 detail: detail.to_owned(),
@@ -383,7 +393,7 @@ impl Scheduler {
 
     /// Returns the reasons not to accept `result`.
     fn find_gaps(&self, attempt: &Attempt, result: &WorkerResult) -> io::Result<Vec<String>> {
-        let folder = self.home.attempt(&attempt.id());
+        let folder = self.attempt_folder(&attempt.id());
         let missing = || {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -462,7 +472,7 @@ impl Scheduler {
         let task = run.task(&attempt.task).ok_or_else(|| missing("task"))?;
         let provider = self.settings.providers.get(&attempt.provider);
         let provider = provider.ok_or_else(|| missing("provider in the settings"))?;
-        let folder = self.home.attempt(id);
+        let folder = self.attempt_folder(id);
         fs::create_dir_all(&folder)?;
         let mut baseline = BTreeMap::new();
         for workspace in task
@@ -502,7 +512,7 @@ impl Scheduler {
         files::write_atomic(&host::schema_file(&folder), adapter::SCHEMA)?;
         files::write_atomic(
             &host::prompt_file(&folder),
-            &report::prompt(&self.state, run, task),
+            report::prompt(&self.state, run, task),
         )?;
         files::write_json(&host::launch_file(&folder), &launch)?;
         Command::new(&self.program)
@@ -593,11 +603,21 @@ impl Scheduler {
     /// Adds the handoff in `text`, submitted by `by`, as a run that waits for approval.
     fn submit(&mut self, text: &str, by: &str) -> Result<Reply, StoreError> {
         let now = self.clock.now();
-        let run = match self.read_handoff(text, by) {
-            Ok(run) => run,
+        let (run, documents) = match self.read_handoff(text, by) {
+            Ok(read) => read,
             Err(refused) => return Ok(Reply::error(ErrorCode::Refused, refused.to_string())),
         };
         let id = run.id.clone();
+        if !self
+            .state
+            .runs
+            .keys()
+            .any(|known| known.eq_ignore_ascii_case(&id))
+            && let Err(error) = self.save_handoff(&run, text, &documents)
+        {
+            let problem = format!("the handoff can't be saved: {error}");
+            return Ok(Reply::error(ErrorCode::Refused, problem));
+        }
         let created = match self.commit(|state| engine::submit(state, run))? {
             Ok(created) => created,
             Err(error) => return Ok(refusal(&error)),
@@ -606,29 +626,53 @@ impl Scheduler {
         Ok(Reply::Submitted { created, run })
     }
 
+    /// Saves the text and the documents of a new `run`, before anything refers to them.
+    fn save_handoff(&self, run: &Run, text: &str, documents: &Documents) -> io::Result<()> {
+        // Only a crash right before the run was saved leaves an older copy behind.
+        match fs::remove_dir_all(&documents.folder) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        for (path, content) in &documents.files {
+            files::write_atomic(&documents.folder.join(path), content)?;
+        }
+        files::write_atomic(&self.home.handoff(&run.project, &run.id), text)
+    }
+
     /// Reads and resolves a handoff with the current settings of its project.
-    fn read_handoff(&self, text: &str, by: &str) -> Result<crate::model::Run, Refused> {
+    fn read_handoff(&self, text: &str, by: &str) -> Result<(Run, Documents), Refused> {
         let handoff = handoff::parse(text)?;
-        // The project name becomes a file name, so it is checked before it is used.
-        if let Some(problem) = handoff::id_problem(&handoff.project) {
-            return Err(Refused(vec![problem]));
+        // Both names become folders, so they are checked before they are used.
+        let ids = [&handoff.project, &handoff.id];
+        let problems: Vec<String> = ids
+            .into_iter()
+            .filter_map(|id| handoff::id_problem(id))
+            .collect();
+        if !problems.is_empty() {
+            return Err(Refused(problems));
         }
         let project = self
             .home
             .project(&handoff.project)
             .map_err(|error| Refused(vec![error.to_string()]))?;
         let providers: BTreeSet<String> = self.settings.providers.keys().cloned().collect();
-        let run = handoff::resolve(handoff, &project, &providers, by, self.clock.now())?;
-        self.refuse_own_files(&run)?;
-        Ok(run)
+        let folder = self.home.documents(&handoff.project, &handoff.id);
+        let documents = handoff::read_documents(&handoff, &project, folder)?;
+        let now = self.clock.now();
+        let run = handoff::resolve(handoff, &project, &providers, &documents, by, now)?;
+        self.refuse_own_files(&run, &documents.folder)?;
+        Ok((run, documents))
     }
 
     /// Refuses a run that could reach the files of the scheduler, which decide what is true.
-    fn refuse_own_files(&self, run: &crate::model::Run) -> Result<(), Refused> {
+    ///
+    /// Only the copies in `documents` are meant to be read.
+    fn refuse_own_files(&self, run: &Run, documents: &Path) -> Result<(), Refused> {
         let full = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let home = full(self.home.path());
         let workspaces = run.tasks.iter().flat_map(|task| &task.spec.workspaces);
         let names: BTreeSet<&str> = workspaces
+            .filter(|workspace| workspace.path != documents)
             .filter(|workspace| {
                 let path = full(&workspace.path);
                 path.starts_with(&home) || home.starts_with(&path)
@@ -639,7 +683,7 @@ impl Scheduler {
             return Ok(());
         }
         let problem =
-            |name| format!("workspace '{name}' contains or is part of Ettin's own folder");
+            |name| format!("workspace '{name}' contains or is part of ettin's own folder");
         Err(Refused(names.into_iter().map(problem).collect()))
     }
 

@@ -46,8 +46,7 @@ fn dependencies_run_in_order() {
             find(&scheduler, "night", id).outcome
         );
     }
-    let prompt =
-        fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/review/1"))).unwrap();
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("night/review/1"))).unwrap();
     assert!(prompt.contains("fact from build") && !prompt.contains("fact from audit"));
 }
 
@@ -241,7 +240,7 @@ fn shared_services_survive() {
     let fixture = Fixture::new();
     let names = [format!("ettin-service-{}.exe", std::process::id())];
     let service = fixture.copy_agent(&names[0]);
-    let project = fixture.home.path().join("projects/alpha.toml");
+    let project = fixture.home.path().join("projects/alpha/project.toml");
     let check = format!(
         "\n[checks.serve]\nprogram = '{}'\nargs = ['start-service', '{}']\nworkspace = 'code'\n",
         env!("CARGO_BIN_EXE_ettin-fake-agent"),
@@ -311,7 +310,7 @@ fn quota_pauses_only_its_provider() {
     assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
     assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Done, 1));
     assert_eq!(find(&scheduler, "night", "a").repairs, 0);
-    let prompt = fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/a/2"))).unwrap();
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("night/a/2"))).unwrap();
     assert!(prompt.contains("This is attempt 2") && prompt.contains("cut off by the provider"));
 }
 
@@ -358,8 +357,8 @@ fn late_overage_pauses_the_provider() {
     fixture.start(&mut scheduler, "night", &task("a", "claude", "", script));
     let id = scheduler.reserve().unwrap().remove(0);
     scheduler.launch(&id).unwrap();
-    wait_for(|| host::exit_file(&fixture.home.attempt(&id)).exists());
-    let Some(Claim::Host(host)) = claim::read(&fixture.home.attempt(&id)).unwrap() else {
+    wait_for(|| host::exit_file(&fixture.attempt(&id)).exists());
+    let Some(Claim::Host(host)) = claim::read(&fixture.attempt(&id)).unwrap() else {
         panic!()
     };
     wait_for(|| !process::is_alive(host));
@@ -602,7 +601,7 @@ fn reviews_reopen_once() {
         };
         assert_eq!(progress(&scheduler, "night", "ship"), shipped);
         let prompt =
-            fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/work/2"))).unwrap();
+            fs::read_to_string(host::prompt_file(&fixture.attempt("night/work/2"))).unwrap();
         assert!(prompt.contains("It leaks."));
     }
 }
@@ -624,7 +623,7 @@ fn crash_before_the_host_starts() {
     fixture.finish(&mut scheduler);
     assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
     assert_eq!(
-        claim::read(&fixture.home.attempt("night/a/1")).unwrap(),
+        claim::read(&fixture.attempt("night/a/1")).unwrap(),
         Some(Claim::Withdrawn)
     );
 }
@@ -647,7 +646,7 @@ fn crash_before_the_host_claims() {
     fixture.finish(&mut scheduler);
     // Either side may win the claim, but only one agent may ever have run.
     assert_eq!(progress(&scheduler, "night", "a").0, TaskStatus::Done);
-    let ran = |id: &String| host::stream_file(&fixture.home.attempt(id)).exists();
+    let ran = |id: &String| host::stream_file(&fixture.attempt(id)).exists();
     assert_eq!(order(&scheduler).iter().filter(|id| ran(id)).count(), 1);
 }
 
@@ -662,7 +661,7 @@ fn late_host_backs_off() {
         &task("a", "claude", "write = ['code']", ""),
     );
     let id = scheduler.reserve().unwrap().remove(0);
-    let folder = fixture.home.attempt(&id);
+    let folder = fixture.attempt(&id);
     claim::take(&folder, Claim::Withdrawn).unwrap();
     scheduler.launch(&id).unwrap();
     fixture.finish(&mut scheduler);
@@ -694,7 +693,7 @@ fn restart_adopts_workers() {
         drop(scheduler);
         if ends_unseen {
             fs::write(&gate, "").unwrap();
-            wait_for(|| host::exit_file(&fixture.home.attempt("night/a/1")).exists());
+            wait_for(|| host::exit_file(&fixture.attempt("night/a/1")).exists());
         }
         let mut scheduler = fixture.open();
         scheduler.tick().unwrap();
@@ -717,7 +716,7 @@ fn time_limit_ends_the_whole_worker() {
         "night",
         &task("a", "claude", "write = ['code']", &script),
     );
-    let stream = host::stream_file(&fixture.home.attempt("night/a/1"));
+    let stream = host::stream_file(&fixture.attempt("night/a/1"));
     wait_for(|| {
         scheduler.tick().unwrap();
         stream.exists()
@@ -915,5 +914,79 @@ fn morning_report() {
         assert!(text.contains(part), "'{part}' is missing in: {text}");
     }
     assert!(!text.contains("example.com") && !text.contains("sk-ant"));
-    assert!(fixture.home.report("night").exists());
+    assert!(fixture.home.report("alpha", "night").exists());
+}
+
+/// Checks that a run keeps its own copies of the documents, and that no handoff can reach others.
+#[test]
+fn documents_are_copied_into_the_run() {
+    let fixture = Fixture::new();
+    let project = fixture.home.path().join("projects/alpha/project.toml");
+    let notes = fixture.path("alpha", "notes");
+    fs::create_dir_all(notes.join("deep")).unwrap();
+    fs::write(notes.join("deep/plan.md"), "first plan").unwrap();
+    let rules = fixture.path("alpha", "rules.md");
+    fs::write(&rules, "be kind").unwrap();
+    fs::write(fixture.path("alpha", "secret.txt"), "hidden").unwrap();
+    let offered = format!(
+        "\n[documents]\nnotes = '{}'\nrules = '{}'\n",
+        notes.display(),
+        rules.display()
+    );
+    fs::write(&project, fs::read_to_string(&project).unwrap() + &offered).unwrap();
+
+    let mut scheduler = fixture.open();
+    let ask = |id: &str, documents: &str| {
+        let tasks = format!("documents = [{documents}]\n") + &task("a", "claude", "", "");
+        handoff(id, "alpha", &tasks)
+    };
+    for bad in [
+        "'notes/../secret.txt'",
+        "'notes/missing.md'",
+        "'notes'",
+        "'other/x.md'",
+        "'rules/x'",
+    ] {
+        let text = ask("bad", bad);
+        let by = "test".to_owned();
+        let reply = request(&mut scheduler, Request::Submit { text, by });
+        assert!(
+            matches!(&reply, Reply::Error { code: ErrorCode::Refused, message } if message.contains("document '")),
+            "{bad}: {reply:?}"
+        );
+    }
+    assert!(!fixture.home.run("alpha", "bad").exists());
+
+    let text = ask("night", "'notes/deep/plan.md', 'rules'");
+    assert!(submit(&mut scheduler, &text));
+    assert!(!submit(&mut scheduler, &text));
+    // An edit after the submission must neither reach the agent nor pass as the same plan.
+    fs::write(notes.join("deep/plan.md"), "second plan").unwrap();
+    let by = "test".to_owned();
+    let changed = request(
+        &mut scheduler,
+        Request::Submit {
+            text: text.clone(),
+            by,
+        },
+    );
+    assert!(matches!(
+        changed,
+        Reply::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+    approve(&mut scheduler, "night");
+    fixture.finish(&mut scheduler);
+    let task = find(&scheduler, "night", "a");
+    assert_eq!(task.status, TaskStatus::Done, "{}", task.outcome);
+    let folder = fixture.home.documents("alpha", "night");
+    let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap();
+    assert_eq!(read("notes/deep/plan.md"), "first plan");
+    assert_eq!(read("rules/rules.md"), "be kind");
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("night/a/1"))).unwrap();
+    assert!(prompt.contains(&format!("{} (read only)", folder.display())));
+    let kept = fs::read_to_string(fixture.home.handoff("alpha", "night")).unwrap();
+    assert_eq!(kept, text);
 }

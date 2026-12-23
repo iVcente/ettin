@@ -27,7 +27,7 @@ fn real_adapters() -> Fixture {
 
 /// Prepares an attempt by hand, whose agent follows `script`, and returns its folder.
 fn prepare(fixture: &Fixture, adapter: AdapterKind, args: &[&str], script: &str) -> PathBuf {
-    let folder = fixture.home.attempt("night/a/1");
+    let folder = fixture.attempt("night/a/1");
     let launch = Launch {
         attempt: "night/a/1".to_owned(),
         number: 1,
@@ -43,7 +43,7 @@ fn prepare(fixture: &Fixture, adapter: AdapterKind, args: &[&str], script: &str)
     files::write_json(&host::launch_file(&folder), &launch).unwrap();
     files::write_atomic(
         &host::prompt_file(&folder),
-        &format!("```script\n{script}\n```"),
+        format!("```script\n{script}\n```"),
     )
     .unwrap();
     folder
@@ -83,7 +83,7 @@ fn both_agents_finish_work() {
     for id in ["build", "fix"] {
         assert_eq!(progress(&scheduler, "night", id), (TaskStatus::Done, 1));
         assert_eq!(find(&scheduler, "night", id).outcome, "Ask <email>.");
-        let folder = fixture.home.attempt(&format!("night/{id}/1"));
+        let folder = fixture.attempt(&format!("night/{id}/1"));
         let stream = fs::read_to_string(host::stream_file(&folder)).unwrap();
         assert!(stream.contains("Ask <email>.") && !stream.contains("example.com"));
         let prompt = fs::read_to_string(host::prompt_file(&folder)).unwrap();
@@ -116,7 +116,7 @@ fn relative_home_works() {
     let report = common::client(&fixture, &["report", "night"]).1;
     assert!(report.contains("2 of 2 tasks done"), "{report}");
     // The simulated Codex doesn't read its schema, so the path is checked here.
-    let launch: Launch = files::read_json(&host::launch_file(&fixture.home.attempt("night/b/1")))
+    let launch: Launch = files::read_json(&host::launch_file(&fixture.attempt("night/b/1")))
         .unwrap()
         .unwrap();
     let flag = launch
@@ -165,7 +165,7 @@ fn tools_answer_agents() {
         &task("a", "claude", fields, &script),
     );
     scheduler.tick().unwrap();
-    let folder = fixture.home.attempt("night/a/1");
+    let folder = fixture.attempt("night/a/1");
     wait_for(|| host::stream_file(&folder).exists());
 
     let call = |name: &str| {
@@ -218,7 +218,11 @@ fn own_files_are_out_of_reach() {
         parent.display(),
         attempts.display()
     );
-    fs::write(fixture.home.path().join("projects/alpha.toml"), project).unwrap();
+    fs::write(
+        fixture.home.path().join("projects/alpha/project.toml"),
+        project,
+    )
+    .unwrap();
     let mut scheduler = fixture.open();
     for name in ["all", "attempts"] {
         let text = common::handoff(

@@ -32,7 +32,7 @@ pub enum StoreError {
     /// A row holds something this version doesn't understand.
     #[error("a stored record is not readable: {0}")]
     Record(#[from] serde_json::Error),
-    /// The file belongs to another version of Ettin.
+    /// The file belongs to another version of ettin.
     #[error("the database has version {0}, this program needs version {SCHEMA_VERSION}")]
     Version(i64),
 }

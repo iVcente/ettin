@@ -22,12 +22,12 @@ if (Test-Path -LiteralPath $demo) {
 }
 
 $utf8 = New-Object Text.UTF8Encoding($false)
-foreach ($folder in 'home\projects', 'game\code', 'game\docs', 'website\code') { [void][IO.Directory]::CreateDirectory("$demo\$folder") }
+foreach ($folder in 'home\projects\game', 'home\projects\website', 'game\code', 'game\docs', 'website\code') { [void][IO.Directory]::CreateDirectory("$demo\$folder") }
 $providers = foreach ($name in 'claude', 'codex') { "[providers.$name]`nadapter = 'fake'`nprogram = '$bin\ettin-fake-agent.exe'`n" }
 [IO.File]::WriteAllText("$demo\home\config.toml", ($providers -join "`n"), $utf8)
 $check = "[checks.build]`nprogram = 'cmd.exe'`nargs = ['/d', '/c', 'echo Build succeeded.']`nworkspace = 'code'`n"
-[IO.File]::WriteAllText("$demo\home\projects\game.toml", "[workspaces]`ncode = '$demo\game\code'`ndocs = '$demo\game\docs'`n$check", $utf8)
-[IO.File]::WriteAllText("$demo\home\projects\website.toml", "[workspaces]`ncode = '$demo\website\code'`n$check", $utf8)
+[IO.File]::WriteAllText("$demo\home\projects\game\project.toml", "[workspaces]`ncode = '$demo\game\code'`ndocs = '$demo\game\docs'`n$check", $utf8)
+[IO.File]::WriteAllText("$demo\home\projects\website\project.toml", "[workspaces]`ncode = '$demo\website\code'`n$check", $utf8)
 
 <#
  Describe one simulated task.

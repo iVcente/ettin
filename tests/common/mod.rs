@@ -38,7 +38,7 @@ impl Fixture {
     pub fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let home = Home::new(folder.path().join("home"));
-        fs::create_dir_all(home.path().join("projects")).unwrap();
+        fs::create_dir_all(home.path()).unwrap();
         let agent = env!("CARGO_BIN_EXE_ettin-fake-agent");
         let provider =
             |name| format!("[providers.{name}]\nadapter = 'fake'\nprogram = '{agent}'\n");
@@ -62,11 +62,9 @@ impl Fixture {
                 code.display(),
                 docs.display()
             );
-            fs::write(
-                fixture.home.path().join(format!("projects/{project}.toml")),
-                text,
-            )
-            .unwrap();
+            let folder = fixture.home.path().join("projects").join(project);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("project.toml"), text).unwrap();
         }
         fixture
     }
@@ -74,6 +72,11 @@ impl Fixture {
     /// Returns a path inside a project folder.
     pub fn path(&self, project: &str, inner: &str) -> PathBuf {
         self.folder.path().join(project).join(inner)
+    }
+
+    /// Returns the folder of an attempt of the project `alpha`.
+    pub fn attempt(&self, id: &str) -> PathBuf {
+        self.home.attempt("alpha", id)
     }
 
     /// Makes a copy of the simulated agent called `name`, so its processes can be told apart.

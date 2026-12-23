@@ -39,7 +39,7 @@ pub struct Job<'a> {
     pub spec: &'a TaskSpec,
     /// The settings of the provider.
     pub provider: &'a Provider,
-    /// The Ettin program, which also contains the tool server.
+    /// The ettin program, which also contains the tool server.
     pub ettin: &'a Path,
 }
 
@@ -278,7 +278,7 @@ mod tests {
             directory: &spec.workspaces[0].path,
             spec: &spec,
             provider: &provider,
-            ettin: Path::new("C:\\Ettin\\ettin.exe"),
+            ettin: Path::new("C:\\ettin\\ettin.exe"),
         })
     }
 

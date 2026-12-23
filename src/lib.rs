@@ -1,4 +1,4 @@
-//! Ettin coordinates coding agents across local projects.
+//! ettin coordinates coding agents across local projects.
 //!
 //! One scheduler process owns every decision. The command line, and later the dashboard, are clients
 //! that send it requests, so work continues when they close.

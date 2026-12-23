@@ -1,4 +1,4 @@
-# Ettin
+# ettin
 
 Coordinates coding agents across local projects on one Windows PC. Named after the two-headed giant: one body, several heads that work on their own.
 
@@ -39,7 +39,7 @@ ettin resume-provider <name>   # after a sign-in problem or too many usage limit
 ettin drain                    # finish current attempts, then end the scheduler
 ```
 
-`--json` prints one line of JSON. `--home <folder>` or `ETTIN_HOME` replaces the default folder `%LOCALAPPDATA%\Ettin`. Reading works without a running scheduler.
+`--json` prints one line of JSON. `--home <folder>` or `ETTIN_HOME` replaces the default folder `%LOCALAPPDATA%\ettin`. Reading works without a running scheduler.
 
 | Exit code | Meaning |
 |---|---|
@@ -145,10 +145,10 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | Shell | None | Inside the sandbox, without network |
 | Checks | Through `run_check` | Through `run_check` |
 
-- **Checks run outside the agent.** Agents call the tool `run_check`, which passes the request to Ettin and only knows the commands of the approved plan. Agents can't write evidence themselves, and a workspace that contains Ettin's own folder is refused.
-- **Only subscriptions pay.** Before each session Ettin asks the agent program about its account, without using a model. It refuses API keys and signed-out accounts, and removes variables that could switch the account.
-- **Claude Code** reports paid usage while it works. Ettin ends the session at the first such report, so one request may already have been charged if extra usage is on.
-- **Codex** never reports it and spends existing credits on its own after the plan limit. So Ettin refuses to start Codex while the account has any credits.
+- **Checks run outside the agent.** Agents call the tool `run_check`, which passes the request to ettin and only knows the commands of the approved plan. Agents can't write evidence themselves, and a workspace that contains ettin's own folder is refused.
+- **Only subscriptions pay.** Before each session ettin asks the agent program about its account, without using a model. It refuses API keys and signed-out accounts, and removes variables that could switch the account.
+- **Claude Code** reports paid usage while it works. ettin ends the session at the first such report, so one request may already have been charged if extra usage is on.
+- **Codex** never reports it and spends existing credits on its own after the plan limit. So ettin refuses to start Codex while the account has any credits.
 - **Output is cleaned** of credentials and email addresses before it is saved. The logs of checks are saved as they are.
 
 ## Tests
@@ -165,5 +165,5 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 - Checks run without a sandbox, and a build or a test runs code that the agent just wrote. Only a check that runs no project code avoids that.
 - Codex needs a Windows version with its `mxc` sandbox. The other kinds need an administrator or protect less.
 - Ending an attempt ends every process it started, except one that asks Windows to leave the job, like Unreal's shared Zen server. An agent with a shell could start such a process too. It stays inside the agent's sandbox.
-- Ettin looks for `heavy_programs` only before it starts a heavy or quiet task. If you open an editor while one runs, both compete for the machine.
-- Ettin doesn't see the locks of the PowerShell coordinator. Don't run both coordinators at once.
+- ettin looks for `heavy_programs` only before it starts a heavy or quiet task. If you open an editor while one runs, both compete for the machine.
+- ettin doesn't see the locks of the PowerShell coordinator. Don't run both coordinators at once.

@@ -1,4 +1,4 @@
-//! Helpers for the files that Ettin keeps and for the workspaces it watches.
+//! Helpers for the files that ettin keeps and for the workspaces it watches.
 
 use crate::model::Workspace;
 use regex::Regex;
@@ -97,19 +97,19 @@ pub fn clean_line(line: &str) -> String {
     }
 }
 
-/// Writes `text` to `path` so that readers never see half of it.
+/// Writes `content` to `path` so that readers never see half of it.
 ///
 /// # Errors
 ///
 /// Returns an error if the folder or the file can't be written.
-pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, text)?;
+    fs::write(&temporary, content)?;
     fs::rename(&temporary, path)
 }
 
@@ -119,7 +119,7 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 ///
 /// Returns an error if the value can't be represented or the file can't be written.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    write_atomic(path, &serde_json::to_string_pretty(value)?)
+    write_atomic(path, serde_json::to_string_pretty(value)?)
 }
 
 /// Reads a JSON file. A missing file is `None`.

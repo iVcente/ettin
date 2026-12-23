@@ -32,7 +32,7 @@ const EXIT_FORBIDDEN: u8 = 7;
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// The folder with settings and data. Defaults to Ettin in the local application data.
+    /// The folder with settings and data. Defaults to ettin in the local application data.
     #[arg(long, global = true, env = "ETTIN_HOME")]
     home: Option<PathBuf>,
     /// Print the reply as one line of JSON.

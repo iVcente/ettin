@@ -15,7 +15,7 @@ use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
 use crate::report;
-use backend::{AttemptFiles, Update};
+use backend::{AttemptFiles, Update, Watched};
 use egui::{Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
@@ -62,7 +62,7 @@ pub struct Dashboard {
     /// The selected attempt number. `None` follows the latest one.
     attempt: Option<u32>,
     /// The attempt that the backend watches.
-    watched: Option<String>,
+    watched: Option<Watched>,
     /// The page of the selected run.
     page: Page,
     /// The run and the plan digest in the approval dialog, while it is open.
@@ -72,7 +72,7 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    /// Creates the dashboard of `home` inside `context`. The `program` is the Ettin executable.
+    /// Creates the dashboard of `home` inside `context`. The `program` is the ettin executable.
     pub fn new(context: &egui::Context, home: Home, program: PathBuf, clock: Clock) -> Self {
         theme::install(context);
         let waker = context.clone();
@@ -161,7 +161,9 @@ impl Dashboard {
                 let chosen = attempts
                     .iter()
                     .find(|attempt| Some(attempt.number) == self.attempt);
-                chosen.or(attempts.last()).map(|attempt| attempt.id())
+                let attempt = chosen.or(attempts.last())?.id();
+                let project = self.state.runs.get(run)?.project.clone();
+                Some(Watched { project, attempt })
             });
         if selected != self.watched {
             self.watched.clone_from(&selected);
@@ -241,7 +243,7 @@ impl Dashboard {
     /// Draws the state of the scheduler and of every provider.
     fn show_status(&mut self, ui: &mut Ui, now: Timestamp) {
         ui.horizontal(|ui| {
-            ui.heading("Ettin");
+            ui.heading("ettin");
             ui.add_space(8.0);
             let (color, text) = match self.connection {
                 Connection::Unknown => (theme::WEAK, "Looking for the scheduler"),

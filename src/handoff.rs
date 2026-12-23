@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 /// The longest ID, which keeps the folders of an attempt well below the Windows path limit.
 const MAX_ID_LENGTH: usize = 48;
 
+/// The largest document that is copied into a run.
+const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The name of the read-only workspace with the documents of a run.
+pub const DOCUMENTS: &str = "documents";
+
 /// Names that Windows doesn't allow for files, whatever their extension.
 const RESERVED_NAMES: [&str; 22] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -34,6 +40,9 @@ pub struct Handoff {
     pub title: String,
     /// How many hours after the approval new attempts may still start.
     pub window_hours: Option<u32>,
+    /// Documents of the project that every task may read, each as `name` or `name/path/to/file`.
+    #[serde(default)]
+    pub documents: Vec<String>,
     /// The tasks in order of priority.
     #[serde(rename = "task")]
     pub tasks: Vec<HandoffTask>,
@@ -99,6 +108,74 @@ pub fn id_problem(id: &str) -> Option<String> {
     None
 }
 
+/// The documents of a handoff, read once so that later edits don't change an approved plan.
+#[derive(Debug, Clone)]
+pub struct Documents {
+    /// The folder where the copies belong.
+    pub folder: PathBuf,
+    /// The contents by their path inside the folder.
+    pub files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// Reads the documents that `handoff` asks for. The copies belong into `folder`.
+///
+/// # Errors
+///
+/// Returns every document that `project` doesn't offer or that can't be read.
+pub fn read_documents(
+    handoff: &Handoff,
+    project: &Project,
+    folder: PathBuf,
+) -> Result<Documents, Refused> {
+    let mut problems = Vec::new();
+    let mut files = BTreeMap::new();
+    for wanted in &handoff.documents {
+        match read_document(wanted, project) {
+            Ok((path, content)) => {
+                files.insert(path, content);
+            }
+            Err(problem) => problems.push(format!("document '{wanted}' {problem}")),
+        }
+    }
+    if problems.is_empty() {
+        Ok(Documents { folder, files })
+    } else {
+        Err(Refused(problems))
+    }
+}
+
+/// Returns the content of the document `wanted` and its path among the copies, or what is wrong.
+fn read_document(wanted: &str, project: &Project) -> Result<(PathBuf, Vec<u8>), String> {
+    let unreadable = |error: std::io::Error| format!("can't be read: {error}");
+    let (name, inner) = wanted.split_once('/').unwrap_or((wanted, ""));
+    let source = project
+        .documents
+        .get(name)
+        .ok_or("is not offered by the project")?;
+    let source = std::fs::canonicalize(source).map_err(unreadable)?;
+    let (file, inner) = if inner.is_empty() {
+        let own = source.file_name().map(PathBuf::from).unwrap_or_default();
+        (source, own)
+    } else {
+        let full = std::fs::canonicalize(source.join(inner)).map_err(unreadable)?;
+        // The resolved path decides, so neither '..' nor a link leads to another place.
+        let own = full
+            .strip_prefix(&source)
+            .map(Path::to_owned)
+            .map_err(|_| "is outside of its folder")?;
+        (full, own)
+    };
+    let meta = std::fs::metadata(&file).map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err("is not a file".to_owned());
+    }
+    if meta.len() > MAX_DOCUMENT_BYTES {
+        return Err(format!("is larger than {MAX_DOCUMENT_BYTES} bytes"));
+    }
+    let content = std::fs::read(&file).map_err(unreadable)?;
+    Ok((Path::new(name).join(inner), content))
+}
+
 /// Checks `handoff` against its `project` and turns it into a run that waits for approval.
 ///
 /// Every name is resolved here, so later edits to the project never change an approved plan.
@@ -111,6 +188,7 @@ pub fn resolve(
     handoff: Handoff,
     project: &Project,
     providers: &BTreeSet<String>,
+    documents: &Documents,
     submitted_by: &str,
     now: Timestamp,
 ) -> Result<Run, Refused> {
@@ -140,6 +218,21 @@ pub fn resolve(
             &mut problems,
         ));
     }
+    if !documents.files.is_empty() {
+        if project.workspaces.contains_key(DOCUMENTS) {
+            problems.push(format!(
+                "no workspace of the project can be called '{DOCUMENTS}'"
+            ));
+        }
+        for spec in &mut specs {
+            spec.workspaces.push(Workspace {
+                name: DOCUMENTS.to_owned(),
+                path: documents.folder.clone(),
+                access: Access::Read,
+                ignore: Vec::new(),
+            });
+        }
+    }
     if let Some(stuck) = find_cycle(&handoff.tasks, &known) {
         problems.push(format!(
             "these tasks wait for each other: {}",
@@ -150,7 +243,7 @@ pub fn resolve(
         return Err(Refused(problems));
     }
     Ok(Run {
-        digest: digest(&handoff, &specs),
+        digest: digest(&handoff, &specs, documents),
         id: handoff.id,
         project: handoff.project,
         title: handoff.title,
@@ -286,13 +379,19 @@ fn find_cycle(tasks: &[HandoffTask], known: &BTreeSet<&str>) -> Option<Vec<Strin
 }
 
 /// Returns a digest of everything an approval covers.
-fn digest(handoff: &Handoff, specs: &[TaskSpec]) -> String {
+fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> String {
+    let hashes: BTreeMap<&PathBuf, String> = documents
+        .files
+        .iter()
+        .map(|(path, content)| (path, crate::files::hex(&Sha256::digest(content))))
+        .collect();
     let plan = (
         &handoff.id,
         &handoff.project,
         &handoff.title,
         handoff.window_hours,
         specs,
+        hashes,
     );
     let bytes = serde_json::to_vec(&plan).expect("a plan only holds types that JSON can represent");
     crate::files::hex(&Sha256::digest(bytes))
