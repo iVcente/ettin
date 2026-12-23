@@ -8,7 +8,7 @@ use common::{Fixture, PATIENCE, handoff, submit, task, wait_for};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use ettin::dashboard::Dashboard;
+use ettin::dashboard::{Dashboard, Programs};
 use ettin::files;
 use ettin::ipc;
 use ettin::store::Store;
@@ -124,7 +124,7 @@ fn new_versions_are_installed() {
     assert_eq!(package.version.to_string(), "99.0.0");
     assert!(setup.is_untouched());
     setup.installation.install(&package).unwrap();
-    setup.installation.open_dashboard().unwrap();
+    setup.installation.open_dashboard(package.version).unwrap();
     let new = fs::read(env!("CARGO_BIN_EXE_ettin-fake-agent")).unwrap();
     for name in ["ettin.exe", "ettin-ui.exe"] {
         assert_eq!(fs::read(home.app().join(name)).unwrap(), new);
@@ -190,7 +190,7 @@ fn broken_versions_are_undone() {
         let result = setup
             .installation
             .install(&package)
-            .and_then(|()| setup.installation.open_dashboard());
+            .and_then(|()| setup.installation.open_dashboard(package.version));
         assert!(matches!(result, Err(UpdateError::Broken(_))), "{result:?}");
         assert!(setup.is_untouched(), "{problem}");
     }
@@ -237,14 +237,16 @@ fn dashboard_updates_between_attempts() {
     wait_for(|| ettin::host::stream_file(&fixture.attempt("busy/a/1")).exists());
 
     let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
-    let program = home.app().join("ettin.exe");
-    let installation = Some(setup.installation.clone());
+    let programs = Programs {
+        ettin: home.app().join("ettin.exe"),
+        installation: Some(setup.installation.clone()),
+        search: |_| None,
+    };
     let builder = Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
         .wgpu();
-    let mut window = builder.build_eframe(move |creation| {
-        Dashboard::new(&creation.egui_ctx, home, program, installation, clock)
-    });
+    let mut window = builder
+        .build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, programs, clock));
     let mut wait_for_text = |text: &str| {
         let started = Instant::now();
         while window.query_all_by_label_contains(text).next().is_none() {
@@ -269,4 +271,23 @@ fn dashboard_updates_between_attempts() {
         state.runs["busy"].task("a").unwrap().status,
         ettin::model::TaskStatus::Done
     );
+}
+
+/// Checks that the installer can end an idle scheduler, but not one with a running agent.
+#[test]
+fn installers_wait_for_agents() {
+    let fixture = Fixture::new();
+    ettin::update::make_way(&fixture.home).unwrap();
+    let gate = fixture.path("alpha", "gate");
+    let script = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let mut scheduler = fixture.open();
+    fixture.start(&mut scheduler, "busy", &task("a", "claude", "", &script));
+    let calls = ipc::listen(&fixture.home, std::env::current_exe().unwrap()).unwrap();
+    let server = thread::spawn(move || scheduler.run(&calls).unwrap());
+    wait_for(|| ettin::host::stream_file(&fixture.attempt("busy/a/1")).exists());
+    let result = ettin::update::make_way(&fixture.home);
+    assert!(matches!(result, Err(UpdateError::Busy)), "{result:?}");
+    fs::write(gate, "").unwrap();
+    wait_for(|| ettin::update::make_way(&fixture.home).is_ok());
+    server.join().unwrap();
 }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The longest ID, which keeps the folders of an attempt well below the Windows path limit.
-const MAX_ID_LENGTH: usize = 48;
+pub const MAX_ID_LENGTH: usize = 48;
 
 /// The largest document that is copied into a run.
 const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -94,10 +94,14 @@ pub fn parse(text: &str) -> Result<Handoff, Refused> {
     toml::from_str(text).map_err(|error| Refused(vec![error.to_string()]))
 }
 
+/// Returns whether IDs may contain `character`.
+pub fn is_id_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+}
+
 /// Returns why `id` can't be used, or `None` if it can. IDs become file names.
 pub fn id_problem(id: &str) -> Option<String> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if id.is_empty() || id.len() > MAX_ID_LENGTH || !id.chars().all(allowed) {
+    if id.is_empty() || id.len() > MAX_ID_LENGTH || !id.chars().all(is_id_character) {
         return Some(format!(
             "'{id}' is not a valid ID, use 1 to {MAX_ID_LENGTH} letters, digits, '-' or '_'"
         ));

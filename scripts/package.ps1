@@ -1,12 +1,15 @@
 <#
- Build the programs and pack them for a release. Nothing is uploaded.
- The result is dist\ettin-<version>-win-x64.zip, the name that updates look for.
+ Build the programs, the package for updates and the installer. Nothing is uploaded.
+ The results in dist are ettin-<version>-win-x64.zip, the name that updates look for, and ettin-<version>-setup.exe.
+ It needs Inno Setup 6, for example from: winget install JRSoftware.InnoSetup
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Select-String -LiteralPath "$root\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $stage = Join-Path $root "dist\ettin-$version-win-x64"
 $release = Join-Path $root 'target\release'
+$compiler = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $compiler) { throw 'Inno Setup 6 is missing.' }
 
 # Cargo reports progress on the error stream, which is not a failure
 $ErrorActionPreference = 'Continue'
@@ -20,10 +23,12 @@ if ($built -ne 0) { throw 'The build failed.' }
 
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 [void][IO.Directory]::CreateDirectory($stage)
-foreach ($file in "$release\ettin.exe", "$release\ettin-ui.exe", "$root\README.md") { Copy-Item -LiteralPath $file -Destination $stage }
-if (Test-Path -LiteralPath "$root\LICENSE") { Copy-Item -LiteralPath "$root\LICENSE" -Destination $stage }
+foreach ($file in "$release\ettin.exe", "$release\ettin-ui.exe", "$root\README.md", "$root\LICENSE") { Copy-Item -LiteralPath $file -Destination $stage }
 $said = & "$stage\ettin.exe" --version
 if ($said -ne "ettin $version") { throw "The program calls itself '$said' instead of 'ettin $version'." }
 Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
-Write-Host "Wrote $stage.zip"
-Write-Host "SHA-256 $((Get-FileHash -LiteralPath "$stage.zip" -Algorithm SHA256).Hash.ToLower())"
+& $compiler /Qp "/DVersion=$version" "/DSource=$stage" "/DOutput=$root\dist" "$PSScriptRoot\installer.iss"
+if ($LASTEXITCODE -ne 0) { throw 'The installer could not be compiled.' }
+foreach ($file in "$stage.zip", "$root\dist\ettin-$version-setup.exe") {
+	Write-Host "$file $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower())"
+}

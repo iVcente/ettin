@@ -1,0 +1,265 @@
+//! Writes the files that a person would otherwise have to write by hand.
+//!
+//! Only the dashboard uses this. A command for it would let an agent widen its own access.
+
+use crate::adapter;
+use crate::config::{AdapterKind, Home};
+use crate::files;
+use crate::handoff;
+use crate::model::Ending;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Finds the program of an agent on this computer.
+pub type Search = fn(AdapterKind) -> Option<PathBuf>;
+
+/// The agents that the setup offers: the provider name, the name for people and the adapter.
+const AGENTS: [(&str, &str, AdapterKind); 2] = [
+    ("claude", "Claude Code", AdapterKind::Claude),
+    ("codex", "Codex", AdapterKind::Codex),
+];
+
+/// The programs that heavy work waits for unless the settings say otherwise.
+const HEAVY_PROGRAMS: [&str; 2] = ["UnrealEditor.exe", "UnrealEditor-Cmd.exe"];
+
+/// Why a file wasn't written.
+#[derive(Debug, thiserror::Error)]
+pub enum SetupError {
+    /// The input can't be used.
+    #[error("{0}")]
+    Refused(String),
+    /// There is something already, which is never overwritten.
+    #[error("{0} exists already")]
+    Exists(PathBuf),
+    /// The content can't be written as TOML.
+    #[error("the settings can't be written: {0}")]
+    Format(#[from] toml::ser::Error),
+    /// The file can't be written.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// An agent program, as found on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    /// The name of the provider in handoffs.
+    pub provider: &'static str,
+    /// The name for people.
+    pub title: &'static str,
+    /// The adapter.
+    pub adapter: AdapterKind,
+    /// Where the program is, if it was found.
+    pub program: Option<PathBuf>,
+    /// Why it can't work right now, if it can't.
+    pub problem: Option<String>,
+}
+
+/// Looks for all agents and asks each about its account, without using a model.
+pub fn find_agents(search: Search) -> Vec<Agent> {
+    let look = |(provider, title, kind)| {
+        let program = search(kind);
+        let problem = match &program {
+            None => Some("not found on this computer".to_owned()),
+            Some(program) => match adapter::adapter(kind).preflight(program) {
+                // A usage limit passes by itself, so the agent is set up correctly.
+                Ok(()) | Err(Ending::Quota { .. }) => None,
+                Err(Ending::Halt { reason }) => Some(reason),
+                Err(Ending::NeverStarted { detail } | Ending::Transient { detail }) => Some(detail),
+                Err(_) => Some("it gave no usable answer".to_owned()),
+            },
+        };
+        Agent {
+            provider,
+            title,
+            adapter: kind,
+            program,
+            problem,
+        }
+    };
+    AGENTS.map(look).into()
+}
+
+/// How to use one agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    /// The adapter.
+    pub adapter: AdapterKind,
+    /// The model, or `None` for the usual one of the program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort, or `None` for the usual one of the program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// The first `config.toml` of an installation.
+#[derive(Debug, Serialize)]
+struct FirstSettings<'a> {
+    /// What to know about the machine.
+    machine: BTreeMap<&'a str, [&'a str; 2]>,
+    /// The agents by provider name.
+    providers: &'a BTreeMap<String, Choice>,
+}
+
+/// Writes the first settings of `home` with the chosen agents.
+///
+/// # Errors
+///
+/// Returns an error if no agent was chosen, there are settings already or the file can't be written.
+pub fn write_settings(home: &Home, providers: &BTreeMap<String, Choice>) -> Result<(), SetupError> {
+    if providers.is_empty() {
+        return Err(SetupError::Refused("choose at least one agent".to_owned()));
+    }
+    let settings = FirstSettings {
+        machine: BTreeMap::from([("heavy_programs", HEAVY_PROGRAMS)]),
+        providers,
+    };
+    write_new(&home.settings_file(), &toml::to_string(&settings)?)
+}
+
+/// Returns an ID for the project in `folder`, which is the name of the folder where possible.
+pub fn suggest_id(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let mut id = String::new();
+    for character in name.chars() {
+        if handoff::is_id_character(character) {
+            id.push(character);
+        } else if !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    id.trim_matches('-')
+        .chars()
+        .take(handoff::MAX_ID_LENGTH)
+        .collect()
+}
+
+/// The first `project.toml` of a project.
+#[derive(Debug, Serialize)]
+struct FirstProject<'a> {
+    /// The folders that hold no work.
+    ignore: Vec<&'a str>,
+    /// The folders of the project.
+    workspaces: BTreeMap<&'a str, &'a Path>,
+}
+
+/// Registers the project in `folder` as `id` and returns the new project file.
+///
+/// Handoffs can use its folder as the workspace `code`. Checks have to be added by hand.
+///
+/// # Errors
+///
+/// Returns an error if the folder or the ID can't be used, or the project exists already.
+pub fn add_project(home: &Home, id: &str, folder: &Path) -> Result<PathBuf, SetupError> {
+    if let Some(problem) = handoff::id_problem(id) {
+        return Err(SetupError::Refused(problem));
+    }
+    let refused = |what: &str| SetupError::Refused(format!("{} {what}", folder.display()));
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(refused("is not a folder"));
+    }
+    if home.overlaps(folder) {
+        return Err(refused("contains or is part of ettin's own folder"));
+    }
+    let project = FirstProject {
+        ignore: ignored_folders(folder)?,
+        workspaces: BTreeMap::from([("code", folder)]),
+    };
+    let file = home.project_file(id);
+    let help = "# Add the commands that prove the work, see \"Files\" in the README of ettin.\n";
+    write_new(&file, &format!("{help}{}", toml::to_string(&project)?))?;
+    Ok(file)
+}
+
+/// Returns the names of folders that tools generate in the kind of project that `folder` holds.
+fn ignored_folders(folder: &Path) -> io::Result<Vec<&'static str>> {
+    let mut ignored = vec![".git", ".idea", ".vs"];
+    for entry in std::fs::read_dir(folder)? {
+        let name = entry?.file_name().to_string_lossy().to_lowercase();
+        if name.ends_with(".uproject") {
+            ignored.extend(["Binaries", "DerivedDataCache", "Intermediate", "Saved"]);
+        } else if name == "cargo.toml" {
+            ignored.push("target");
+        } else if name == "package.json" {
+            ignored.push("node_modules");
+        }
+    }
+    Ok(ignored)
+}
+
+/// Writes `text` to `path` unless there is a file already.
+fn write_new(path: &Path, text: &str) -> Result<(), SetupError> {
+    if path.exists() {
+        return Err(SetupError::Exists(path.to_owned()));
+    }
+    Ok(files::write_atomic(path, text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that a suggested ID keeps the real name and is always valid.
+    #[test]
+    fn ids_come_from_folders() {
+        for (folder, id) in [
+            ("C:\\Projects\\LongGameName", "LongGameName"),
+            ("C:\\Projects\\My  Game (new)", "My-Game-new"),
+        ] {
+            assert_eq!(suggest_id(Path::new(folder)), id);
+        }
+        assert_eq!(suggest_id(Path::new("C:\\")), "");
+        let long = suggest_id(Path::new(&"x".repeat(200)));
+        assert_eq!(handoff::id_problem(&long), None);
+    }
+
+    /// Checks that the written files can be read, and that nothing is ever overwritten.
+    #[test]
+    fn written_files_are_valid() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::new(folder.path().join("home"));
+        let game = folder.path().join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Game.uproject"), "").unwrap();
+        let choice = Choice {
+            adapter: AdapterKind::Claude,
+            model: Some("opus".to_owned()),
+            effort: None,
+        };
+        let providers = BTreeMap::from([("claude".to_owned(), choice)]);
+        assert!(write_settings(&home, &BTreeMap::new()).is_err());
+        write_settings(&home, &providers).unwrap();
+        let settings = home.settings().unwrap();
+        assert_eq!(settings.machine.heavy_programs, HEAVY_PROGRAMS);
+        let claude = &settings.providers["claude"];
+        assert_eq!(
+            (claude.model.as_deref(), &claude.program),
+            (Some("opus"), &None)
+        );
+        assert!(matches!(
+            write_settings(&home, &providers),
+            Err(SetupError::Exists(_))
+        ));
+
+        add_project(&home, "Game", &game).unwrap();
+        let project = home.project("Game").unwrap();
+        assert_eq!(project.workspaces["code"], game);
+        assert!(project.ignore.contains(&"Intermediate".to_owned()));
+        assert!(matches!(
+            add_project(&home, "game", &game),
+            Err(SetupError::Exists(_))
+        ));
+        for (id, path) in [
+            ("a b", game.as_path()),
+            ("all", folder.path()),
+            ("none", Path::new("C:\\does-not-exist")),
+        ] {
+            assert!(
+                matches!(add_project(&home, id, path), Err(SetupError::Refused(_))),
+                "{id}"
+            );
+        }
+    }
+}

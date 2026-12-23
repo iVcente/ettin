@@ -9,7 +9,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0,
+};
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -21,11 +25,11 @@ use windows::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
-use windows::core::PWSTR;
+use windows::core::{HSTRING, PWSTR};
 
 /// The process creation flag that keeps a console program from opening a window.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -95,6 +99,55 @@ pub fn is_alive(identity: ProcessIdentity) -> bool {
             true
         }
     }
+}
+
+/// A sign for other programs, which lasts until this value or the process is gone.
+pub struct Sign(#[expect(dead_code, reason = "the handle only has to stay open")] Handle);
+
+/// Puts up a sign called `name`. The installer looks for that of the dashboard.
+///
+/// # Errors
+///
+/// Returns an error if Windows doesn't allow it.
+pub fn put_up_sign(name: &str) -> io::Result<Sign> {
+    // SAFETY: The name outlives the call, which returns an owned handle.
+    let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }?;
+    Ok(Sign(Handle(mutex)))
+}
+
+/// Returns the folder of the installed store app of this package `family`, if there is one.
+pub fn package_folder(family: &str) -> Option<PathBuf> {
+    let family = HSTRING::from(family);
+    let (mut count, mut length) = (0, 0);
+    // SAFETY: Without buffers the call only writes the two sizes.
+    let result =
+        unsafe { GetPackagesByPackageFamily(&family, &mut count, None, &mut length, None) };
+    if result != ERROR_INSUFFICIENT_BUFFER || count == 0 {
+        return None;
+    }
+    let mut names = vec![PWSTR::null(); count as usize];
+    let mut text = vec![0_u16; length as usize];
+    // SAFETY: Both buffers have the sizes that Windows asked for, and get checked against them.
+    let result = unsafe {
+        GetPackagesByPackageFamily(
+            &family,
+            &mut count,
+            Some(names.as_mut_ptr()),
+            &mut length,
+            Some(PWSTR(text.as_mut_ptr())),
+        )
+    };
+    if result != ERROR_SUCCESS || count == 0 {
+        return None;
+    }
+    let mut path = vec![0_u16; 32_768];
+    let mut length = u32::try_from(path.len()).expect("the buffer is small");
+    // SAFETY: The name points into `text`, which is still alive, and the length is that of `path`.
+    let result =
+        unsafe { GetPackagePathByFullName(names[0], &mut length, Some(PWSTR(path.as_mut_ptr()))) };
+    // The length includes the zero at the end.
+    let end = usize::try_from(length).ok()?.checked_sub(1)?;
+    (result == ERROR_SUCCESS).then(|| OsString::from_wide(&path[..end]).into())
 }
 
 /// Returns the program file that the process with ID `pid` is running.

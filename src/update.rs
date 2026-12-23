@@ -6,6 +6,7 @@
 
 use crate::config::Home;
 use crate::files;
+use crate::ipc::{self, Request};
 use crate::process;
 use crate::store::{Store, StoreError};
 use serde::Deserialize;
@@ -23,6 +24,9 @@ use std::time::{Duration, Instant};
 
 /// The programs of an installation.
 const PROGRAMS: [&str; 2] = ["ettin.exe", "ettin-ui.exe"];
+
+/// Where Windows lists the installed app. The ID is the one in `scripts/installer.iss`.
+const APPS_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0C5B3A-7D0B-4B0E-9C57-2C1F6B0E77A1}_is1";
 
 /// How long the scheduler may take to end, and a new dashboard to open.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -211,7 +215,7 @@ impl Installation {
     /// is in place then.
     pub fn install(&self, package: &Package) -> Result<(), UpdateError> {
         // While this file is locked, neither a scheduler nor another update can start.
-        let lock = self.lock()?;
+        let lock = lock(&self.home)?;
         let database = self.home.database();
         let store = match database.exists() {
             true => Some(Store::open_read_only(&database)?),
@@ -247,12 +251,12 @@ impl Installation {
         Ok(())
     }
 
-    /// Opens the dashboard of the installed version and waits until it works.
+    /// Opens the dashboard of the installed `version` and waits until it works.
     ///
     /// # Errors
     ///
     /// Returns an error if it doesn't. The old version is in place then.
-    pub fn open_dashboard(&self) -> Result<(), UpdateError> {
+    pub fn open_dashboard(&self, version: Version) -> Result<(), UpdateError> {
         // The new window looks for updates too, which empties the folder of the downloads.
         let sign = self.home.app().join("opened");
         match fs::remove_file(&sign) {
@@ -268,6 +272,7 @@ impl Installation {
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
             if sign.exists() {
+                self.register(version);
                 return Ok(());
             }
             if window.try_wait()?.is_some() {
@@ -282,26 +287,24 @@ impl Installation {
         Err(UpdateError::Broken("its window did not open".to_owned()))
     }
 
+    /// Shows `version` in the list of installed apps, if the installer put this installation there.
+    fn register(&self, version: Version) {
+        let query = run(system("reg.exe").args(["query", APPS_KEY, "/v", "InstallLocation"]));
+        let folder = self.home.app().display().to_string().to_lowercase();
+        // Another installation, such as one for a test, must not change the entry.
+        if !query.is_ok_and(|text| text.to_lowercase().contains(&folder)) {
+            return;
+        }
+        let text = version.to_string();
+        let change = ["add", APPS_KEY, "/f", "/v", "DisplayVersion", "/d", &text];
+        if let Err(error) = run(system("reg.exe").args(change)) {
+            tracing::warn!(%error, "Could not change the version in the list of installed apps.");
+        }
+    }
+
     /// Returns the folder with the version before the last update.
     fn previous(&self) -> PathBuf {
         self.home.app().join("previous")
-    }
-
-    /// Waits until no scheduler is left and keeps new ones from starting.
-    fn lock(&self) -> Result<File, UpdateError> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.home.lock())?;
-        let started = Instant::now();
-        while started.elapsed() < PATIENCE {
-            if file.try_lock().is_ok() {
-                return Ok(file);
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-        Err(UpdateError::Busy)
     }
 
     /// Moves the programs in `folder` into place and the old ones to the folder `previous`.
@@ -317,7 +320,7 @@ impl Installation {
 
     /// Puts the programs and the database of the folder `previous` back.
     fn restore(&self) -> Result<(), UpdateError> {
-        let _lock = self.lock()?;
+        let _lock = lock(&self.home)?;
         let download = self.home.app().join("download");
         fs::create_dir_all(&download)?;
         for name in PROGRAMS {
@@ -348,6 +351,52 @@ impl Installation {
         }
         Ok(())
     }
+}
+
+/// Ends the scheduler of `home` unless an agent is running.
+///
+/// # Errors
+///
+/// Returns an error if an attempt is open or the scheduler doesn't end in time.
+pub fn make_way(home: &Home) -> Result<(), UpdateError> {
+    let busy = || -> Result<bool, UpdateError> {
+        if !home.database().exists() {
+            return Ok(false);
+        }
+        let state = Store::open_read_only(&home.database())?.load()?;
+        Ok(state.open_attempts().next().is_some())
+    };
+    if busy()? {
+        return Err(UpdateError::Busy);
+    }
+    if !home.path().exists() {
+        return Ok(());
+    }
+    ipc::call(home, &Request::Drain)?;
+    let _lock = lock(home)?;
+    // An attempt may have started right before the scheduler got the request.
+    if busy()? {
+        Err(UpdateError::Busy)
+    } else {
+        Ok(())
+    }
+}
+
+/// Waits until no scheduler of `home` is left and keeps new ones from starting.
+fn lock(home: &Home) -> Result<File, UpdateError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.lock())?;
+    let started = Instant::now();
+    while started.elapsed() < PATIENCE {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    Err(UpdateError::Busy)
 }
 
 /// Removes `folder` with everything in it, if it exists.

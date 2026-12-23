@@ -3,9 +3,11 @@
 #![windows_subsystem = "windows"]
 
 use clap::Parser;
+use ettin::adapter;
 use ettin::clock::Clock;
 use ettin::config::Home;
-use ettin::dashboard::Dashboard;
+use ettin::dashboard::{Dashboard, Programs};
+use ettin::process;
 use ettin::update::{Feed, Installation};
 use std::error::Error;
 use std::path::PathBuf;
@@ -28,6 +30,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let home = cli.home.map(Home::new).map_or_else(usual, Ok)?;
     let program = std::env::current_exe()?.with_file_name("ettin.exe");
     let installation = Installation::find(&home, &program, Feed::default());
+    // The installer waits until every installed dashboard is closed. Others don't concern it.
+    let _sign = installation
+        .is_some()
+        .then(|| process::put_up_sign("ettin-dashboard"))
+        .transpose()?;
+    let programs = Programs {
+        ettin: program,
+        installation,
+        search: adapter::find_program,
+    };
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([900.0, 500.0]);
@@ -39,13 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "ettin",
         options,
         Box::new(|creation| {
-            let dashboard = Dashboard::new(
-                &creation.egui_ctx,
-                home,
-                program,
-                installation,
-                Clock::System,
-            );
+            let dashboard = Dashboard::new(&creation.egui_ctx, home, programs, Clock::System);
             if let Some(sign) = cli.opened {
                 std::fs::write(sign, "")?;
             }

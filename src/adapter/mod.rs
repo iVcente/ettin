@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -89,6 +89,20 @@ pub fn adapter(kind: AdapterKind) -> &'static dyn Adapter {
         AdapterKind::Codex => &codex::Codex,
         AdapterKind::Fake => &fake::Fake,
     }
+}
+
+/// Returns the program of an agent if it is installed in a usual place.
+pub fn find_program(kind: AdapterKind) -> Option<PathBuf> {
+    let (own, name) = match kind {
+        AdapterKind::Claude => (claude::usual_program(), "claude.exe"),
+        AdapterKind::Codex => (codex::usual_program(), "codex.exe"),
+        AdapterKind::Fake => return None,
+    };
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    let others = std::env::split_paths(&folders).map(|folder| folder.join(name));
+    own.into_iter()
+        .chain(others)
+        .find(|program| program.is_file())
 }
 
 /// Returns a command for an agent program that only knows the account the person signed in with.
@@ -269,7 +283,7 @@ mod tests {
         };
         let provider = Provider {
             adapter: AdapterKind::Fake,
-            program: "agent.exe".into(),
+            program: None,
             model: None,
             effort: None,
         };

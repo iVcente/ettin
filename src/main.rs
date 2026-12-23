@@ -8,6 +8,7 @@ use ettin::model::RunControl;
 use ettin::report::{self, RunView};
 use ettin::scheduler::Scheduler;
 use ettin::store::Store;
+use ettin::update;
 use ettin::{host, scheduler, tools};
 use jiff::Timestamp;
 use std::error::Error;
@@ -112,6 +113,9 @@ enum Action {
     /// Open everything without starting any work. An update calls this to try the new version.
     #[command(hide = true)]
     Verify,
+    /// End the scheduler if no agent is running. The installer calls this before it changes files.
+    #[command(hide = true)]
+    MakeWay,
     /// Own one attempt. The scheduler calls this.
     #[command(hide = true)]
     Host {
@@ -145,6 +149,7 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
     let home = cli.home.map(Home::new).map_or_else(usual, Ok)?;
     let request = match cli.action {
         Action::Serve => return serve(home),
+        Action::MakeWay => return Ok(update::make_way(&home).map(|()| 0)?),
         Action::Verify => {
             Scheduler::open(home, Clock::System, std::env::current_exe()?)?;
             return Ok(0);

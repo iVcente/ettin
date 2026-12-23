@@ -90,8 +90,10 @@ impl Default for Limits {
 pub struct Provider {
     /// The adapter that knows its command line and output.
     pub adapter: AdapterKind,
-    /// The program to run. It has to be a real executable, not a script that starts one.
-    pub program: PathBuf,
+    /// The program to run instead of the one that ettin finds by itself.
+    ///
+    /// It has to be a real executable, not a script that starts one.
+    pub program: Option<PathBuf>,
     /// The model to use instead of the usual one of the program.
     pub model: Option<String>,
     /// The reasoning effort to use instead of the usual one of the program.
@@ -160,6 +162,23 @@ impl Home {
         self.0.join("app")
     }
 
+    /// Returns the file with the settings of the whole installation.
+    pub fn settings_file(&self) -> PathBuf {
+        self.0.join("config.toml")
+    }
+
+    /// Returns the file with the settings of `project`.
+    pub fn project_file(&self, project: &str) -> PathBuf {
+        self.project_folder(project).join("project.toml")
+    }
+
+    /// Returns true if `path` contains this folder or is part of it.
+    pub fn overlaps(&self, path: &Path) -> bool {
+        let full = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let (home, path) = (full(&self.0), full(path));
+        path.starts_with(&home) || home.starts_with(&path)
+    }
+
     /// Returns the database file.
     pub fn database(&self) -> PathBuf {
         self.0.join("ettin.db")
@@ -219,7 +238,7 @@ impl Home {
     ///
     /// Returns an error if the file exists but can't be read or isn't valid.
     pub fn settings(&self) -> Result<Settings, ConfigError> {
-        let path = self.0.join("config.toml");
+        let path = self.settings_file();
         if !path.exists() {
             return Ok(Settings::default());
         }
@@ -233,7 +252,7 @@ impl Home {
     /// Returns an error if the file is missing or isn't valid, or the spelling differs.
     pub fn project(&self, id: &str) -> Result<Project, ConfigError> {
         let folder = self.project_folder(id);
-        let project = read_toml(folder.join("project.toml"))?;
+        let project = read_toml(self.project_file(id))?;
         // Otherwise 'game' and 'Game' would share a folder but look like two projects.
         let full = std::fs::canonicalize(&folder).unwrap_or(folder);
         match full.file_name().map(|name| name.to_string_lossy()) {

@@ -10,12 +10,13 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 
 ## Install
 
-1. Download `ettin-<version>-win-x64.zip` from the [latest release](https://github.com/iVcente/ettin/releases/latest).
-2. Unpack it into `%LOCALAPPDATA%\ettin\app`.
-3. Write `config.toml` and a project, see [Files](#files).
-4. Open `ettin-ui.exe`.
+1. Download `ettin-<version>-setup.exe` from the [latest release](https://github.com/iVcente/ettin/releases/latest) and run it. It needs no administrator. Windows may warn about an unknown publisher, because the installer isn't signed.
+2. Choose your agents on the page that opens. ettin finds Claude Code and Codex by itself.
+3. Press "Add project" and choose a folder. To let agents prove their work, add checks to the project file, see [Files](#files).
 
 **Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the package against the checksum that GitHub publishes, replaces both programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
+
+**Uninstalling removes everything**: the programs, the settings, the projects set up in ettin and the history. Your real project folders stay as they are.
 
 ## Try it
 
@@ -69,7 +70,7 @@ Everything is in the home folder:
 %LOCALAPPDATA%\ettin\
   app\                    the programs, replaced by updates
   config.toml             providers and limits
-  ettin.db, ettin.log     the history and the log of the scheduler
+  ettin.db, scheduler.log the history and the log of the scheduler
   projects\<project>\
     project.toml          what handoffs may use
     runs\<run>\           the handoff, its documents, the report and every attempt
@@ -84,12 +85,11 @@ It is outside of your projects on purpose. An agent that edits a project could o
 ```toml
 [providers.claude]
 adapter = "claude"
-program = 'C:\Users\You\.local\bin\claude.exe'
 model = "opus"               # optional, like effort
 
 [providers.codex]
 adapter = "codex"
-program = 'C:\Tools\codex.exe' # the executable itself, not the codex.cmd that npm creates
+program = 'C:\Tools\codex.exe' # only if ettin doesn't find it, and never the codex.cmd that npm creates
 
 [limits]
 attempt_minutes = 210
@@ -157,6 +157,7 @@ Documents are copied when the handoff is submitted, so later edits don't change 
 | `adapter` | What differs between providers |
 | `tools` | The tool server that lets an agent ask for the checks of its task |
 | `handoff`, `config` | What people and controllers write |
+| `setup` | Finds agents and writes the first settings and new projects |
 | `update` | Downloads, checks and installs new versions |
 | `ipc`, `report`, `main` | Clients |
 | `dashboard` | The window. It reads the database and sends requests like any other client |
@@ -193,8 +194,8 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 ## Release
 
 1. Raise the version in `Cargo.toml` and commit it.
-2. Run `scripts/package.ps1`. It builds `dist\ettin-<version>-win-x64.zip`.
-3. Create a GitHub release with the tag `v<version>` and attach the package under exactly that name.
+2. Run `scripts/package.ps1`. It needs [Inno Setup](https://jrsoftware.org/isinfo.php) and builds the installer and the package for updates in `dist`.
+3. Create a GitHub release with the tag `v<version>` and attach both files under exactly these names.
 
 ## Known gaps
 

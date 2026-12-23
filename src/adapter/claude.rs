@@ -5,7 +5,7 @@ use crate::host::Exit;
 use crate::model::{Access, Ending};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The adapter of Claude Code.
 pub(super) struct Claude;
@@ -121,6 +121,12 @@ impl Adapter for Claude {
         });
         Session { ending, overage }
     }
+}
+
+/// Returns where the installer of Claude Code puts the program.
+pub(super) fn usual_program() -> Option<PathBuf> {
+    let user = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    Some(user.join(".local").join("bin").join("claude.exe"))
 }
 
 /// Returns `path` the way permission rules spell absolute paths, like `//c/Projects/Example`.

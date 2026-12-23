@@ -8,7 +8,8 @@ use common::{Fixture, PATIENCE, client, handoff, submit, task};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use ettin::dashboard::Dashboard;
+use ettin::config::AdapterKind;
+use ettin::dashboard::{Dashboard, Programs};
 use ettin::ipc;
 use ettin::model::State;
 use ettin::store::Store;
@@ -29,12 +30,14 @@ fn serve(fixture: &Fixture) -> JoinHandle<()> {
 /// Opens the dashboard of `fixture`.
 fn open(fixture: &Fixture) -> Harness<'static, Dashboard> {
     let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_ettin"));
+    let programs = Programs {
+        ettin: PathBuf::from(env!("CARGO_BIN_EXE_ettin")),
+        installation: None,
+        search: |_| Some(env!("CARGO_BIN_EXE_ettin-fake-agent").into()),
+    };
     let size = egui::vec2(1280.0, 760.0);
     let builder = Harness::builder().with_size(size).wgpu();
-    builder.build_eframe(move |creation| {
-        Dashboard::new(&creation.egui_ctx, home, program, None, clock)
-    })
+    builder.build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, programs, clock))
 }
 
 /// Draws the window again and again until `text` is part of it.
@@ -229,4 +232,49 @@ fn empty_installation() {
     wait_for_text(&mut window, "Scheduler is off");
     wait_for_text(&mut window, "No runs yet");
     picture(&mut window, "empty");
+}
+
+/// Checks the first start without any settings, up to the first project.
+#[test]
+fn first_start_writes_the_settings() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.home.settings_file()).unwrap();
+    // Without a program the scheduler can't start, so nothing outlives the test.
+    let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
+    let programs = Programs {
+        ettin: fixture.path("alpha", "missing.exe"),
+        installation: None,
+        search: |kind| {
+            let agent = env!("CARGO_BIN_EXE_ettin-fake-agent").into();
+            (kind == AdapterKind::Claude).then_some(agent)
+        },
+    };
+    let size = egui::vec2(1280.0, 760.0);
+    let builder = Harness::builder().with_size(size).wgpu();
+    let mut window = builder
+        .build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, programs, clock));
+    wait_for_text(&mut window, "Welcome to ettin");
+    wait_for_text(&mut window, "ready, signed in with a subscription");
+    wait_for_text(&mut window, "not found on this computer");
+    picture(&mut window, "setup");
+    click(&mut window, "Save and start");
+    wait_for_text(&mut window, "The settings are saved");
+    wait_for_text(&mut window, "No runs yet");
+    let settings = fixture.home.settings().unwrap();
+    assert_eq!(settings.providers.keys().collect::<Vec<_>>(), ["claude"]);
+
+    let folder = fixture.path("beta", "code");
+    click(&mut window, "Add project");
+    wait_for_text(&mut window, "Name in handoffs");
+    window.get_by_label("Folder").focus();
+    window.run_steps(2);
+    window
+        .get_by_label("Folder")
+        .type_text(&folder.display().to_string());
+    window.run_steps(3);
+    picture(&mut window, "project");
+    click(&mut window, "Add");
+    wait_for_text(&mut window, "Handoffs can use the project 'code' now.");
+    let project = fixture.home.project("code").unwrap();
+    assert_eq!(project.workspaces["code"], folder);
 }

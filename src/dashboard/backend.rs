@@ -1,7 +1,7 @@
 //! The part of the dashboard that waits: for the database, the scheduler and files.
 //!
 //! It runs on its own thread, so the window never freezes. It only reads the database. Every change
-//! is a request to the scheduler, like that of any other client.
+//! to a run is a request to the scheduler, like that of any other client.
 
 use crate::config::Home;
 use crate::evidence::{self, CheckRecord};
@@ -10,10 +10,13 @@ use crate::host;
 use crate::ipc::{self, Reply, Request};
 use crate::model::State;
 use crate::scheduler;
+use crate::setup::{self, Agent, Choice, Search};
 use crate::store::{Store, StoreError};
 use crate::update::{Installation, Package, UpdateError, Version};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -31,6 +34,19 @@ pub enum Command {
     Send(Request),
     /// Start the scheduler in the background.
     StartScheduler,
+    /// Look for agents on this computer.
+    FindAgents,
+    /// Write the first settings with these agents and start the scheduler.
+    SaveSettings(BTreeMap<String, Choice>),
+    /// Register a project.
+    AddProject {
+        /// Its ID.
+        id: String,
+        /// Its folder.
+        folder: PathBuf,
+    },
+    /// Open the folder with everything about the installation.
+    OpenFolder,
     /// Look for a new version and install it.
     CheckForUpdate,
     /// Watch the files of an attempt, or none.
@@ -98,6 +114,10 @@ pub enum Update {
     State(Box<State>),
     /// The scheduler came, went or began to drain.
     Connection(Connection),
+    /// There are no settings yet, or there are now.
+    NeedsSetup(bool),
+    /// The search for agents ended.
+    Agents(Vec<Agent>),
     /// The update got further.
     Stage(UpdateStage),
     /// The watched files changed.
@@ -106,6 +126,17 @@ pub enum Update {
     Success(String),
     /// Something failed.
     Failure(String),
+}
+
+/// The programs that the dashboard works with.
+#[derive(Debug, Clone)]
+pub struct Programs {
+    /// The ettin executable that can be started.
+    pub ettin: PathBuf,
+    /// The installed programs that are kept up to date, if there are any.
+    pub installation: Option<Installation>,
+    /// Finds agents for the first settings.
+    pub search: Search,
 }
 
 /// The connection between the window and its thread. Dropping it ends the thread.
@@ -118,22 +149,18 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Starts the thread for `home`. The `program` is the ettin executable that can be started.
+    /// Starts the thread for `home`.
     ///
-    /// The programs of the `installation` are kept up to date, if there is one. `wake` is called
-    /// after every update, so the window can draw it.
-    pub fn start(
-        home: Home,
-        program: PathBuf,
-        installation: Option<Installation>,
-        wake: impl Fn() + Send + 'static,
-    ) -> Self {
+    /// `wake` is called after every update, so the window can draw it.
+    pub fn start(home: Home, programs: Programs, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (commands, receiver) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let mut worker = Worker {
             home,
-            program,
-            installation,
+            program: programs.ettin,
+            installation: programs.installation,
+            search: programs.search,
+            needs_setup: false,
             download: None,
             package: None,
             restart: false,
@@ -145,7 +172,7 @@ impl Backend {
             shown: AttemptFiles::default(),
             problem: None,
             updates: sender,
-            wake: Box::new(wake),
+            wake: Arc::new(wake),
         };
         thread::spawn(move || worker.run(&receiver));
         Self { commands, updates }
@@ -160,6 +187,10 @@ struct Worker {
     program: PathBuf,
     /// The installed programs, if these belong to them.
     installation: Option<Installation>,
+    /// Finds agents.
+    search: Search,
+    /// Whether the window was told that there are no settings yet.
+    needs_setup: bool,
     /// Where the result of a running download arrives.
     download: Option<Receiver<Result<Option<Package>, UpdateError>>>,
     /// The new version that waits to be installed.
@@ -183,7 +214,7 @@ struct Worker {
     /// Where news goes.
     updates: Sender<Update>,
     /// Wakes the window.
-    wake: Box<dyn Fn() + Send>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Worker {
@@ -219,6 +250,11 @@ impl Worker {
 
     /// Sends whatever changed since the last time.
     fn refresh(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let needs_setup = !self.home.settings_file().exists();
+        if needs_setup != self.needs_setup {
+            self.needs_setup = needs_setup;
+            self.send(Update::NeedsSetup(needs_setup));
+        }
         self.refresh_state()?;
         self.refresh_files()?;
         let reply = self.ask_status()?;
@@ -334,7 +370,7 @@ impl Worker {
         self.stamp = None;
         let result = installation
             .install(&package)
-            .and_then(|()| installation.open_dashboard());
+            .and_then(|()| installation.open_dashboard(version));
         if std::mem::take(&mut self.restart)
             && let Err(error) = scheduler::start_background(&self.home, &self.program)
         {
@@ -369,12 +405,62 @@ impl Worker {
         Ok(())
     }
 
+    /// Looks for agents on another thread, since each may take a while to answer.
+    fn find_agents(&self) {
+        let (search, updates, wake) = (self.search, self.updates.clone(), Arc::clone(&self.wake));
+        thread::spawn(move || {
+            // If the window is gone, nobody needs the result.
+            let _ = updates.send(Update::Agents(setup::find_agents(search)));
+            wake();
+        });
+    }
+
+    /// Writes the first settings and starts the scheduler, which reads them only once.
+    fn save_settings(&self, choices: &BTreeMap<String, Choice>) -> Result<String, String> {
+        setup::write_settings(&self.home, choices).map_err(|error| error.to_string())?;
+        match scheduler::start_background(&self.home, &self.program) {
+            Ok(true) => Ok("The settings are saved and the scheduler is running.".to_owned()),
+            Ok(false) => Ok(
+                "The settings are saved. Stop the scheduler and start it again to use \
+                them."
+                    .to_owned(),
+            ),
+            Err(error) => Err(format!("The settings are saved, but {error}")),
+        }
+    }
+
     /// Carries out a command and reports how it went.
     fn carry_out(&mut self, command: Command) {
         let update = match command {
             Command::Watch(attempt) => {
                 self.watched = attempt;
                 return;
+            }
+            Command::FindAgents => {
+                self.find_agents();
+                return;
+            }
+            Command::SaveSettings(choices) => match self.save_settings(&choices) {
+                Ok(text) => Update::Success(text),
+                Err(text) => Update::Failure(text),
+            },
+            Command::AddProject { id, folder } => {
+                match setup::add_project(&self.home, &id, &folder) {
+                    Ok(file) => Update::Success(format!(
+                        "Handoffs can use the project '{id}' now. Add its checks to {}.",
+                        file.display()
+                    )),
+                    Err(error) => Update::Failure(error.to_string()),
+                }
+            }
+            Command::OpenFolder => {
+                let opened = std::process::Command::new("explorer.exe")
+                    .arg(self.home.path())
+                    .spawn();
+                match opened {
+                    Ok(_) => return,
+                    Err(error) => Update::Failure(error.to_string()),
+                }
             }
             Command::CheckForUpdate => {
                 self.check_for_update();

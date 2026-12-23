@@ -490,6 +490,11 @@ impl Scheduler {
             .find(|workspace| workspace.access == Access::Write)
             .or(workspaces.first());
         let directory = first.map_or_else(|| folder.clone(), |first| first.path.clone());
+        // It is looked up each time, because updates of an agent can move it.
+        let program = provider.program.clone();
+        let program = program.or_else(|| adapter::find_program(provider.adapter));
+        // Without a program the host reports that it is missing.
+        let program = program.unwrap_or_else(|| PathBuf::from(&attempt.provider));
         let job = Job {
             folder: &folder,
             directory: &directory,
@@ -501,7 +506,7 @@ impl Scheduler {
             attempt: id.to_owned(),
             number: attempt.number,
             adapter: provider.adapter,
-            program: provider.program.clone(),
+            program,
             args: adapter::adapter(provider.adapter).arguments(&job),
             directory: directory.clone(),
             workspaces: task.spec.workspaces.clone(),
@@ -668,15 +673,10 @@ impl Scheduler {
     ///
     /// Only the copies in `documents` are meant to be read.
     fn refuse_own_files(&self, run: &Run, documents: &Path) -> Result<(), Refused> {
-        let full = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let home = full(self.home.path());
         let workspaces = run.tasks.iter().flat_map(|task| &task.spec.workspaces);
         let names: BTreeSet<&str> = workspaces
             .filter(|workspace| workspace.path != documents)
-            .filter(|workspace| {
-                let path = full(&workspace.path);
-                path.starts_with(&home) || home.starts_with(&path)
-            })
+            .filter(|workspace| self.home.overlaps(&workspace.path))
             .map(|workspace| workspace.name.as_str())
             .collect();
         if names.is_empty() {

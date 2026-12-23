@@ -1,13 +1,14 @@
 //! The window for people: what runs, what waits and why, and the approval of new runs.
 //!
-//! It holds no decisions of its own. Closing it changes nothing for the scheduler.
+//! It holds no decisions of its own, but it writes the first settings and new projects. Closing it changes nothing for the scheduler.
 
 mod backend;
 mod detail;
 mod plan;
+mod setup;
 mod theme;
 
-pub use backend::{Backend, Command, Connection};
+pub use backend::{Backend, Command, Connection, Programs};
 
 use crate::clock::{Clock, local};
 use crate::config::Home;
@@ -15,12 +16,12 @@ use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
 use crate::report;
-use crate::update::{Installation, Version};
+use crate::update::Version;
 use backend::{AttemptFiles, Update, UpdateStage, Watched};
 use egui::{Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
-use std::path::PathBuf;
+use setup::{ProjectDialog, SetupPage};
 use std::time::Duration;
 
 /// The page that is shown for the selected run.
@@ -70,25 +71,23 @@ pub struct Dashboard {
     page: Page,
     /// The run and the plan digest in the approval dialog, while it is open.
     approving: Option<(String, String)>,
+    /// Whether there are no settings yet.
+    needs_setup: bool,
+    /// The page of the first start.
+    setup: SetupPage,
+    /// The dialog that adds a project, while it is open.
+    adding: Option<ProjectDialog>,
     /// The latest message.
     notice: Option<Notice>,
 }
 
 impl Dashboard {
-    /// Creates the dashboard of `home` inside `context`. The `program` is the ettin executable.
-    ///
-    /// The programs of the `installation` are kept up to date, if there is one.
-    pub fn new(
-        context: &egui::Context,
-        home: Home,
-        program: PathBuf,
-        installation: Option<Installation>,
-        clock: Clock,
-    ) -> Self {
+    /// Creates the dashboard of `home` inside `context`.
+    pub fn new(context: &egui::Context, home: Home, programs: Programs, clock: Clock) -> Self {
         theme::install(context);
         let waker = context.clone();
         Self {
-            backend: Backend::start(home, program, installation, move || waker.request_repaint()),
+            backend: Backend::start(home, programs, move || waker.request_repaint()),
             clock,
             state: State::default(),
             connection: Connection::Unknown,
@@ -101,6 +100,9 @@ impl Dashboard {
             watched: None,
             page: Page::Tasks,
             approving: None,
+            needs_setup: false,
+            setup: SetupPage::default(),
+            adding: None,
             notice: None,
         }
     }
@@ -122,6 +124,8 @@ impl Dashboard {
                 Update::State(state) => self.state = *state,
                 Update::Connection(connection) => self.connection = connection,
                 Update::Stage(stage) => self.stage = stage,
+                Update::NeedsSetup(needed) => self.needs_setup = needed,
+                Update::Agents(agents) => self.setup.receive(agents),
                 Update::Files(files) => self.files = files,
                 Update::Success(text) => {
                     self.notice = Some(Notice {
@@ -221,6 +225,10 @@ impl Dashboard {
                 self.notice = None;
             }
         }
+        if self.needs_setup {
+            egui::CentralPanel::default().show(ui, |ui| self.show_setup(ui));
+            return;
+        }
         let list = Panel::left("runs").default_size(250.0).min_size(180.0);
         list.frame(theme::panel()).show(ui, |ui| self.show_runs(ui));
         // The run is cloned, so that buttons can change the dashboard while it is drawn.
@@ -251,6 +259,7 @@ impl Dashboard {
             }
         });
         self.show_approval(ui.ctx());
+        self.show_project_dialog(ui.ctx());
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -274,6 +283,7 @@ impl Dashboard {
                 ui.label(weak(format!("Next wake {}", local(wake))));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match self.connection {
+                Connection::Off if self.needs_setup => {}
                 Connection::Off => {
                     if primary(ui, "Start scheduler").clicked() {
                         self.command(Command::StartScheduler);
@@ -391,6 +401,15 @@ impl Dashboard {
         if self.project != before && !runs.iter().any(|run| Some(&run.id) == self.run.as_ref()) {
             self.select_run(runs.first().map(|run| run.id.clone()));
         }
+        ui.horizontal(|ui| {
+            if ui.small_button("Add project").clicked() {
+                self.adding = Some(ProjectDialog::default());
+            }
+            let hint = "Settings, projects and all files of the runs.";
+            if ui.small_button("Open folder").on_hover_text(hint).clicked() {
+                self.command(Command::OpenFolder);
+            }
+        });
         ui.add_space(4.0);
         ScrollArea::vertical().show(ui, |ui| {
             for run in &runs {

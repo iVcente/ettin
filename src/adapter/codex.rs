@@ -3,9 +3,13 @@
 use super::{Adapter, CHECK_TIMEOUT, Job, Session, early_end, parse_result, talk};
 use crate::host::{self, Exit};
 use crate::model::{Access, Ending};
+use crate::process;
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The package family of the ChatGPT app, which contains Codex.
+const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
 /// The number of the request for the account.
 const ACCOUNT: u32 = 2;
@@ -140,6 +144,12 @@ impl Adapter for Codex {
             overage: None,
         }
     }
+}
+
+/// Returns where the ChatGPT app keeps Codex. The folder changes with every update of the app.
+pub(super) fn usual_program() -> Option<PathBuf> {
+    let app = process::package_folder(APP)?;
+    Some(app.join("app").join("resources").join("codex.exe"))
 }
 
 /// Returns the string inside `value`, or an empty one.
