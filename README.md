@@ -6,7 +6,7 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-The scheduler, the command line and the dashboard work, proven with simulated agents. The adapters for Claude Code and Codex have each finished a small read-only task with the real agent. **Editing, reviews and usage limits are only proven with simulated agents.**
+The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code has fixed a one-line bug and Codex has reviewed the fix. **Edits by Codex, reviews that send work back and usage limits are only proven with simulated agents.**
 
 ## Try it
 
