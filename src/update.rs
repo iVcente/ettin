@@ -5,6 +5,7 @@
 //! version that was just compiled stays as it is.
 
 use crate::config::Home;
+use crate::desktop::Desktop;
 use crate::files;
 use crate::ipc::{self, Request};
 use crate::process;
@@ -255,10 +256,12 @@ impl Installation {
 
     /// Opens the dashboard of the installed `version` and waits until it works.
     ///
+    /// With `hidden` it only shows up next to the clock.
+    ///
     /// # Errors
     ///
     /// Returns an error if it doesn't. The old version is in place then.
-    pub fn open_dashboard(&self, version: Version) -> Result<(), UpdateError> {
+    pub fn open_dashboard(&self, version: Version, hidden: bool) -> Result<(), UpdateError> {
         // The new window looks for updates too, which empties the folder of the downloads.
         let sign = self.home.app().join("opened");
         match fs::remove_file(&sign) {
@@ -270,6 +273,7 @@ impl Installation {
             .arg(self.home.path())
             .arg("--opened")
             .arg(&sign)
+            .args(hidden.then_some("--background"))
             .spawn()?;
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
@@ -382,6 +386,19 @@ pub fn make_way(home: &Home) -> Result<(), UpdateError> {
     } else {
         Ok(())
     }
+}
+
+/// Undoes what the installed programs of `home` changed outside of it, for the uninstaller.
+///
+/// # Errors
+///
+/// Returns an error if something can't be removed.
+pub fn retire(home: &Home) -> Result<(), UpdateError> {
+    if let Some(desktop) = Desktop::find(&home.app()) {
+        desktop.start_with_windows(false)?;
+        desktop.withdraw()?;
+    }
+    Ok(())
 }
 
 /// Waits until no scheduler of `home` is left and keeps new ones from starting.

@@ -25,7 +25,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\ettin-ui.exe
 UninstallDisplayName={#AppName}
-AppMutex=ettin-dashboard
+AppMutex={#AppName}-dashboard
 CloseApplications=no
 WizardStyle=modern
 SetupIconFile={#SourcePath}\..\assets\icon.ico
@@ -59,6 +59,7 @@ Type: files; Name: "{app}\ettin.exe"
 Type: files; Name: "{app}\ettin-ui.exe"
 Type: filesandordirs; Name: "{app}\..\projects"
 Type: files; Name: "{app}\..\config.toml"
+Type: files; Name: "{app}\..\preferences.toml"
 Type: files; Name: "{app}\..\ettin.db"
 Type: files; Name: "{app}\..\ettin.db-wal"
 Type: files; Name: "{app}\..\ettin.db-shm"
@@ -71,8 +72,8 @@ Type: dirifempty; Name: "{app}\.."
 const
   Busy = 'An agent is still working, or the scheduler did not stop. Open the dashboard, wait until no agent is running, and try again.';
 
-{ Ends the scheduler of the installed version. Returns False if an agent is running. }
-function MakeWay(): Boolean;
+{ Runs a command of the installed version, if there is one. Returns False if it fails. }
+function RunHidden(Command: String): Boolean;
 var
   Program_: String;
   Code: Integer;
@@ -80,7 +81,13 @@ begin
   Program_ := ExpandConstant('{app}\ettin.exe');
   Result := not FileExists(Program_);
   if not Result then
-    Result := Exec(Program_, '--home "' + ExtractFileDir(ExpandConstant('{app}')) + '" make-way', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+    Result := Exec(Program_, '--home "' + ExtractFileDir(ExpandConstant('{app}')) + '" ' + Command, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ Ends the scheduler of the installed version. Returns False if an agent is running. }
+function MakeWay(): Boolean;
+begin
+  Result := RunHidden('make-way');
 end;
 
 { Copies one program to Folder. }
@@ -115,9 +122,15 @@ end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
-  if (Step = usUninstall) and not MakeWay() then
+  if Step = usUninstall then
   begin
-    SuppressibleMsgBox(Busy, mbError, MB_OK, IDOK);
-    Abort;
+    if not MakeWay() then
+    begin
+      SuppressibleMsgBox(Busy, mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    { The start with Windows and the skills for agents are outside of the folder. }
+    if not RunHidden('retire') then
+      Log('Could not undo the changes outside of the folder.');
   end;
 end;

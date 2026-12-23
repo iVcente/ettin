@@ -3,7 +3,8 @@
 //! It runs on its own thread, so the window never freezes. It only reads the database. Every change
 //! to a run is a request to the scheduler, like that of any other client.
 
-use crate::config::Home;
+use crate::config::{Home, Preferences};
+use crate::desktop::Desktop;
 use crate::evidence::{self, CheckRecord};
 use crate::files;
 use crate::host;
@@ -49,6 +50,12 @@ pub enum Command {
     OpenFolder,
     /// Look for a new version and install it.
     CheckForUpdate,
+    /// Save what a person chose in the settings.
+    SavePreferences(Preferences),
+    /// Decide whether ettin starts with Windows.
+    StartWithWindows(bool),
+    /// Remember whether the window is hidden, so that an update doesn't open one.
+    Hidden(bool),
     /// Watch the files of an attempt, or none.
     Watch(Option<Watched>),
 }
@@ -107,6 +114,17 @@ pub struct AttemptFiles {
     pub output: String,
 }
 
+/// What the settings dialog shows, apart from the saved state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// What a person chose before.
+    pub preferences: Preferences,
+    /// Whether ettin starts with Windows, or `None` if these programs can't.
+    pub starts_with_windows: Option<bool>,
+    /// The IDs of all projects.
+    pub projects: Vec<String>,
+}
+
 /// News for the window.
 #[derive(Debug)]
 pub enum Update {
@@ -116,6 +134,8 @@ pub enum Update {
     Connection(Connection),
     /// There are no settings yet, or there are now.
     NeedsSetup(bool),
+    /// The settings or the projects changed.
+    Options(Options),
     /// The search for agents ended.
     Agents(Vec<Agent>),
     /// The update got further.
@@ -135,6 +155,8 @@ pub struct Programs {
     pub ettin: PathBuf,
     /// The installed programs that are kept up to date, if there are any.
     pub installation: Option<Installation>,
+    /// What these programs may change outside of the home folder, if they are installed.
+    pub desktop: Option<Desktop>,
     /// Finds agents for the first settings.
     pub search: Search,
 }
@@ -159,6 +181,10 @@ impl Backend {
             home,
             program: programs.ettin,
             installation: programs.installation,
+            desktop: programs.desktop,
+            introduced: false,
+            hidden: false,
+            options: None,
             search: programs.search,
             needs_setup: false,
             download: None,
@@ -187,6 +213,14 @@ struct Worker {
     program: PathBuf,
     /// The installed programs, if these belong to them.
     installation: Option<Installation>,
+    /// What may be changed outside of the home folder.
+    desktop: Option<Desktop>,
+    /// Whether agents were told about this version.
+    introduced: bool,
+    /// Whether the window is hidden.
+    hidden: bool,
+    /// The options that were sent last.
+    options: Option<Options>,
     /// Finds agents.
     search: Search,
     /// Whether the window was told that there are no settings yet.
@@ -257,6 +291,7 @@ impl Worker {
         }
         self.refresh_state()?;
         self.refresh_files()?;
+        self.refresh_options()?;
         let reply = self.ask_status()?;
         let connection = match reply {
             Some(Reply::Status { draining: true, .. }) => Connection::Draining,
@@ -268,6 +303,39 @@ impl Worker {
             self.send(Update::Connection(connection));
         }
         Ok(())
+    }
+
+    /// Sends the options if they changed, and tells agents about ettin after the setup.
+    fn refresh_options(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let options = Options {
+            preferences: self.home.preferences()?,
+            starts_with_windows: self.desktop.as_ref().map(Desktop::starts_with_windows),
+            projects: self.home.projects(),
+        };
+        let introduce = options.preferences.introduce_to_agents;
+        if self.options.as_ref() != Some(&options) {
+            self.options = Some(options.clone());
+            self.send(Update::Options(options));
+        }
+        if introduce && !self.introduced && !self.needs_setup {
+            // One attempt is enough. The setting can be switched off and on to try again.
+            self.introduced = true;
+            if let Some(desktop) = &self.desktop {
+                desktop.introduce()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the `preferences` and applies those that concern other programs.
+    fn save_preferences(&mut self, preferences: &Preferences) -> io::Result<()> {
+        let text = toml::to_string(preferences).map_err(io::Error::other)?;
+        files::write_atomic(&self.home.preferences_file(), text)?;
+        self.introduced = false;
+        match &self.desktop {
+            Some(desktop) if !preferences.introduce_to_agents => desktop.withdraw(),
+            _ => Ok(()),
+        }
     }
 
     /// Asks the scheduler for its status. Returns `None` if there is none, or it is just ending.
@@ -370,7 +438,7 @@ impl Worker {
         self.stamp = None;
         let result = installation
             .install(&package)
-            .and_then(|()| installation.open_dashboard(version));
+            .and_then(|()| installation.open_dashboard(version, self.hidden));
         if std::mem::take(&mut self.restart)
             && let Err(error) = scheduler::start_background(&self.home, &self.program)
         {
@@ -460,6 +528,21 @@ impl Worker {
                 match opened {
                     Ok(_) => return,
                     Err(error) => Update::Failure(error.to_string()),
+                }
+            }
+            Command::Hidden(hidden) => {
+                self.hidden = hidden;
+                return;
+            }
+            Command::SavePreferences(preferences) => match self.save_preferences(&preferences) {
+                Ok(()) => return,
+                Err(error) => Update::Failure(error.to_string()),
+            },
+            Command::StartWithWindows(wanted) => {
+                let desktop = self.desktop.as_ref();
+                match desktop.map(|desktop| desktop.start_with_windows(wanted)) {
+                    Some(Err(error)) => Update::Failure(error.to_string()),
+                    _ => return,
                 }
             }
             Command::CheckForUpdate => {

@@ -209,9 +209,21 @@ pub struct Run {
     pub submitted_by: String,
     /// When it was submitted.
     pub submitted_at: Timestamp,
-    /// When a person approved it. Nothing starts before that.
+    /// When it was approved. Nothing starts before that.
     pub approved_at: Option<Timestamp>,
-    /// How many hours after the approval new attempts may still start.
+    /// Whether the settings of the project approved it instead of a person.
+    #[serde(default)]
+    pub automatic: bool,
+    /// The runs that have to succeed first.
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// When the time window opened, which is the start of the first attempt or a later approval.
+    #[serde(default)]
+    pub window_from: Option<Timestamp>,
+    /// The workspaces whose state is saved for reviewers right before the first attempt.
+    #[serde(default)]
+    pub snapshot: BTreeMap<String, PathBuf>,
+    /// How many hours after the first start new attempts may still start.
     pub window_hours: Option<u32>,
     /// Whether new attempts may start.
     pub control: RunControl,
@@ -230,10 +242,20 @@ impl Run {
         self.tasks.iter_mut().find(|task| task.spec.id == id)
     }
 
-    /// Returns the time after which no attempt may start, if the run has one.
+    /// Returns true if every task is done, so runs that build on this one can start.
+    pub fn is_done(&self) -> bool {
+        self.tasks
+            .iter()
+            .all(|task| task.status == TaskStatus::Done)
+    }
+
+    /// Returns the time after which no attempt may start, if there is one yet.
     pub fn deadline(&self) -> Option<Timestamp> {
         let hours = self.window_hours?;
-        Some(self.approved_at? + jiff::SignedDuration::from_hours(i64::from(hours)))
+        // Runs that began under an older version only know when they were approved.
+        let began = self.tasks.iter().any(|task| task.attempts > 0);
+        let from = self.window_from.or(self.approved_at.filter(|_| began));
+        Some(from? + jiff::SignedDuration::from_hours(i64::from(hours)))
     }
 }
 
@@ -328,6 +350,13 @@ pub struct ProviderState {
     pub quota_strikes: u32,
 }
 
+/// What a person decided about a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectState {
+    /// Whether new runs start without a person who approves them.
+    pub automatic: bool,
+}
+
 /// Everything the scheduler has to remember.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -337,6 +366,8 @@ pub struct State {
     pub attempts: BTreeMap<String, Attempt>,
     /// The providers by name.
     pub providers: BTreeMap<String, ProviderState>,
+    /// The projects by ID, as far as a person decided anything about them.
+    pub projects: BTreeMap<String, ProjectState>,
     /// The program outside of ettin that keeps heavy work from starting, for people.
     ///
     /// It is only looked up while heavy work could start.

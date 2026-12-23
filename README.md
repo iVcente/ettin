@@ -16,7 +16,7 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 
 **Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the installer against the checksum that GitHub publishes, replaces the programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
 
-**Uninstalling removes everything**: the programs, the settings, the projects set up in ettin and the history. Your real project folders stay as they are.
+**Uninstalling removes everything**: the programs, the settings, the projects set up in ettin, the history, the start with Windows and the skills for agents. Your real project folders stay as they are.
 
 ## Try it
 
@@ -26,18 +26,41 @@ powershell -ExecutionPolicy RemoteSigned -File scripts/demo.ps1
 
 This opens the dashboard with two simulated runs that wait for approval. Everything stays in `target/demo`. Press "Stop after current work" before you close the window, or the demo scheduler keeps running.
 
+## Let an agent use it
+
+Tell Claude Code or Codex to "use ettin". ettin adds a short skill to both, which says what ettin is and where to find the manual. The manual is the command `ettin guide`. It explains how to write, check and submit handoffs, and lists the projects, checks and providers of this computer. Any other agent that can run commands can read it too.
+
+A night without you looks like this:
+
+1. Switch on "Start new runs automatically" for the project, and "Start with Windows" once.
+2. An agent writes a folder of handoffs. `after` in a handoff names the runs that have to succeed first. Runs without it may work at the same time.
+3. `ettin check <folder>` finds mistakes, `ettin submit <folder>` adds all of them or none.
+4. If a run fails, those that build on it wait, and the others go on.
+
 ## Dashboard
 
 `ettin-ui.exe` shows the runs, what each task is waiting for, its attempts, checks and output, and the morning report. It can start the scheduler, approve, pause, resume, retry and stop. Closing it changes nothing for the scheduler.
 
-**Only the dashboard can approve a run.** The scheduler checks which program sends the approval and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
+**Settings:**
+
+| Setting | At first |
+|---|---|
+| Start with Windows | Off |
+| Keep in tray when closed | Off |
+| Keep the computer awake while there is work | On |
+| Tell agents about ettin | On |
+| Start new runs automatically, for each project | Off |
+
+**Only the dashboard can approve a run or switch on the automatic start.** The scheduler checks which program asks for it and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
 
 ## Commands
 
 ```
 ettin start                    # start the scheduler in the background
 ettin status
-ettin submit handoff.toml      # add a handoff, which then waits for approval
+ettin guide                    # the manual for agents, with the projects of this computer
+ettin check <files or folders> # find mistakes without submitting anything
+ettin submit <files or folders> # add handoffs, all or none
 ettin list
 ettin show <run>               # tasks, and what each one is waiting for
 ettin report <run>             # the morning report
@@ -70,6 +93,7 @@ Everything is in the home folder:
 %LOCALAPPDATA%\ettin\
   app\                    the programs, replaced by updates
   config.toml             providers and limits
+  preferences.toml        the choices from the settings dialog
   ettin.db, scheduler.log the history and the log of the scheduler
   projects\<project>\
     project.toml          what handoffs may use
@@ -122,7 +146,9 @@ A handoff:
 id = "example-001"
 project = "example"
 title = "Fix the loader"
-window_hours = 10            # optional, counted from the approval
+window_hours = 10            # optional, counted from the start of the first task
+after = ["example-000"]      # optional, runs that have to succeed first
+snapshot = ["code"]          # optional, saves the uncommitted state right before the run for reviewers
 documents = ["planning/loader.md"] # optional, copied into the run and readable by every task
 
 [[task]]
@@ -161,6 +187,9 @@ Documents are copied when the handoff is submitted, so later edits don't change 
 | `tools` | The tool server that lets an agent ask for the checks of its task |
 | `handoff`, `config` | What people and controllers write |
 | `setup` | Finds agents and writes the first settings and new projects |
+| `guide` | The manual for agents |
+| `snapshot` | Saves the state of a workspace before a run, with Git |
+| `desktop` | The start with Windows and the skills for agents |
 | `update` | Downloads, checks and installs new versions |
 | `ipc`, `report`, `main` | Clients |
 | `dashboard` | The window. It reads the database and sends requests like any other client |
@@ -207,4 +236,6 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 - Codex needs a Windows version with its `mxc` sandbox. The other kinds need an administrator or protect less.
 - Ending an attempt ends every process it started, except one that asks Windows to leave the job, like Unreal's shared Zen server. An agent with a shell could start such a process too. It stays inside the agent's sandbox.
 - ettin looks for `heavy_programs` only before it starts a heavy or quiet task. If you open an editor while one runs, both compete for the machine.
+- A program in a terminal of Codex may not be allowed to start the scheduler, because it has to outlive the terminal. "Start with Windows" avoids that.
+- A run that needs no approval is only as safe as its project file. Switch it on only for folders and checks that you trust agents with.
 - ettin doesn't see the locks of the PowerShell coordinator. Don't run both coordinators at once.

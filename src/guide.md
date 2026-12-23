@@ -1,0 +1,85 @@
+# How to use ettin
+
+ettin runs coding work on this computer without anyone watching. You write **handoffs**, ettin starts Claude Code and Codex to do them, checks the results and writes a report. This manual is for you, the agent that prepares the work.
+
+## Words
+
+- **Project**: a folder that the user registered in ettin, with the checks that prove work in it.
+- **Handoff**: a TOML file that you write. It names a project and one or more tasks.
+- **Run**: a handoff that was submitted.
+- **Task**: one step of a run, done by one agent in a fresh session. It knows nothing but its brief, the documents and the results of earlier tasks.
+- **Queue**: the runs that work or wait.
+
+## Steps
+
+1. Read "This computer" at the end. If the project is missing, ask the user to press "Add project" in the ettin window. Nothing else can add one.
+2. Write one file per handoff and keep a batch in one folder. Put them anywhere outside of the folders that the agents edit.
+3. `ettin check <files or folders>` finds mistakes and changes nothing. Fix everything it reports.
+4. `ettin submit <files or folders> --by <your name>` adds them all, or none if one is refused.
+5. Tell the user which runs you added, in which order, and which ones wait for approval.
+6. `ettin list` and `ettin show <run>` tell how it goes, `ettin report <run>` gives the result.
+
+`ettin start` starts the scheduler, and does no harm if it already runs. If your terminal refuses to start programs that outlive it, ask the user to open ettin, or to switch on "Start with Windows" in its settings. If a command can't reach ettin because of your sandbox, ask for permission to run it outside. Never work around it.
+
+Add `--json` to any command except `guide` for output that is easy to parse. Exit codes: 0 done, 3 refused, 4 not found, 5 doesn't fit the current state, 6 the scheduler isn't running, 7 only the user may do this.
+
+## A handoff
+
+```toml
+id = "loader-fix"            # letters, digits, - and _, never used before
+project = "PROJECT"
+title = "Fix the loader"
+after = ["file-format"]      # optional, runs that have to succeed first
+window_hours = 10            # optional, no new work starts later than this after the run began
+documents = ["planning/loader.md"] # optional, every task can read a copy
+snapshot = ["code"]          # optional, saves the state before the run for reviewers
+
+[[task]]
+id = "fix"
+provider = "claude"          # who does it
+model = "opus"               # optional, like effort
+effort = "high"              # low, medium, high or xhigh
+write = ["code"]             # workspaces it may edit, read = [...] for those it may only read
+machine = "heavy"            # light, heavy or quiet
+checks = ["build"]           # have to pass on the final files
+criteria = ["loads-old-files"] # the agent has to show that each one is met
+brief = '''
+What to do, what to leave alone, and which documents to read first.
+'''
+
+[[task]]
+id = "review"
+provider = "codex"
+depends_on = ["fix"]
+reviews = "fix"              # blocking findings send the work back once
+read = ["code"]
+brief = '''
+Review the fix. Compare with before/code.diff in the workspace "documents".
+'''
+```
+
+- **Brief**: nobody can answer questions while an agent works. Write down every decision, the scope, and what is out of scope.
+- **Machine**: `heavy` for builds, editors and tests, one at a time. `quiet` for measurements that need the computer alone. `light` for everything else.
+- **Documents** are copied when you submit. Later edits change nothing, so submit when they are final. Name them as `name` or `name/path/to/file`, with the names listed below. The agents find them in the workspace `documents` under the same path.
+- **Snapshot** needs a Git repository. Right before the run begins ettin saves `before/<workspace>.diff` with the uncommitted changes, `before/<workspace>-status.txt`, and new text files in `before/<workspace>-new`. Use it whenever a later task reviews the work.
+- A changed handoff needs a new `id`. Submitting the same one again finds the existing run.
+
+## Order: what may run at the same time
+
+- Runs without `after` may work at the same time and in any order. ettin only keeps two agents from using the same workspace while one of them edits it, runs one session per provider, and one heavy task at a time.
+- **If a run builds on another, or edits the same workspace, chain them with `after`.** Otherwise the second can edit files between the work of the first and its review.
+- Real parallel work needs separate workspaces, such as code for one agent and art for another.
+- `after` can name runs of the same batch or older ones. If a run fails, those that wait for it stay in the queue until it is fixed. Unrelated runs go on.
+- A task gets the summary of the runs in `after`, but only sees their files if it has the workspace.
+
+## Approval
+
+Each project has a setting in the ettin window. Either the user approves every run there, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
+
+## When something goes wrong
+
+- Usage limits: ettin waits and goes on by itself. Do nothing.
+- `ettin show <run>` says what each task waits for. `ettin report <run>` lists findings and decisions.
+- A task that is partial or blocked needs a decision. Solve the cause, then `ettin retry <run> <task>`. Ask the user first, because it uses their subscription again.
+- `ettin pause <run>` and `ettin resume <run>` hold a run back. Work that already started always finishes.
+- If the plan itself was wrong, submit a new handoff with a new `id`.

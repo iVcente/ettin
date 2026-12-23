@@ -5,6 +5,7 @@
 mod backend;
 mod detail;
 mod plan;
+mod settings;
 mod setup;
 mod theme;
 
@@ -17,12 +18,15 @@ use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
 use crate::report;
 use crate::update::Version;
-use backend::{AttemptFiles, Update, UpdateStage, Watched};
-use egui::{Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui};
+use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
+use egui::{
+    Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Ui, ViewportCommand,
+};
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
 use plan::Approval;
 use setup::{ProjectDialog, SetupPage};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 /// The page that is shown for the selected run.
@@ -41,6 +45,33 @@ struct Notice {
     text: String,
     /// Whether something failed.
     failed: bool,
+}
+
+/// What the icon next to the clock, or a second start of the program, asks the window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCall {
+    /// Come to the front.
+    Show,
+    /// End the program. The scheduler goes on.
+    Quit,
+}
+
+/// Lets other threads call the window, even while it is hidden.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// Where the calls go.
+    calls: Sender<WindowCall>,
+    /// Wakes the window.
+    context: egui::Context,
+}
+
+impl Caller {
+    /// Passes `call` to the window.
+    pub fn call(&self, call: WindowCall) {
+        // If the window is gone, there is nothing left to do.
+        let _ = self.calls.send(call);
+        self.context.request_repaint();
+    }
 }
 
 /// The dashboard window.
@@ -78,6 +109,18 @@ pub struct Dashboard {
     setup: SetupPage,
     /// The dialog that adds a project, while it is open.
     adding: Option<ProjectDialog>,
+    /// What the settings dialog shows.
+    options: Options,
+    /// Whether the settings dialog is open.
+    showing_settings: bool,
+    /// The way for others to call the window.
+    caller: Caller,
+    /// Where these calls arrive.
+    calls: Receiver<WindowCall>,
+    /// Whether the window is only an icon next to the clock.
+    hidden: bool,
+    /// Whether the program is ending, whatever the settings say about closing.
+    quitting: bool,
     /// The latest message.
     notice: Option<Notice>,
 }
@@ -87,6 +130,11 @@ impl Dashboard {
     pub fn new(context: &egui::Context, home: Home, programs: Programs, clock: Clock) -> Self {
         theme::install(context);
         let waker = context.clone();
+        let (sender, calls) = mpsc::channel();
+        let caller = Caller {
+            calls: sender,
+            context: context.clone(),
+        };
         Self {
             backend: Backend::start(home, programs, move || waker.request_repaint()),
             clock,
@@ -104,7 +152,57 @@ impl Dashboard {
             needs_setup: false,
             setup: SetupPage::default(),
             adding: None,
+            options: Options::default(),
+            showing_settings: false,
+            caller,
+            calls,
+            hidden: false,
+            quitting: false,
             notice: None,
+        }
+    }
+
+    /// Returns the way for other threads to call the window.
+    pub fn caller(&self) -> Caller {
+        self.caller.clone()
+    }
+
+    /// Returns whether there should be an icon next to the clock.
+    pub fn wants_tray(&self) -> bool {
+        self.options.preferences.keep_in_tray || self.hidden
+    }
+
+    /// Hides the window, or remembers that it opened hidden.
+    pub fn hide(&mut self, context: &egui::Context) {
+        self.hidden = true;
+        self.command(Command::Hidden(true));
+        context.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    /// Does what has to happen even while the window is hidden.
+    pub fn update(&mut self, context: &egui::Context) {
+        self.receive();
+        while let Ok(call) = self.calls.try_recv() {
+            match call {
+                WindowCall::Quit => self.quitting = true,
+                WindowCall::Show => {
+                    self.hidden = false;
+                    self.command(Command::Hidden(false));
+                    context.send_viewport_cmd(ViewportCommand::Visible(true));
+                    context.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    context.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+        }
+        // The new version has its own window by now.
+        self.quitting |= matches!(self.stage, UpdateStage::Installed(_));
+        let closing = context.input(|input| input.viewport().close_requested());
+        if closing && !self.quitting && self.options.preferences.keep_in_tray {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide(context);
+        } else if self.quitting && !closing {
+            context.send_viewport_cmd(ViewportCommand::Close);
+            context.request_repaint();
         }
     }
 
@@ -126,6 +224,7 @@ impl Dashboard {
                 Update::Connection(connection) => self.connection = connection,
                 Update::Stage(stage) => self.stage = stage,
                 Update::NeedsSetup(needed) => self.needs_setup = needed,
+                Update::Options(options) => self.options = options,
                 Update::Agents(agents) => self.setup.receive(agents),
                 Update::Files(files) => self.files = files,
                 Update::Success(text) => {
@@ -199,10 +298,6 @@ impl Dashboard {
 
     /// Draws the whole window.
     pub fn show(&mut self, ui: &mut Ui) {
-        self.receive();
-        if matches!(self.stage, UpdateStage::Installed(_)) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         let now = self.clock.now();
         Panel::top("status")
             .frame(theme::panel())
@@ -261,6 +356,7 @@ impl Dashboard {
         });
         self.show_approval(ui.ctx());
         self.show_project_dialog(ui.ctx());
+        self.show_settings(ui.ctx());
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -402,12 +498,19 @@ impl Dashboard {
         if self.project != before && !runs.iter().any(|run| Some(&run.id) == self.run.as_ref()) {
             self.select_run(runs.first().map(|run| run.id.clone()));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.small_button("Add project").clicked() {
                 self.adding = Some(ProjectDialog::default());
             }
-            let hint = "Settings, projects and all files of the runs.";
-            if ui.small_button("Open folder").on_hover_text(hint).clicked() {
+            let hint = "Start with Windows, automatic runs and more.";
+            if ui.small_button("Settings").on_hover_text(hint).clicked() {
+                self.showing_settings = true;
+            }
+            if ui
+                .small_button("Open folder")
+                .on_hover_text("Settings, projects and all files of the runs.")
+                .clicked()
+            {
                 self.command(Command::OpenFolder);
             }
         });
@@ -446,13 +549,21 @@ impl Dashboard {
     /// Draws the selected run.
     fn show_run(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         ui.add(Label::new(RichText::new(&run.title).heading()).wrap());
-        let approved = match (run.approved_at, run.deadline()) {
+        let how = if run.automatic {
+            "approved automatically"
+        } else {
+            "approved"
+        };
+        let mut approved = match (run.approved_at, run.deadline()) {
             (None, _) => "not approved".to_owned(),
-            (Some(at), None) => format!("approved {}", local(at)),
+            (Some(at), None) => format!("{how} {}", local(at)),
             (Some(at), Some(end)) => {
-                format!("approved {}, starts work until {}", local(at), local(end))
+                format!("{how} {}, starts work until {}", local(at), local(end))
             }
         };
+        if !run.after.is_empty() {
+            approved = format!("{approved}, starts after {}", run.after.join(", "));
+        }
         let about = format!(
             "{} in {}, submitted by {}, {approved}",
             run.id, run.project, run.submitted_by
@@ -599,6 +710,10 @@ impl Dashboard {
 }
 
 impl eframe::App for Dashboard {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update(context);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }

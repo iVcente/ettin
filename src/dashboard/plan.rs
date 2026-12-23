@@ -93,11 +93,16 @@ impl Dashboard {
 /// Returns one sentence about the whole run.
 fn summary(run: &Run) -> RichText {
     let window = match run.window_hours {
-        Some(hours) => format!("New work may start for {hours} hours after the approval."),
+        Some(hours) => format!("New work may start for {hours} hours after the run begins."),
         None => "There is no time window.".to_owned(),
     };
+    let after = if run.after.is_empty() {
+        String::new()
+    } else {
+        format!(" It starts after {}.", run.after.join(", "))
+    };
     weak(format!(
-        "{} ({}), submitted by {}. {window} Each task may use its provider, read or edit the folders \
+        "{} ({}), submitted by {}.{after} {window} Each task may use its provider, read or edit the folders \
         below and run the listed checks.",
         run.title, run.id, run.submitted_by
     ))

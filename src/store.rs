@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The version of the table layout.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The row of the table `machine` that holds [`State::outside_program`].
 const OUTSIDE_PROGRAM: &str = "outside-program";
@@ -22,6 +22,10 @@ const OUTSIDE_PROGRAM: &str = "outside-program";
 /// The statement that creates the table `machine`, which version 1 didn't have.
 const CREATE_MACHINE: &str =
     "CREATE TABLE machine (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
+
+/// The statement that creates the table `projects`, which came with version 3.
+const CREATE_PROJECTS: &str =
+    "CREATE TABLE projects (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
 
 /// A problem with the database.
 #[derive(Debug, thiserror::Error)]
@@ -61,11 +65,15 @@ impl Store {
                 CREATE TABLE providers (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
                 CREATE TABLE events (number INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL) STRICT;
                 {CREATE_MACHINE}
+                {CREATE_PROJECTS}
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
             ))?,
             1 => connection.execute_batch(&format!(
-                "BEGIN; {CREATE_MACHINE} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {CREATE_MACHINE} {CREATE_PROJECTS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?,
+            2 => connection.execute_batch(&format!(
+                "BEGIN; {CREATE_PROJECTS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?,
             _ => {}
         }
@@ -102,6 +110,7 @@ impl Store {
             runs: self.load_table("runs")?,
             attempts: self.load_table("attempts")?,
             providers: self.load_table("providers")?,
+            projects: self.load_table("projects")?,
             outside_program: machine.remove(OUTSIDE_PROGRAM).flatten(),
         })
     }
@@ -164,6 +173,7 @@ impl Store {
             &before.providers,
             &after.providers,
         )?;
+        save_table(&transaction, "projects", &before.projects, &after.projects)?;
         let machine = |state: &State| {
             BTreeMap::from([(OUTSIDE_PROGRAM.to_owned(), state.outside_program.clone())])
         };

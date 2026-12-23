@@ -21,7 +21,7 @@ const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What a client can ask for.
 ///
-/// Everyone may send these, except [`Request::Approve`], which only the dashboard can.
+/// Everyone may send these, except those that decide which runs may start. Only the dashboard can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "request")]
 pub enum Request {
@@ -31,6 +31,18 @@ pub enum Request {
         text: String,
         /// Who submits it.
         by: String,
+    },
+    /// Add several handoffs at once, or none of them if one is refused.
+    SubmitAll {
+        /// The handoffs as TOML, in any order.
+        texts: Vec<String>,
+        /// Who submits them.
+        by: String,
+    },
+    /// Check handoffs like [`Request::SubmitAll`] without adding them.
+    Check {
+        /// The handoffs as TOML, in any order.
+        texts: Vec<String>,
     },
     /// List all runs.
     List,
@@ -85,6 +97,20 @@ pub enum Request {
         #[serde(default)]
         choices: BTreeMap<String, ModelChoice>,
     },
+    /// Decide whether new runs of a project start by themselves. Refused like an approval.
+    SetAutomatic {
+        /// The project.
+        project: String,
+        /// Whether they do.
+        automatic: bool,
+    },
+}
+
+impl Request {
+    /// Returns true if only a person may ask for this, which means the dashboard.
+    fn needs_person(&self) -> bool {
+        matches!(self, Self::Approve { .. } | Self::SetAutomatic { .. })
+    }
 }
 
 /// Why a request failed.
@@ -111,6 +137,13 @@ pub enum Reply {
         created: bool,
         /// The run.
         run: RunView,
+    },
+    /// Several handoffs were accepted, or found to be valid.
+    Batch {
+        /// The IDs of the runs that are new.
+        created: Vec<String>,
+        /// All runs of the batch in an order that respects what they wait for.
+        runs: Vec<RunView>,
     },
     /// All runs.
     Runs {
@@ -172,16 +205,26 @@ pub struct Call {
     pub reply: Sender<Reply>,
 }
 
-/// Returns the pipe name of `home`. Different home folders never share a pipe.
-fn pipe_name(home: &Home) -> io::Result<Name<'static>> {
+/// Returns a name for `purpose` that no other home folder shares.
+///
+/// # Errors
+///
+/// Returns an error if the folder doesn't exist.
+pub fn name(home: &Home, purpose: &str) -> io::Result<String> {
     let path = std::fs::canonicalize(home.path())?;
     let digest = files::hex(&Sha256::digest(path.to_string_lossy().to_lowercase()));
-    format!("ettin-{}", &digest[..16]).to_ns_name::<GenericNamespaced>()
+    let dash = if purpose.is_empty() { "" } else { "-" };
+    Ok(format!("ettin{dash}{purpose}-{}", &digest[..16]))
+}
+
+/// Returns the pipe name of `home`. Different home folders never share a pipe.
+fn pipe_name(home: &Home) -> io::Result<Name<'static>> {
+    name(home, "")?.to_ns_name::<GenericNamespaced>()
 }
 
 /// Starts to accept clients in the background and returns the requests they send.
 ///
-/// Approvals are only passed on when they come from a process that runs the program `dashboard`.
+/// Decisions of a person are only passed on when they come from a process that runs the program `dashboard`.
 ///
 /// # Errors
 ///
@@ -219,10 +262,10 @@ fn serve(stream: Stream, calls: &Sender<Call>, dashboard: &Path) -> io::Result<(
         .by_ref()
         .take(MAX_REQUEST_BYTES)
         .read_line(&mut line)?;
-    let reply = match serde_json::from_str(&line) {
-        Ok(Request::Approve { .. }) if !trusted => Reply::error(
+    let reply = match serde_json::from_str::<Request>(&line) {
+        Ok(request) if request.needs_person() && !trusted => Reply::error(
             ErrorCode::Forbidden,
-            "only a person can approve a run, in the dashboard",
+            "only a person can decide which runs may start, in the dashboard",
         ),
         Ok(request) => {
             let (sender, receiver) = mpsc::channel();

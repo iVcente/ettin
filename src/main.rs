@@ -4,12 +4,12 @@ use clap::{Parser, Subcommand};
 use ettin::clock::Clock;
 use ettin::config::Home;
 use ettin::ipc::{self, ErrorCode, Reply, Request};
-use ettin::model::RunControl;
+use ettin::model::{RunControl, State};
 use ettin::report::{self, RunView};
 use ettin::scheduler::Scheduler;
 use ettin::store::Store;
 use ettin::update;
-use ettin::{host, scheduler, tools};
+use ettin::{guide, host, scheduler, tools};
 use jiff::Timestamp;
 use std::error::Error;
 use std::fs::{self, File};
@@ -53,13 +53,22 @@ enum Action {
     Start,
     /// Run the scheduler in this terminal.
     Serve,
-    /// Submit a handoff. It waits until a person approves it in the dashboard.
+    /// Print the manual for agents that prepare work, with the projects of this computer.
+    Guide,
+    /// Submit handoffs, all or none. The project decides whether they wait for an approval.
     Submit {
-        /// The handoff file, or - for standard input.
-        file: PathBuf,
+        /// Handoff files, folders with handoff files, or - for standard input.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
         /// Who submits it, for the record.
         #[arg(long, default_value = "cli")]
         by: String,
+    },
+    /// Find mistakes in handoffs without submitting them.
+    Check {
+        /// Handoff files, folders with handoff files, or - for standard input.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Tell whether the scheduler is running.
     Status,
@@ -116,6 +125,9 @@ enum Action {
     /// End the scheduler if no agent is running. The installer calls this before it changes files.
     #[command(hide = true)]
     MakeWay,
+    /// Undo every change outside of the home folder. The uninstaller calls this.
+    #[command(hide = true)]
+    Retire,
     /// Own one attempt. The scheduler calls this.
     #[command(hide = true)]
     Host {
@@ -150,14 +162,24 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
     let request = match cli.action {
         Action::Serve => return serve(home),
         Action::MakeWay => return Ok(update::make_way(&home).map(|()| 0)?),
+        Action::Retire => return Ok(update::retire(&home).map(|()| 0)?),
         Action::Verify => {
             Scheduler::open(home, Clock::System, std::env::current_exe()?)?;
             return Ok(0);
         }
         Action::Start => return start(&home),
-        Action::Submit { file, by } => Request::Submit {
-            text: read_input(&file)?,
-            by,
+        Action::Guide => return guide(&home),
+        Action::Submit { files, by } => {
+            let mut texts = read_input(&files)?;
+            if texts.len() == 1 {
+                let text = texts.remove(0);
+                Request::Submit { text, by }
+            } else {
+                Request::SubmitAll { texts, by }
+            }
+        }
+        Action::Check { files } => Request::Check {
+            texts: read_input(&files)?,
         },
         Action::Status => Request::Status,
         Action::List => Request::List,
@@ -171,11 +193,15 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         Action::Drain => Request::Drain,
         Action::Host { .. } | Action::Tools { .. } => unreachable!("handled above"),
     };
+    let only_check = matches!(request, Request::Check { .. });
     let Some(reply) = ask(&home, &request)? else {
         eprintln!("error: the scheduler is not running, start it with 'ettin start'");
         return Ok(EXIT_NOT_RUNNING);
     };
     print_reply(&reply, cli.json)?;
+    if only_check && !cli.json && matches!(reply, Reply::Batch { .. }) {
+        println!("No mistakes found. Nothing was submitted.");
+    }
     Ok(match reply {
         Reply::Error {
             code: ErrorCode::Refused,
@@ -209,14 +235,50 @@ fn ask(home: &Home, request: &Request) -> Result<Option<Reply>, Box<dyn Error>> 
     Ok(report::answer(&state, request, Timestamp::now()))
 }
 
-/// Reads the handoff from `file` or from standard input.
-fn read_input(file: &Path) -> io::Result<String> {
-    if file.as_os_str() != "-" {
-        return fs::read_to_string(file);
+/// Reads the handoffs from `paths`. A folder stands for the TOML files in it, sorted by name.
+fn read_input(paths: &[PathBuf]) -> io::Result<Vec<String>> {
+    let explain = |path: &Path, error: io::Error| {
+        io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
+    let mut texts = Vec::new();
+    for path in paths {
+        if path.as_os_str() == "-" {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text)?;
+            texts.push(text);
+            continue;
+        }
+        let mut files = vec![path.clone()];
+        if path.is_dir() {
+            let entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+            files = entries.into_iter().map(|entry| entry.path()).collect();
+            files.retain(|file| file.extension().is_some_and(|kind| kind == "toml"));
+            files.sort();
+            if files.is_empty() {
+                let empty = io::Error::other("there are no .toml files in this folder");
+                return Err(explain(path, empty));
+            }
+        }
+        for file in files {
+            texts.push(fs::read_to_string(&file).map_err(|error| explain(&file, error))?);
+        }
     }
-    let mut text = String::new();
-    io::stdin().read_to_string(&mut text)?;
-    Ok(text)
+    Ok(texts)
+}
+
+/// Prints the manual for agents.
+fn guide(home: &Home) -> Result<u8, Box<dyn Error>> {
+    let state = if home.database().exists() {
+        Store::open_read_only(&home.database())?.load()?
+    } else {
+        State::default()
+    };
+    let program = std::env::current_exe()?;
+    print!(
+        "{}",
+        guide::render(home, &state, &program.display().to_string())
+    );
+    Ok(0)
 }
 
 /// Runs the scheduler in this process, with its log in the home folder.
@@ -261,6 +323,17 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Box<dyn Error>> {
             };
             println!("{word}: {} with {} tasks.", run.id, run.tasks.len());
             print_run(run);
+        }
+        Reply::Batch { created, runs } => {
+            for run in runs {
+                let word = if created.contains(&run.id) {
+                    "New"
+                } else {
+                    "Already submitted"
+                };
+                println!("{word}: {}", run.id);
+                print_run(run);
+            }
         }
         Reply::Runs { runs } if runs.is_empty() => println!("There are no runs."),
         Reply::Runs { runs } => runs

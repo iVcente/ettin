@@ -1005,3 +1005,181 @@ fn projects_have_one_spelling() {
         "{reply:?}"
     );
 }
+
+/// Returns a handoff for the project `alpha` that waits for the runs in `after`.
+fn chained(run: &str, after: &str, tasks: &str) -> String {
+    handoff(run, "alpha", &format!("after = [{after}]\n{tasks}"))
+}
+
+/// Submits several handoffs at once.
+fn submit_all(scheduler: &mut Scheduler, texts: &[String]) -> Reply {
+    let texts = texts.to_vec();
+    let by = "test".to_owned();
+    request(scheduler, Request::SubmitAll { texts, by })
+}
+
+/// Switches on that new runs of `project` start by themselves.
+fn start_automatically(scheduler: &mut Scheduler, project: &str) {
+    let project = project.to_owned();
+    let automatic = true;
+    request(scheduler, Request::SetAutomatic { project, automatic });
+}
+
+/// Checks a whole night: a batch in any order starts by itself and keeps the order it asks for.
+#[test]
+fn batch_runs_in_the_order_of_after() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    start_automatically(&mut scheduler, "alpha");
+    let edit = |id: &str| task(id, "claude", "write = ['code']", "");
+    let review = task("check", "codex", "read = ['code']", "");
+    let texts = [
+        chained("third", "'second'", &edit("a")),
+        chained("second", "'first'", &(edit("a") + &review)),
+        handoff("first", "alpha", &(edit("a") + &review)),
+        handoff("aside", "beta", &edit("a")),
+    ];
+    let reply = submit_all(&mut scheduler, &texts);
+    let Reply::Batch { created, .. } = reply else {
+        panic!("unexpected reply {reply:?}");
+    };
+    assert_eq!(created, ["first", "second", "third", "aside"]);
+    let run = &scheduler.state().runs["third"];
+    assert!(run.automatic && run.approved_at.is_some());
+    // The other project wasn't switched on, so its run still needs a person.
+    assert!(scheduler.state().runs["aside"].approved_at.is_none());
+
+    drop(scheduler);
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    for run in ["first", "second", "third"] {
+        assert!(scheduler.state().runs[run].is_done(), "{run}");
+    }
+    assert_eq!(scheduler.state().runs["aside"].tasks[0].attempts, 0);
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("second/a/1"))).unwrap();
+    assert!(prompt.contains("# Earlier run first"), "{prompt}");
+}
+
+/// Checks that a failed run holds back those that build on it, and nothing else.
+#[test]
+fn failure_holds_back_what_follows() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    start_automatically(&mut scheduler, "alpha");
+    let stuck = "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\n[[attempt]]";
+    let texts = [
+        handoff("first", "alpha", &task("a", "claude", "", stuck)),
+        chained("next", "'first'", &task("a", "claude", "", "")),
+        handoff("other", "alpha", &task("a", "claude", "", "")),
+    ];
+    submit_all(&mut scheduler, &texts);
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "next", "a"), (TaskStatus::Pending, 0));
+    assert_eq!(progress(&scheduler, "other", "a"), (TaskStatus::Done, 1));
+    assert!(!engine::has_work(scheduler.state(), fixture.clock.now()));
+    let show = Request::Show {
+        run: "next".to_owned(),
+    };
+    let Reply::Run { run } = request(&mut scheduler, show) else {
+        panic!("the run is missing");
+    };
+    let waiting = run.tasks[0].waiting.as_deref();
+    assert_eq!(
+        waiting,
+        Some("waiting for run 'first', which needs attention")
+    );
+    let (run, task) = ("first".to_owned(), "a".to_owned());
+    request(&mut scheduler, Request::Retry { run, task });
+    assert!(engine::has_work(scheduler.state(), fixture.clock.now()));
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "next", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that a batch with any mistake adds nothing, and that a check never does.
+#[test]
+fn batches_are_all_or_nothing() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let plain = |id: &str| handoff(id, "alpha", &task("a", "claude", "", ""));
+    let waits = |id: &str, after: &str| chained(id, after, &task("a", "claude", "", ""));
+    for (texts, problem) in [
+        (vec![plain("a"), waits("b", "'c'")], "unknown run 'c'"),
+        (
+            vec![waits("a", "'b'"), waits("b", "'a'")],
+            "wait for each other",
+        ),
+        (vec![waits("a", "'a'")], "wait for each other"),
+        (vec![plain("a"), plain("A")], "used twice"),
+        (vec![plain("a"), "id = 'b'".to_owned()], "number 2"),
+    ] {
+        let reply = submit_all(&mut scheduler, &texts);
+        let Reply::Error { message, .. } = reply else {
+            panic!("unexpected reply {reply:?}");
+        };
+        assert!(message.contains(problem), "{message}");
+        assert!(scheduler.state().runs.is_empty());
+    }
+    let texts = vec![waits("b", "'a'"), plain("a")];
+    let reply = request(&mut scheduler, Request::Check { texts });
+    assert!(matches!(reply, Reply::Batch { ref created, .. } if created.len() == 2));
+    assert!(scheduler.state().runs.is_empty());
+    assert!(!fixture.home.run("alpha", "a").exists());
+    // A later run can wait for one that is already there.
+    submit(&mut scheduler, &plain("a"));
+    assert!(submit(&mut scheduler, &waits("b", "'a'")));
+}
+
+/// Checks that the window of a run opens with its first attempt, not with its approval.
+#[test]
+fn waiting_runs_keep_their_window() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    start_automatically(&mut scheduler, "alpha");
+    let limit = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T09:00:00Z'\n[[attempt]]";
+    let hour = "window_hours = 1\n".to_owned();
+    let texts = [
+        handoff("first", "alpha", &task("a", "claude", "", limit)),
+        chained("next", "'first'", &(hour + &task("a", "claude", "", ""))),
+    ];
+    submit_all(&mut scheduler, &texts);
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "next", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that the state before a run is saved when it starts, not when it is submitted.
+#[test]
+fn snapshot_is_taken_at_the_start() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let code = fixture.path("alpha", "code");
+    let text = handoff(
+        "night",
+        "alpha",
+        &("snapshot = ['code']\n".to_owned() + &task("a", "claude", "write = ['code']", "")),
+    );
+    let refused = submit_all(&mut scheduler, std::slice::from_ref(&text));
+    assert!(matches!(refused, Reply::Error { ref message, .. } if message.contains("Git")));
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        let output = command.arg("-C").arg(&code).args(args).output().unwrap();
+        assert!(output.status.success());
+    };
+    git(&["init", "-q"]);
+    let author = [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+    ];
+    git(&[&author[..], &["-qm", "first", "--allow-empty"]].concat());
+    submit(&mut scheduler, &text);
+    fs::write(code.join("later.txt"), "added after the submission").unwrap();
+    approve(&mut scheduler, "night");
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 1));
+    let before = fixture.home.documents("alpha", "night").join("before");
+    assert!(before.join("code-new").join("later.txt").exists());
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("night/a/1"))).unwrap();
+    assert!(prompt.contains("# State before this run"), "{prompt}");
+}

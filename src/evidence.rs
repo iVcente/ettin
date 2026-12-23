@@ -51,7 +51,7 @@ fn requests_folder(folder: &Path) -> PathBuf {
 
 /// Asks the host of the attempt in `folder` to run the check called `name` and waits for the outcome.
 ///
-/// Returns the same as [`run_check`]. The host runs it, because agents can lock the programs they
+/// Returns the same as `run_check()`. The host runs it, because agents can lock the programs they
 /// start into a job that shared services like Unreal's cache server can't leave.
 ///
 /// # Errors

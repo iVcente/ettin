@@ -9,8 +9,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
@@ -24,11 +24,18 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
-use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteKeyW, RegGetValueW,
+    RegSetKeyValueW,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
+    PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::{HSTRING, PWSTR};
 
 /// The process creation flag that keeps a console program from opening a window.
@@ -271,4 +278,123 @@ pub fn job_time() -> io::Result<Duration> {
     Ok(Duration::from_nanos(
         u64::try_from(ticks).unwrap_or(0) * 100,
     ))
+}
+
+/// Asks Windows to keep the computer awake, or takes that back. The screen may still turn off.
+///
+/// It lasts until the calling thread takes it back or ends.
+pub fn keep_awake(wanted: bool) {
+    let state = if wanted {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: The call only takes flags.
+    if unsafe { SetThreadExecutionState(state) }.0 == 0 {
+        tracing::warn!(wanted, "Could not change whether the computer stays awake.");
+    }
+}
+
+/// Returns the text `name` of the registry `key` of this user, if there is one.
+pub fn read_registry(key: &str, name: &str) -> Option<String> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let mut text = vec![0_u16; 32_768];
+    let mut bytes = u32::try_from(size_of_val(text.as_slice())).expect("the buffer is small");
+    // SAFETY: Both names outlive the call, and `bytes` holds the size of the buffer.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let end = text.iter().position(|unit| *unit == 0)?;
+    (result == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&text[..end]))
+}
+
+/// Writes `text` as `name` into the registry `key` of this user and creates the key if necessary.
+///
+/// # Errors
+///
+/// Returns an error if Windows refuses.
+pub fn write_registry(key: &str, name: &str, text: &str) -> io::Result<()> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = u32::try_from(size_of_val(units.as_slice())).map_err(io::Error::other)?;
+    // SAFETY: The pointer and the size describe `units`, which outlives the call.
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            REG_SZ.0,
+            Some(units.as_ptr().cast()),
+            bytes,
+        )
+    };
+    Ok(result.ok()?)
+}
+
+/// Removes the value `name` from the registry `key` of this user.
+///
+/// # Errors
+///
+/// Returns an error if Windows refuses or there is no such value.
+pub fn delete_registry(key: &str, name: &str) -> io::Result<()> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    // SAFETY: Both names outlive the call.
+    Ok(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) }.ok()?)
+}
+
+/// Removes the registry `key` of this user, which must not have keys inside.
+///
+/// # Errors
+///
+/// Returns an error if Windows refuses or there is no such key.
+pub fn delete_registry_key(key: &str) -> io::Result<()> {
+    // SAFETY: The name outlives the call.
+    Ok(unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key)) }.ok()?)
+}
+
+/// A bell that one process rings and another one with the same name for it hears.
+pub struct Bell(Handle);
+
+// SAFETY: Windows allows every thread to use the handle of an event.
+unsafe impl Send for Bell {}
+
+impl Bell {
+    /// Returns the bell called `name`, and whether another process has it already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Windows doesn't allow it.
+    pub fn new(name: &str) -> io::Result<(Self, bool)> {
+        // SAFETY: The name outlives the call, which returns an owned handle.
+        let event = unsafe { CreateEventW(None, false, false, &HSTRING::from(name)) }?;
+        // SAFETY: Nothing was called in between, so this is the result of the call above.
+        let known = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        Ok((Self(Handle(event)), known))
+    }
+
+    /// Rings it, and allows whoever hears it to come to the front.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Windows refuses.
+    pub fn ring(&self) -> io::Result<()> {
+        // SAFETY: The call only takes a number. Without it the window would only blink.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        // SAFETY: The handle is open.
+        Ok(unsafe { SetEvent(self.0.0) }?)
+    }
+
+    /// Waits until another process rings it. Returns false if that can't happen any more.
+    pub fn wait(&self) -> bool {
+        // SAFETY: The handle is open and allows waiting.
+        unsafe { WaitForSingleObject(self.0.0, INFINITE) == WAIT_OBJECT_0 }
+    }
 }

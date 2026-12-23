@@ -2,9 +2,10 @@
 
 use crate::config::{Project, Provider};
 use crate::model::{
-    Access, CheckCommand, Machine, ModelChoice, Run, RunControl, Task, TaskSpec, TaskStatus,
+    Access, CheckCommand, Machine, ModelChoice, Run, RunControl, State, Task, TaskSpec, TaskStatus,
     Workspace,
 };
+use crate::snapshot;
 use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -39,11 +40,17 @@ pub struct Handoff {
     pub project: String,
     /// A short description for people.
     pub title: String,
-    /// How many hours after the approval new attempts may still start.
+    /// How many hours after the first start new attempts may still start.
     pub window_hours: Option<u32>,
     /// Documents of the project that every task may read, each as `name` or `name/path/to/file`.
     #[serde(default)]
     pub documents: Vec<String>,
+    /// Runs that have to succeed first. Without any, the run may work next to others.
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// Workspaces whose state right before the run is saved for reviewers.
+    #[serde(default)]
+    pub snapshot: Vec<String>,
     /// The tasks in order of priority.
     #[serde(rename = "task")]
     pub tasks: Vec<HandoffTask>,
@@ -227,7 +234,19 @@ pub fn resolve(
             &mut problems,
         ));
     }
-    if !documents.files.is_empty() {
+    let mut snapshot = BTreeMap::new();
+    for name in &handoff.snapshot {
+        match folders.get(name) {
+            Some(path) => {
+                let problem = snapshot::problem(path);
+                problems.extend(problem.map(|text| format!("the snapshot of '{name}' {text}")));
+                snapshot.insert(name.clone(), path.clone());
+            }
+            None if project.workspaces.contains_key(name) => {}
+            None => problems.push(format!("the snapshot names the unknown workspace '{name}'")),
+        }
+    }
+    if !documents.files.is_empty() || !snapshot.is_empty() {
         if project.workspaces.contains_key(DOCUMENTS) {
             problems.push(format!(
                 "no workspace of the project can be called '{DOCUMENTS}'"
@@ -259,6 +278,10 @@ pub fn resolve(
         submitted_by: submitted_by.to_owned(),
         submitted_at: now,
         approved_at: None,
+        automatic: false,
+        after: handoff.after,
+        window_from: None,
+        snapshot,
         window_hours: handoff.window_hours,
         control: RunControl::Active,
         tasks: specs
@@ -374,6 +397,57 @@ fn resolve_task(
     }
 }
 
+/// A handoff that was read and resolved, but not added yet.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// The run it becomes.
+    pub run: Run,
+    /// Its documents.
+    pub documents: Documents,
+    /// Its text.
+    pub text: String,
+}
+
+/// Sorts `plans` so that each comes after those that it waits for.
+///
+/// # Errors
+///
+/// Returns every run that waits for an unknown one, exists twice or waits for itself in the end.
+pub fn order(mut plans: Vec<Plan>, state: &State) -> Result<Vec<Plan>, Refused> {
+    let ids: Vec<String> = plans.iter().map(|plan| plan.run.id.clone()).collect();
+    let mut problems = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let id = &plan.run.id;
+        if ids[..index]
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(id))
+        {
+            problems.push(format!("the ID '{id}' is used twice"));
+        }
+        for other in &plan.run.after {
+            if !ids.contains(other) && !state.runs.contains_key(other) {
+                problems.push(format!("run '{id}' waits for the unknown run '{other}'"));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Refused(problems));
+    }
+    let mut sorted: Vec<Plan> = Vec::new();
+    while !plans.is_empty() {
+        let open: Vec<String> = plans.iter().map(|plan| plan.run.id.clone()).collect();
+        let ready = |plan: &Plan| !plan.run.after.iter().any(|other| open.contains(other));
+        let Some(index) = plans.iter().position(ready) else {
+            let stuck = open.join(", ");
+            return Err(Refused(vec![format!(
+                "these runs wait for each other: {stuck}"
+            )]));
+        };
+        sorted.push(plans.remove(index));
+    }
+    Ok(sorted)
+}
+
 /// Returns the tasks that can never start because they wait for each other, if there are any.
 fn find_cycle(tasks: &[HandoffTask], known: &BTreeSet<&str>) -> Option<Vec<String>> {
     let mut finished: BTreeSet<&str> = BTreeSet::new();
@@ -413,7 +487,13 @@ fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> Strin
         specs,
         hashes,
     );
-    let bytes = serde_json::to_vec(&plan).expect("a plan only holds types that JSON can represent");
+    let mut bytes =
+        serde_json::to_vec(&plan).expect("a plan only holds types that JSON can represent");
+    // Plans without them keep the digest that they had before these fields existed.
+    if !handoff.after.is_empty() || !handoff.snapshot.is_empty() {
+        let order = serde_json::to_vec(&(&handoff.after, &handoff.snapshot));
+        bytes.extend(order.expect("lists of names can be represented"));
+    }
     crate::files::hex(&Sha256::digest(bytes))
 }
 

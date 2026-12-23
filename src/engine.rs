@@ -66,6 +66,13 @@ pub enum Wait {
     Approval,
     /// The run is paused.
     Paused,
+    /// Another run has to succeed first.
+    Run {
+        /// That run.
+        run: String,
+        /// Where it stands, for people.
+        stage: &'static str,
+    },
     /// The time window of the run is over.
     WindowClosed,
     /// Another task has to be done first.
@@ -119,6 +126,7 @@ impl fmt::Display for Wait {
         match self {
             Self::Approval => write!(f, "waiting for approval"),
             Self::Paused => write!(f, "the run is paused"),
+            Self::Run { run, stage } => write!(f, "waiting for run '{run}', which {stage}"),
             Self::WindowClosed => {
                 write!(f, "the time window is over, a new approval opens it again")
             }
@@ -169,6 +177,29 @@ pub fn submit(state: &mut State, run: Run) -> Result<bool, EngineError> {
     }
 }
 
+/// Adds `run` like [`submit`], and approves it if its project starts new runs by itself.
+///
+/// # Errors
+///
+/// Returns an error if the ID belongs to a different plan.
+pub fn submit_and_start(state: &mut State, run: Run, now: Timestamp) -> Result<bool, EngineError> {
+    let (id, digest) = (run.id.clone(), run.digest.clone());
+    let project = state.projects.get(&run.project);
+    let automatic = project.is_some_and(|project| project.automatic);
+    let created = submit(state, run)?;
+    if created && automatic {
+        approve(state, &id, &digest, &BTreeMap::new(), now)?;
+        run_mut(state, &id)?.automatic = true;
+    }
+    Ok(created)
+}
+
+/// Decides whether new runs of `project` start without a person who approves them.
+pub fn set_automatic(state: &mut State, project: &str, automatic: bool) {
+    let known = state.projects.entry(project.to_owned()).or_default();
+    known.automatic = automatic;
+}
+
 /// Records that a person approved the plan with `digest`. Approving again opens a new time window.
 ///
 /// The first approval also fixes the models. The `choices` replace the defaults of the tasks they
@@ -197,6 +228,8 @@ pub fn approve(
                 task.choice = task.spec.wanted.or(choice);
             }
         }
+    } else if run.window_from.is_some() {
+        run.window_from = Some(now);
     }
     run.approved_at = Some(now);
     Ok(())
@@ -264,6 +297,15 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     if run.control == RunControl::Paused {
         return Some(Wait::Paused);
     }
+    let earlier = run.after.iter().map(|id| (id, state.runs.get(id)));
+    for (id, other) in earlier {
+        if !other.is_some_and(Run::is_done) {
+            return Some(Wait::Run {
+                run: id.clone(),
+                stage: other.map_or("is gone", unfinished_stage),
+            });
+        }
+    }
     if run.deadline().is_some_and(|deadline| now >= deadline) {
         return Some(Wait::WindowClosed);
     }
@@ -302,6 +344,34 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
         (task.spec.machine != Machine::Light).then_some(Wait::OutsideProgram(program))
     };
     conflict.or_else(outside)
+}
+
+/// Returns where a `run` stands that isn't done yet, as the end of a sentence.
+fn unfinished_stage(run: &Run) -> &'static str {
+    let stuck = |task: &Task| matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked);
+    if run.approved_at.is_none() {
+        "waits for approval"
+    } else if run.control == RunControl::Paused {
+        "is paused"
+    } else if run.tasks.iter().any(stuck) {
+        "needs attention"
+    } else {
+        "isn't done yet"
+    }
+}
+
+/// Returns true if something runs, or will go on by itself after a wait.
+pub fn has_work(state: &State, now: Timestamp) -> bool {
+    let goes_on = |run: &Run, task: &Task| {
+        task.status == TaskStatus::Pending
+            && matches!(
+                waiting_reason(state, run, task, now),
+                None | Some(Wait::Backoff(_) | Wait::ProviderPaused { .. })
+            )
+    };
+    let mut runs = state.runs.values();
+    state.open_attempts().next().is_some()
+        || runs.any(|run| run.tasks.iter().any(|task| goes_on(run, task)))
 }
 
 /// Returns true if it matters now whether a heavy program runs outside of ettin.
@@ -358,16 +428,17 @@ fn workspaces_clash(a: &Workspace, b: &Workspace) -> bool {
 
 /// Reserves an attempt for every task that can start at `now` and returns their IDs.
 ///
-/// Runs that were approved earlier go first. Within a run, the order of the handoff decides.
+/// Runs that were approved earlier go first, then those that were submitted earlier. Within a run,
+/// the order of the handoff decides.
 pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
-    let mut order: Vec<(Option<Timestamp>, String)> = state
+    let mut order: Vec<(Option<Timestamp>, Timestamp, String)> = state
         .runs
         .values()
-        .map(|run| (run.approved_at, run.id.clone()))
+        .map(|run| (run.approved_at, run.submitted_at, run.id.clone()))
         .collect();
     order.sort();
     let mut reserved = Vec::new();
-    for (_, run_id) in order {
+    for (_, _, run_id) in order {
         for index in 0..state.runs[&run_id].tasks.len() {
             let run = &state.runs[&run_id];
             let task = &run.tasks[index];
@@ -386,6 +457,9 @@ pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
                 phase: Phase::Reserved,
             };
             let id = attempt.id();
+            if let Some(run) = state.runs.get_mut(&run_id) {
+                run.window_from.get_or_insert(now);
+            }
             if let Some(task) = state
                 .runs
                 .get_mut(&run_id)

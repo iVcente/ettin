@@ -6,6 +6,7 @@ use crate::ipc::{ErrorCode, Reply, Request};
 use crate::model::{
     Attempt, FailureKind, Phase, Run, RunControl, Severity, State, Task, TaskStatus, WorkerResult,
 };
+use crate::snapshot;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -116,10 +117,17 @@ pub fn changes(before: &State, after: &State) -> Vec<String> {
     for run in after.runs.values() {
         let old = before.runs.get(&run.id);
         match old {
-            None => lines.push(format!(
-                "Run {} was submitted by {}.",
-                run.id, run.submitted_by
-            )),
+            None => {
+                let start = if run.automatic {
+                    " and approved automatically"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "Run {} was submitted by {}{start}.",
+                    run.id, run.submitted_by
+                ));
+            }
             Some(old) if old.approved_at != run.approved_at => {
                 lines.push(format!("Run {} was approved.", run.id))
             }
@@ -228,9 +236,20 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
         count(TaskStatus::Pending),
         count(TaskStatus::Partial) + count(TaskStatus::Blocked),
     ));
+    if !run.after.is_empty() {
+        line(format!("Starts after {}.\n", run.after.join(", ")));
+    }
+    if run.automatic {
+        line("Approved automatically, because the project is set up that way.\n".to_owned());
+    }
     match (run.approved_at, run.deadline()) {
         (None, _) => line("Not approved yet, so nothing has started.\n".to_owned()),
-        (Some(at), None) => line(format!("Approved {}.\n", local(at))),
+        (Some(at), None) => {
+            let window = run.window_hours.map_or(String::new(), |hours| {
+                format!(", new work may start for {hours} hours once it begins")
+            });
+            line(format!("Approved {}{window}.\n", local(at)));
+        }
         (Some(at), Some(end)) => line(format!(
             "Approved {}, new work may start until {}.\n",
             local(at),
@@ -357,6 +376,19 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
             after your last edit. Earlier passes don't count.";
         section("Checks", format!("{rule}\n\n{}", list(names)));
     }
+    if !run.snapshot.is_empty() {
+        let names: Vec<&str> = run.snapshot.keys().map(String::as_str).collect();
+        section(
+            "State before this run",
+            format!(
+                "The workspace `documents` has the folder `{}`. For {} it holds the changes that were \
+                not committed before this run began, the list of changed files and copies of new text \
+                files. They are not work of this run.",
+                snapshot::FOLDER,
+                names.join(", ")
+            ),
+        );
+    }
     for id in &spec.depends_on {
         if let Some(result) = latest_result(state, run, id) {
             let facts = list(result.carry_forward.clone());
@@ -365,6 +397,21 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
                 format!("{}\n\n{facts}", result.summary).trim().to_owned(),
             );
         }
+    }
+    for id in &run.after {
+        let Some(earlier) = state.runs.get(id) else {
+            continue;
+        };
+        let results = earlier.tasks.iter().filter_map(|task| {
+            let result = latest_result(state, earlier, &task.spec.id)?;
+            let facts = list(result.carry_forward.clone());
+            Some(format!("{}: {}\n{facts}", task.spec.id, result.summary))
+        });
+        let results: Vec<String> = results.collect();
+        section(
+            &format!("Earlier run {id}"),
+            results.join("\n").trim().to_owned(),
+        );
     }
     if let Some(note) = &task.resume_note {
         let rule = "Look at the actual files before you continue, and keep finished work.";

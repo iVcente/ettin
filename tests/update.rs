@@ -113,7 +113,10 @@ fn new_versions_are_installed() {
     assert_eq!(package.version.to_string(), "99.0.0");
     assert!(setup.is_untouched());
     setup.installation.install(&package).unwrap();
-    setup.installation.open_dashboard(package.version).unwrap();
+    setup
+        .installation
+        .open_dashboard(package.version, false)
+        .unwrap();
     let new = fs::read(env!("CARGO_BIN_EXE_ettin-fake-agent")).unwrap();
     for name in ["ettin.exe", "ettin-ui.exe"] {
         assert_eq!(fs::read(home.app().join(name)).unwrap(), new);
@@ -179,7 +182,7 @@ fn broken_versions_are_undone() {
         let result = setup
             .installation
             .install(&package)
-            .and_then(|()| setup.installation.open_dashboard(package.version));
+            .and_then(|()| setup.installation.open_dashboard(package.version, false));
         assert!(matches!(result, Err(UpdateError::Broken(_))), "{result:?}");
         assert!(setup.is_untouched(), "{problem}");
     }
@@ -227,6 +230,7 @@ fn dashboard_updates_between_attempts() {
 
     let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
     let programs = Programs {
+        desktop: None,
         ettin: home.app().join("ettin.exe"),
         installation: Some(setup.installation.clone()),
         search: |_| None,

@@ -10,7 +10,8 @@ use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use ettin::config::AdapterKind;
-use ettin::dashboard::{Dashboard, Programs};
+use ettin::dashboard::{Dashboard, Programs, WindowCall};
+use ettin::desktop::Desktop;
 use ettin::ipc;
 use ettin::model::State;
 use ettin::store::Store;
@@ -30,10 +31,16 @@ fn serve(fixture: &Fixture) -> JoinHandle<()> {
 
 /// Opens the dashboard of `fixture`.
 fn open(fixture: &Fixture) -> Harness<'static, Dashboard> {
+    open_with(fixture, None)
+}
+
+/// Opens the dashboard of `fixture`, which may change the places in `desktop`.
+fn open_with(fixture: &Fixture, desktop: Option<Desktop>) -> Harness<'static, Dashboard> {
     let (home, clock) = (fixture.home.clone(), fixture.clock.clone());
     let programs = Programs {
         ettin: PathBuf::from(env!("CARGO_BIN_EXE_ettin")),
         installation: None,
+        desktop,
         search: |_| Some(env!("CARGO_BIN_EXE_ettin-fake-agent").into()),
     };
     let size = egui::vec2(1280.0, 760.0);
@@ -261,6 +268,7 @@ fn first_start_writes_the_settings() {
     let programs = Programs {
         ettin: fixture.path("alpha", "missing.exe"),
         installation: None,
+        desktop: None,
         search: |kind| {
             let agent = env!("CARGO_BIN_EXE_ettin-fake-agent").into();
             (kind == AdapterKind::Claude).then_some(agent)
@@ -294,4 +302,62 @@ fn first_start_writes_the_settings() {
     wait_for_text(&mut window, "Handoffs can use the project 'code' now.");
     let project = fixture.home.project("code").unwrap();
     assert_eq!(project.workspaces["code"], folder);
+}
+
+/// Checks every setting, and that closing the window follows them.
+#[test]
+fn settings_can_be_switched() {
+    let fixture = Fixture::new();
+    let profile = fixture.path("alpha", "profile");
+    let claude = profile.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let skill = claude.join("skills").join("ettin").join("SKILL.md");
+    let key = format!(r"Software\ettin-test-window-{}", std::process::id());
+    let desktop = Desktop::new(&key, &profile, Path::new(r"C:\Test\app"));
+    let server = serve(&fixture);
+    let mut window = open_with(&fixture, Some(desktop.clone()));
+    wait_for_text(&mut window, "Scheduler is running");
+    common::wait_for(|| skill.exists());
+
+    click(&mut window, "Settings");
+    wait_for_text(&mut window, "beta");
+    picture(&mut window, "settings");
+    click(&mut window, "Start with Windows");
+    common::wait_for(|| desktop.starts_with_windows());
+    window.run_steps(3);
+    click(&mut window, "Tell agents about ettin");
+    common::wait_for(|| !skill.exists());
+    click(&mut window, "Keep in tray when closed");
+    common::wait_for(|| fixture.home.preferences().unwrap().keep_in_tray);
+    let saved_choices = fixture.home.preferences().unwrap();
+    assert!(!saved_choices.introduce_to_agents && saved_choices.keep_awake);
+    let automatic = |name: &str| {
+        let projects = saved(&fixture).projects;
+        projects.get(name).is_some_and(|project| project.automatic)
+    };
+    click(&mut window, "beta");
+    common::wait_for(|| automatic("beta"));
+    assert!(!automatic("alpha"));
+    wait_for_text(&mut window, "start by themselves from now on");
+    picture(&mut window, "settings-changed");
+    click(&mut window, "Close");
+
+    // A run of that project needs nobody.
+    let file = fixture.path("beta", "handoff.toml");
+    fs::write(
+        &file,
+        handoff("alone", "beta", &task("a", "claude", "", "")),
+    )
+    .unwrap();
+    assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
+    wait_for_text(&mut window, "1 of 1 done");
+    wait_for_text(&mut window, "approved automatically");
+    picture(&mut window, "automatic");
+
+    assert!(window.state().wants_tray());
+    window.state().caller().call(WindowCall::Quit);
+    click(&mut window, "Stop after current work");
+    server.join().unwrap();
+    desktop.start_with_windows(false).unwrap();
+    ettin::process::delete_registry_key(&key).unwrap();
 }

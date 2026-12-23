@@ -1,17 +1,17 @@
 //! The process that applies the rules of [`crate::engine`] to the real world.
 //!
-//! Every change goes through [`Scheduler::commit`], which saves it before anything acts on it.
+//! Every change goes through `Scheduler::commit()`, which saves it before anything acts on it.
 //! [`Scheduler::observe`], [`Scheduler::reserve`] and [`Scheduler::launch`] are separate steps, so a
 //! test can stop between any two of them, like a crash would.
 
 use crate::adapter::{self, Job, Session};
 use crate::claim::{self, Claim};
 use crate::clock::{Clock, minutes};
-use crate::config::{ConfigError, Home, Provider, Settings};
+use crate::config::{ConfigError, Home, Preferences, Provider, Settings};
 use crate::engine::{self, EngineError};
 use crate::evidence;
 use crate::files;
-use crate::handoff::{self, Documents, Refused};
+use crate::handoff::{self, Plan, Refused};
 use crate::host::{self, Exit, Launch};
 use crate::ipc::{self, Call, ErrorCode, Reply, Request};
 use crate::model::{
@@ -19,7 +19,8 @@ use crate::model::{
     WorkerResult,
 };
 use crate::process;
-use crate::report;
+use crate::report::{self, RunView};
+use crate::snapshot;
 use crate::store::{Store, StoreError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -60,6 +61,9 @@ pub enum SchedulerError {
     Io(#[from] io::Error),
 }
 
+/// The outcome of a submission: the IDs of new runs, and all runs in the order they were added.
+type Batch = (Vec<String>, Vec<RunView>);
+
 /// The owner of all runs, attempts and locks.
 pub struct Scheduler {
     /// The folder with all files.
@@ -80,6 +84,8 @@ pub struct Scheduler {
     searched: BTreeMap<String, u64>,
     /// Whether current work finishes but nothing new starts.
     draining: bool,
+    /// Whether the computer is being kept awake.
+    awake: bool,
     /// Held for the lifetime of the scheduler. Windows releases it after a crash.
     _lock: File,
 }
@@ -115,6 +121,7 @@ impl Scheduler {
             launched: BTreeMap::new(),
             searched: BTreeMap::new(),
             draining: false,
+            awake: false,
             _lock: lock,
         })
     }
@@ -479,6 +486,10 @@ impl Scheduler {
         };
         let folder = self.attempt_folder(id);
         fs::create_dir_all(&folder)?;
+        if !run.snapshot.is_empty() {
+            let documents = self.home.documents(&run.project, &run.id);
+            snapshot::take(&documents, run.snapshot.iter())?;
+        }
         let mut baseline = BTreeMap::new();
         for workspace in task
             .spec
@@ -547,7 +558,39 @@ impl Scheduler {
         }
         let limits = self.settings.limits.clone();
         let (result, message) = match request {
-            Request::Submit { text, by } => return self.submit(&text, &by),
+            Request::Submit { text, by } => {
+                return Ok(match self.submit(&[text], &by, false)? {
+                    Ok((created, mut runs)) => Reply::Submitted {
+                        created: !created.is_empty(),
+                        run: runs.remove(0),
+                    },
+                    Err(reply) => reply,
+                });
+            }
+            Request::SubmitAll { texts, by } => {
+                return Ok(self.submit(&texts, &by, false)?.map_or_else(
+                    |reply| reply,
+                    |(created, runs)| Reply::Batch { created, runs },
+                ));
+            }
+            Request::Check { texts } => {
+                return Ok(self.submit(&texts, "check", true)?.map_or_else(
+                    |reply| reply,
+                    |(created, runs)| Reply::Batch { created, runs },
+                ));
+            }
+            Request::SetAutomatic { project, automatic } => {
+                self.commit(|state| engine::set_automatic(state, &project, automatic))?;
+                let how = if automatic {
+                    "start by themselves"
+                } else {
+                    "wait for your approval"
+                };
+                (
+                    Ok(()),
+                    format!("New runs of '{project}' {how} from now on."),
+                )
+            }
             Request::Pause { run } => {
                 let message = format!("Run '{run}' is paused. Current attempts finish first.");
                 (
@@ -614,34 +657,76 @@ impl Scheduler {
         })
     }
 
-    /// Adds the handoff in `text`, submitted by `by`, as a run that waits for approval.
-    fn submit(&mut self, text: &str, by: &str) -> Result<Reply, StoreError> {
+    /// Adds the handoffs in `texts`, submitted by `by`, or none of them if one is refused.
+    ///
+    /// With `only_check` nothing is added at all.
+    fn submit(
+        &mut self,
+        texts: &[String],
+        by: &str,
+        only_check: bool,
+    ) -> Result<Result<Batch, Reply>, StoreError> {
         let now = self.clock.now();
-        let (run, documents) = match self.read_handoff(text, by) {
-            Ok(read) => read,
-            Err(refused) => return Ok(Reply::error(ErrorCode::Refused, refused.to_string())),
+        let mut plans = match self.read_handoffs(texts, by) {
+            Ok(plans) => plans,
+            Err(refused) => return Ok(Err(Reply::error(ErrorCode::Refused, refused.to_string()))),
         };
-        let id = run.id.clone();
-        if !self
-            .state
-            .runs
-            .keys()
-            .any(|known| known.eq_ignore_ascii_case(&id))
-            && let Err(error) = self.save_handoff(&run, text, &documents)
-        {
-            let problem = format!("the handoff can't be saved: {error}");
-            return Ok(Reply::error(ErrorCode::Refused, problem));
+        // The rules decide on a copy first, so a conflict leaves no files behind.
+        for (index, plan) in (0..).zip(&mut plans) {
+            // Runs of one batch would otherwise lose their order.
+            plan.run.submitted_at = now + jiff::SignedDuration::from_nanos(index);
         }
-        let created = match self.commit(|state| engine::submit(state, run))? {
-            Ok(created) => created,
-            Err(error) => return Ok(refusal(&error)),
-        };
-        let run = report::view(&self.state, &self.state.runs[&id], now);
-        Ok(Reply::Submitted { created, run })
+        let mut after = self.state.clone();
+        let mut created = Vec::new();
+        for plan in &plans {
+            match engine::submit_and_start(&mut after, plan.run.clone(), now) {
+                Ok(true) => created.push(plan.run.id.clone()),
+                Ok(false) => {}
+                Err(error) => return Ok(Err(refusal(&error))),
+            }
+        }
+        if !only_check {
+            for plan in plans.iter().filter(|plan| created.contains(&plan.run.id)) {
+                if let Err(error) = self.save_handoff(plan) {
+                    let problem = format!("the handoff can't be saved: {error}");
+                    return Ok(Err(Reply::error(ErrorCode::Refused, problem)));
+                }
+            }
+            self.commit(|state| state.clone_from(&after))?;
+        }
+        let view = |plan: &Plan| report::view(&after, &after.runs[&plan.run.id], now);
+        Ok(Ok((created, plans.iter().map(view).collect())))
     }
 
-    /// Saves the text and the documents of a new `run`, before anything refers to them.
-    fn save_handoff(&self, run: &Run, text: &str, documents: &Documents) -> io::Result<()> {
+    /// Reads several handoffs and returns their plans, each one after those that it waits for.
+    fn read_handoffs(&self, texts: &[String], by: &str) -> Result<Vec<Plan>, Refused> {
+        let mut plans = Vec::new();
+        let mut problems = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            match self.read_handoff(text, by) {
+                Ok(plan) => plans.push(plan),
+                Err(Refused(found)) if texts.len() == 1 => problems.extend(found),
+                Err(Refused(found)) => {
+                    let id = handoff::parse(text).map(|handoff| format!("'{}'", handoff.id));
+                    let name = id.unwrap_or_else(|_| format!("number {}", index + 1));
+                    let found = found.into_iter();
+                    problems.extend(found.map(|problem| format!("handoff {name}: {problem}")));
+                }
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Refused(problems));
+        }
+        handoff::order(plans, &self.state)
+    }
+
+    /// Saves the text and the documents of a new run, before anything refers to them.
+    fn save_handoff(&self, plan: &Plan) -> io::Result<()> {
+        let Plan {
+            run,
+            documents,
+            text,
+        } = plan;
         // Only a crash right before the run was saved leaves an older copy behind.
         match fs::remove_dir_all(&documents.folder) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -654,7 +739,7 @@ impl Scheduler {
     }
 
     /// Reads and resolves a handoff with the current settings of its project.
-    fn read_handoff(&self, text: &str, by: &str) -> Result<(Run, Documents), Refused> {
+    fn read_handoff(&self, text: &str, by: &str) -> Result<Plan, Refused> {
         let handoff = handoff::parse(text)?;
         // Both names become folders, so they are checked before they are used.
         let ids = [&handoff.project, &handoff.id];
@@ -675,7 +760,11 @@ impl Scheduler {
         let now = self.clock.now();
         let run = handoff::resolve(handoff, &project, providers, &documents, by, now)?;
         self.refuse_own_files(&run, &documents.folder)?;
-        Ok((run, documents))
+        Ok(Plan {
+            run,
+            documents,
+            text: text.to_owned(),
+        })
     }
 
     /// Refuses a run that could reach the files of the scheduler, which decide what is true.
@@ -704,6 +793,7 @@ impl Scheduler {
     pub fn run(&mut self, calls: &Receiver<Call>) -> Result<(), StoreError> {
         loop {
             self.tick()?;
+            self.stay_awake();
             let busy = self.state.open_attempts().next().is_some();
             if self.draining && !busy {
                 return Ok(());
@@ -722,6 +812,24 @@ impl Scheduler {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => self.draining = true,
             }
+        }
+    }
+
+    /// Keeps the computer awake while there is work, if a person wants that.
+    ///
+    /// Windows ties this to the calling thread and ends it together with the scheduler.
+    fn stay_awake(&mut self) {
+        let wanted = engine::has_work(&self.state, self.clock.now())
+            && self.home.preferences().map_or_else(
+                |error| {
+                    tracing::warn!(%error, "Could not read the preferences, using the default.");
+                    Preferences::default().keep_awake
+                },
+                |preferences| preferences.keep_awake,
+            );
+        if wanted != self.awake {
+            self.awake = wanted;
+            process::keep_awake(wanted);
         }
     }
 

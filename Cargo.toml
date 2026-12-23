@@ -1,6 +1,6 @@
 [package]
 name = "ettin"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Coordinates coding agents across local projects."
 default-run = "ettin"
@@ -25,7 +25,8 @@ thiserror = "2.0.24"
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
-windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_JobObjects"] }
+tray-icon = { version = "0.29.0", default-features = false }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot", "eframe"] }

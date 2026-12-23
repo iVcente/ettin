@@ -85,6 +85,39 @@ fn clients_talk_to_the_scheduler() {
             .contains("waiting for approval")
     );
 
+    let automatic = Request::SetAutomatic {
+        project: "alpha".to_owned(),
+        automatic: true,
+    };
+    let answer = ipc::call(&fixture.home, &automatic).unwrap().unwrap();
+    assert!(matches!(
+        answer,
+        Reply::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // A folder is a batch, and checking it adds nothing.
+    let folder = fixture.path("alpha", "batch");
+    fs::create_dir(&folder).unwrap();
+    let step = task("a", "claude", "", "");
+    let second = format!("after = ['one']\n{step}");
+    fs::write(folder.join("1.toml"), handoff("two", "alpha", &second)).unwrap();
+    fs::write(folder.join("2.toml"), handoff("one", "alpha", &step)).unwrap();
+    let folder = folder.to_str().unwrap();
+    let (code, text) = client(&fixture, &["check", folder]);
+    assert!(
+        code == 0 && text.contains("Nothing was submitted."),
+        "{text}"
+    );
+    assert_eq!(client(&fixture, &["show", "one"]).0, 4);
+    let (code, text) = client(&fixture, &["submit", folder]);
+    assert!(
+        code == 0 && text.find("New: one") < text.find("New: two"),
+        "{text}"
+    );
+
     assert_eq!(client(&fixture, &["drain"]).0, 0);
     assert!(server.0.wait().unwrap().success());
     // Reading still works, changing doesn't.
@@ -151,4 +184,24 @@ fn approved_work_runs_in_the_background() {
             .1
             .contains("1 of 1 tasks done")
     });
+}
+
+/// Checks that the manual knows this installation and that its example is a valid handoff.
+#[test]
+fn manual_fits_the_installation() {
+    let fixture = Fixture::new();
+    let (code, text) = client(&fixture, &["guide"]);
+    assert_eq!(code, 0);
+    for part in [
+        "### Project `beta`",
+        "- Check `build`",
+        "- Provider `codex`",
+    ] {
+        assert!(text.contains(part), "{part}");
+    }
+    let example = text.split("```toml").nth(1).unwrap();
+    let example = example.split("```").next().unwrap();
+    let handoff = ettin::handoff::parse(example.trim_start()).unwrap();
+    assert_eq!(handoff.tasks.len(), 2);
+    assert!(text.is_ascii());
 }

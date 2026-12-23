@@ -41,6 +41,30 @@ pub struct Settings {
     pub providers: BTreeMap<String, Provider>,
 }
 
+/// What a person chose in the settings of the dashboard, saved in `preferences.toml`.
+///
+/// They have a file of their own, because `config.toml` is written by hand and may have comments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    /// Whether closing the window leaves the dashboard next to the clock.
+    pub keep_in_tray: bool,
+    /// Whether the computer stays awake while there is work.
+    pub keep_awake: bool,
+    /// Whether agent programs get a skill that tells them about ettin.
+    pub introduce_to_agents: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            keep_in_tray: false,
+            keep_awake: true,
+            introduce_to_agents: true,
+        }
+    }
+}
+
 /// What the scheduler should know about the machine it shares with a person.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -176,6 +200,34 @@ impl Home {
     /// Returns the file with the settings of the whole installation.
     pub fn settings_file(&self) -> PathBuf {
         self.0.join("config.toml")
+    }
+
+    /// Returns the file with the choices from the dashboard.
+    pub fn preferences_file(&self) -> PathBuf {
+        self.0.join("preferences.toml")
+    }
+
+    /// Reads the choices from the dashboard. A missing file means the defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but can't be read or isn't valid.
+    pub fn preferences(&self) -> Result<Preferences, ConfigError> {
+        let path = self.preferences_file();
+        if !path.exists() {
+            return Ok(Preferences::default());
+        }
+        read_toml(path)
+    }
+
+    /// Returns the IDs of all projects in alphabetical order.
+    pub fn projects(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(self.0.join("projects"));
+        let names = entries.into_iter().flatten().flatten();
+        let names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let mut ids: Vec<String> = names.filter(|id| self.project_file(id).exists()).collect();
+        ids.sort();
+        ids
     }
 
     /// Returns the file with the settings of `project`.
