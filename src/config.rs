@@ -49,6 +49,8 @@ pub struct Limits {
     pub transient_backoff_minutes: Vec<u32>,
     /// The longest time one attempt may take.
     pub attempt_minutes: u32,
+    /// How long an agent may neither print nor compute anything before it counts as stuck.
+    pub stall_minutes: u32,
     /// The retries a client may request per task.
     pub retries: u32,
 }
@@ -61,6 +63,7 @@ impl Default for Limits {
             quota_strikes: 6,
             transient_backoff_minutes: vec![5, 15, 30],
             attempt_minutes: 210,
+            stall_minutes: 30,
             retries: 3,
         }
     }
@@ -72,14 +75,22 @@ impl Default for Limits {
 pub struct Provider {
     /// The adapter that knows its command line and output.
     pub adapter: AdapterKind,
-    /// The program to run.
+    /// The program to run. It has to be a real executable, not a script that starts one.
     pub program: PathBuf,
+    /// The model to use instead of the usual one of the program.
+    pub model: Option<String>,
+    /// The reasoning effort to use instead of the usual one of the program.
+    pub effort: Option<String>,
 }
 
 /// The adapters built into this version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdapterKind {
+    /// Claude Code.
+    Claude,
+    /// The Codex command line.
+    Codex,
     /// The simulated agent used by the tests.
     Fake,
 }

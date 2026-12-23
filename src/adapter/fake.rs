@@ -1,38 +1,11 @@
-//! What differs between providers: the command line and the meaning of the output.
+//! The adapter of the simulated agent.
 
-use crate::config::AdapterKind;
+use super::{Adapter, Job, Session, early_end};
 use crate::host::Exit;
 use crate::model::{Ending, WorkerResult};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-
-/// What the output of a session says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Session {
-    /// How it ended.
-    pub ending: Ending,
-    /// Set if the provider charged beyond the subscription, with the reset time if it gave one.
-    pub overage: Option<Option<Timestamp>>,
-}
-
-/// Translates between the scheduler and one kind of agent.
-pub trait Adapter {
-    /// Returns the arguments that start a fresh session, which reads its prompt from standard input.
-    fn arguments(&self) -> Vec<String>;
-
-    /// Returns true if this line of the output says that work is charged beyond the subscription.
-    fn is_paid_overage(&self, line: &str) -> bool;
-
-    /// Returns what a finished session did, given its output, its error output and its exit.
-    fn read_session(&self, stream: &str, stderr: &str, exit: &Exit) -> Session;
-}
-
-/// Returns the adapter of the given kind.
-pub fn adapter(kind: AdapterKind) -> &'static dyn Adapter {
-    match kind {
-        AdapterKind::Fake => &Fake,
-    }
-}
+use std::path::Path;
 
 /// One line in the output of the simulated agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,11 +33,15 @@ pub enum FakeEvent {
 }
 
 /// The adapter of the simulated agent.
-struct Fake;
+pub(super) struct Fake;
 
 impl Adapter for Fake {
-    fn arguments(&self) -> Vec<String> {
+    fn arguments(&self, _job: &Job<'_>) -> Vec<String> {
         Vec::new()
+    }
+
+    fn preflight(&self, _program: &Path) -> Result<(), Ending> {
+        Ok(())
     }
 
     fn is_paid_overage(&self, line: &str) -> bool {
@@ -72,23 +49,16 @@ impl Adapter for Fake {
     }
 
     fn read_session(&self, stream: &str, stderr: &str, exit: &Exit) -> Session {
-        let detail = match exit {
-            Exit::NotStarted(detail) => {
-                return Session {
-                    ending: Ending::NeverStarted {
-                        detail: detail.clone(),
-                    },
-                    overage: None,
-                };
-            }
-            Exit::Code(code) => {
-                let code = code.map_or("unknown".to_owned(), |code| code.to_string());
-                format!(
-                    "The session ended without a result, exit code {code}. {}",
-                    stderr.trim()
-                )
-            }
-        };
+        if let Some(ending) = early_end(exit) {
+            return Session {
+                ending,
+                overage: None,
+            };
+        }
+        let detail = format!(
+            "The session ended without a result, {exit:?}. {}",
+            stderr.trim()
+        );
         let mut session = Session {
             ending: Ending::Crash { detail },
             overage: None,
@@ -101,8 +71,8 @@ impl Adapter for Fake {
                 FakeEvent::Limit { resets_at } => session.ending = Ending::Quota { resets_at },
                 FakeEvent::Overage { resets_at } => session.overage = Some(resets_at),
                 FakeEvent::SignedOut => {
-                    session.ending = Ending::SignedOut {
-                        detail: "the token was revoked".to_owned(),
+                    session.ending = Ending::Halt {
+                        reason: "sign-in failed, the token was revoked".to_owned(),
                     };
                 }
                 FakeEvent::Unavailable => {

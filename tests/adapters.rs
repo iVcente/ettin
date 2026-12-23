@@ -1,0 +1,205 @@
+//! The adapters of the real agents, with a simulated agent that answers in their formats.
+
+mod common;
+
+use common::{Fixture, find, progress, submit, task, wait_for};
+use ettin::config::AdapterKind;
+use ettin::host::{self, Exit, Launch};
+use ettin::model::{Ending, TaskStatus};
+use ettin::{files, tools};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Returns an installation whose providers use the adapters of the real agents.
+fn real_adapters() -> Fixture {
+    let fixture = Fixture::new();
+    let file = fixture.home.path().join("config.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let text = text
+        .replacen("adapter = 'fake'", "adapter = 'claude'", 1)
+        .replacen("adapter = 'fake'", "adapter = 'codex'", 1);
+    fs::write(file, text).unwrap();
+    fixture
+}
+
+/// Prepares an attempt by hand, whose agent follows `script`, and returns its folder.
+fn prepare(fixture: &Fixture, adapter: AdapterKind, args: &[&str], script: &str) -> PathBuf {
+    let folder = fixture.home.attempt("night/a/1");
+    let launch = Launch {
+        attempt: "night/a/1".to_owned(),
+        number: 1,
+        adapter,
+        program: env!("CARGO_BIN_EXE_ettin-fake-agent").into(),
+        args: args.iter().map(|&text| text.to_owned()).collect(),
+        directory: fixture.path("alpha", "code"),
+        workspaces: Vec::new(),
+        checks: BTreeMap::new(),
+        baseline: BTreeMap::new(),
+        stall_seconds: 2,
+    };
+    files::write_json(&host::launch_file(&folder), &launch).unwrap();
+    files::write_atomic(
+        &host::prompt_file(&folder),
+        &format!("```script\n{script}\n```"),
+    )
+    .unwrap();
+    folder
+}
+
+/// Runs the host of the attempt in `folder` with an additional variable and returns the exit record.
+fn run_host(fixture: &Fixture, folder: &PathBuf, variable: &str) -> Exit {
+    let mut command = common::ettin(fixture, &["host"]);
+    assert!(
+        command
+            .arg(folder)
+            .env(variable, "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+    files::read_json(&host::exit_file(folder)).unwrap().unwrap()
+}
+
+/// Checks a task with a check and its review, each done by another agent.
+#[test]
+fn both_agents_finish_work() {
+    let fixture = real_adapters();
+    let mut scheduler = fixture.open();
+    let fields = "write = ['code']\nchecks = ['build']\ncriteria = ['works']";
+    let script =
+        "[[attempt]]\nedit = ['a.txt']\ncheck = ['build']\nsummary = 'Ask me@example.com.'";
+    let tasks = task("build", "claude", fields, script)
+        + &task(
+            "fix",
+            "codex",
+            &format!("depends_on = ['build']\n{fields}"),
+            script,
+        );
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    for id in ["build", "fix"] {
+        assert_eq!(progress(&scheduler, "night", id), (TaskStatus::Done, 1));
+        assert_eq!(find(&scheduler, "night", id).outcome, "Ask <email>.");
+        let folder = fixture.home.attempt(&format!("night/{id}/1"));
+        let stream = fs::read_to_string(host::stream_file(&folder)).unwrap();
+        assert!(stream.contains("Ask <email>.") && !stream.contains("example.com"));
+        let prompt = fs::read_to_string(host::prompt_file(&folder)).unwrap();
+        assert!(prompt.contains("`run_check`"));
+    }
+}
+
+/// Checks that an account with credits stops everything before the agent starts.
+#[test]
+fn credits_are_never_spent() {
+    let fixture = Fixture::new();
+    let folder = prepare(&fixture, AdapterKind::Codex, &["exec"], "");
+    let exit = run_host(&fixture, &folder, "ETTIN_FAKE_CREDITS");
+    assert!(
+        matches!(&exit, Exit::Refused(Ending::Halt { reason }) if reason.contains("credits")),
+        "{exit:?}"
+    );
+    assert!(!host::stream_file(&folder).exists());
+}
+
+/// Checks that a silent agent is ended long before it would finish by itself.
+#[test]
+fn stuck_agents_are_ended() {
+    let fixture = Fixture::new();
+    let script = "[[attempt]]\nseconds = 60";
+    let folder = prepare(&fixture, AdapterKind::Fake, &[], script);
+    let started = Instant::now();
+    let exit = run_host(&fixture, &folder, "ETTIN_UNUSED");
+    assert_eq!(exit, Exit::Stalled { seconds: 2 });
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// Checks the conversation of an agent with the tool server.
+#[test]
+fn tools_answer_agents() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let script = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let fields = "write = ['code']\nchecks = ['build']";
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", fields, &script),
+    );
+    scheduler.tick().unwrap();
+    let folder = fixture.home.attempt("night/a/1");
+    wait_for(|| host::stream_file(&folder).exists());
+
+    let call = |name: &str| {
+        json!({"id": 3, "method": "tools/call",
+            "params": {"name": "run_check", "arguments": {"name": name}}})
+    };
+    let ask = |requests: &[Value]| -> Vec<Value> {
+        let input: String = requests.iter().map(|line| format!("{line}\n")).collect();
+        let mut output = Vec::new();
+        tools::serve(&folder, input.as_bytes(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let start =
+        json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}});
+    let answers = ask(&[
+        start,
+        json!({"method": "notifications/initialized"}),
+        json!({"id": 2, "method": "tools/list"}),
+        call("build"),
+        call("format-disk"),
+        json!({"id": 4, "method": "resources/list"}),
+    ]);
+    assert_eq!(answers.len(), 5);
+    assert_eq!(answers[0]["result"]["protocolVersion"], "2099-01-01");
+    let schema = &answers[1]["result"]["tools"][0]["inputSchema"];
+    assert_eq!(schema["properties"]["name"]["enum"], json!(["build"]));
+    let text = |answer: &Value| answer["result"]["content"][0]["text"].to_string();
+    assert!(text(&answers[2]).contains("'build' passed"));
+    assert_eq!(answers[3]["result"]["isError"], true);
+    assert_eq!(answers[4]["error"]["code"], -32601);
+
+    fs::write(fixture.path("alpha", "code/broken"), "").unwrap();
+    assert!(text(&ask(&[call("build")])[0]).contains("'build' failed"));
+    fs::write(gate, "").unwrap();
+    fixture.settle(&mut scheduler);
+}
+
+/// Checks that no plan can reach the files that decide what is true.
+#[test]
+fn own_files_are_out_of_reach() {
+    let fixture = Fixture::new();
+    let parent = fixture.home.path().parent().unwrap();
+    let attempts = fixture.home.path().join("attempts");
+    fs::create_dir_all(&attempts).unwrap();
+    let project = format!(
+        "[workspaces]\nall = '{}'\nattempts = '{}'\n",
+        parent.display(),
+        attempts.display()
+    );
+    fs::write(fixture.home.path().join("projects/alpha.toml"), project).unwrap();
+    let mut scheduler = fixture.open();
+    for name in ["all", "attempts"] {
+        let text = common::handoff(
+            "x",
+            "alpha",
+            &task("a", "claude", &format!("read = ['{name}']"), ""),
+        );
+        let request = ettin::ipc::Request::Submit {
+            text,
+            by: "test".to_owned(),
+        };
+        let reply = format!("{:?}", common::request(&mut scheduler, request));
+        assert!(reply.contains("own folder"), "{reply}");
+    }
+    assert!(submit(
+        &mut scheduler,
+        &common::handoff("y", "beta", &task("a", "claude", "read = ['code']", "")),
+    ));
+}

@@ -7,13 +7,15 @@ use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
@@ -146,4 +148,29 @@ pub fn contain_children() -> io::Result<()> {
         AssignProcessToJobObject(job, GetCurrentProcess())?;
     }
     Ok(())
+}
+
+/// Returns the processor time that all processes in the job of this one have used so far.
+///
+/// # Errors
+///
+/// Returns an error if Windows doesn't tell, or this process isn't in a job.
+pub fn job_time() -> io::Result<Duration> {
+    let mut usage = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let size = u32::try_from(size_of_val(&usage)).expect("the structure is small");
+    // SAFETY: The pointer and the size describe `usage`, which outlives the call. Without a job handle
+    // the call uses the job of this process.
+    unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectBasicAccountingInformation,
+            (&raw mut usage).cast(),
+            size,
+            None,
+        )?;
+    }
+    let ticks = usage.TotalUserTime + usage.TotalKernelTime;
+    Ok(Duration::from_nanos(
+        u64::try_from(ticks).unwrap_or(0) * 100,
+    ))
 }

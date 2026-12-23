@@ -346,13 +346,10 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
     );
     section("Acceptance criteria", list(spec.criteria.clone()));
     if !spec.checks.is_empty() {
-        let commands = spec
-            .checks
-            .keys()
-            .map(|name| format!("`& $env:ETTIN_PROGRAM check {name}`"))
-            .collect();
-        let rule = "Each of these has to pass after your last edit. Earlier passes don't count.";
-        section("Checks", format!("{rule}\n\n{}", list(commands)));
+        let names = spec.checks.keys().map(|name| format!("`{name}`")).collect();
+        let rule = "Run each of these with the tool `run_check` of the server `ettin`. Each has to pass \
+            after your last edit. Earlier passes don't count.";
+        section("Checks", format!("{rule}\n\n{}", list(names)));
     }
     for id in &spec.depends_on {
         if let Some(result) = latest_result(state, run, id) {
@@ -370,5 +367,11 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
             format!("{note}\n\n{rule}"),
         );
     }
+    parts.push(
+        "# Rules\n\nNobody can answer questions while you work. Stay within the workspaces above. If you \
+        need a decision or a permission, stop and report it. End with the structured result, and only \
+        claim what you saw."
+            .to_owned(),
+    );
     parts.join("\n\n") + "\n"
 }

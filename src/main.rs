@@ -2,12 +2,11 @@
 
 use clap::{Parser, Subcommand};
 use ettin::config::Home;
-use ettin::host::ATTEMPT_VARIABLE;
 use ettin::ipc::{self, ErrorCode, Reply, Request};
 use ettin::model::RunControl;
 use ettin::report::{self, RunView};
 use ettin::store::Store;
-use ettin::{evidence, host, scheduler};
+use ettin::{host, scheduler, tools};
 use jiff::Timestamp;
 use std::error::Error;
 use std::fs::{self, File};
@@ -27,9 +26,7 @@ const EXIT_CONFLICT: u8 = 5;
 /// The request needs a running scheduler.
 const EXIT_NOT_RUNNING: u8 = 6;
 /// Only the dashboard may ask for this.
-const EXIT_FORBIDDEN: u8 = 8;
-/// The check ran and failed.
-const EXIT_CHECK_FAILED: u8 = 7;
+const EXIT_FORBIDDEN: u8 = 7;
 
 /// Coordinate coding agents across local projects.
 #[derive(Debug, Parser)]
@@ -104,10 +101,11 @@ enum Action {
     },
     /// Finish the current attempts, then end the scheduler.
     Drain,
-    /// Run a check of the current task. Only works inside an attempt.
-    Check {
-        /// The name of the check.
-        name: String,
+    /// Offer the checks of a task to its agent. The agent program calls this.
+    #[command(hide = true)]
+    Tools {
+        /// The folder of the attempt.
+        folder: PathBuf,
     },
     /// Own one attempt. The scheduler calls this.
     #[command(hide = true)]
@@ -132,7 +130,10 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
     // These two run inside an attempt and need no home folder.
     match &cli.action {
         Action::Host { folder } => return Ok(host::run(folder).map(|()| 0)?),
-        Action::Check { name } => return check(name),
+        Action::Tools { folder } => {
+            let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+            return Ok(tools::serve(folder, input, output).map(|()| 0)?);
+        }
         _ => {}
     }
     let usual = || Home::usual().ok_or("LOCALAPPDATA is not set, use --home");
@@ -154,7 +155,7 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         Action::Retry { run, task } => Request::Retry { run, task },
         Action::ResumeProvider { provider } => Request::ResumeProvider { provider },
         Action::Drain => Request::Drain,
-        Action::Host { .. } | Action::Check { .. } => unreachable!("handled above"),
+        Action::Host { .. } | Action::Tools { .. } => unreachable!("handled above"),
     };
     let Some(reply) = ask(&home, &request)? else {
         eprintln!("error: the scheduler is not running, start it with 'ettin start'");
@@ -229,15 +230,6 @@ fn start(home: &Home) -> Result<u8, Box<dyn Error>> {
     };
     println!("The scheduler is {word}.");
     Ok(0)
-}
-
-/// Runs a check of the attempt that this process belongs to.
-fn check(name: &str) -> Result<u8, Box<dyn Error>> {
-    let folder = std::env::var_os(ATTEMPT_VARIABLE).ok_or("checks only run inside an attempt")?;
-    let record = evidence::run_check(Path::new(&folder), name)?;
-    let word = if record.success { "passed" } else { "failed" };
-    println!("Check '{name}' {word}.");
-    Ok(if record.success { 0 } else { EXIT_CHECK_FAILED })
 }
 
 /// Prints `reply` for a person, or as JSON. Errors for people go to the error output.

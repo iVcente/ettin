@@ -6,7 +6,7 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-Milestones 1 and 2: the scheduler, the command line and the dashboard, proven with simulated agents. There is **no adapter for a real agent** yet, so Ettin can't spend anything.
+The scheduler, the command line and the dashboard work, proven with simulated agents. The adapters for Claude Code and Codex are written and tested against sample output, but **have never run a real agent**.
 
 ## Try it
 
@@ -50,17 +50,25 @@ ettin drain                    # finish current attempts, then end the scheduler
 | 4 | Not found |
 | 5 | Doesn't fit the current state |
 | 6 | The scheduler isn't running |
-| 7 | A check ran and failed |
-| 8 | Only the dashboard may do this |
+| 7 | Only the dashboard may do this |
 
 ## Files
 
-`config.toml` in the home folder lists the providers. The only adapter so far is `fake`.
+`config.toml` in the home folder lists the providers. The adapters are `claude`, `codex` and `fake`.
 
 ```toml
 [providers.claude]
-adapter = "fake"
-program = 'C:\Projects\ettin\target\debug\ettin-fake-agent.exe'
+adapter = "claude"
+program = 'C:\Users\You\.local\bin\claude.exe'
+model = "opus"               # optional, like effort
+
+[providers.codex]
+adapter = "codex"
+program = 'C:\Tools\codex.exe' # the executable itself, not the codex.cmd that npm creates
+
+[limits]
+attempt_minutes = 210
+stall_minutes = 30           # no output and no processor use for this long ends an attempt
 ```
 
 `projects/<id>.toml` lists what handoffs may use. A handoff can only name these things, never define them.
@@ -115,6 +123,7 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | `claim`, `host` | One small process owns each attempt and ends everything it started |
 | `evidence` | Compares claims with checks that ran on the final files |
 | `adapter` | What differs between providers |
+| `tools` | The tool server that lets an agent run the checks of its task |
 | `handoff`, `config` | What people and controllers write |
 | `ipc`, `report`, `main` | Clients |
 | `dashboard` | The window. It reads the database and sends requests like any other client |
@@ -122,6 +131,21 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 - **No duplicate writer.** The reservation is saved before a host starts. The host must create a claim file before it starts the agent, and the scheduler must create the same file before it gives up on a host. Only one can succeed.
 - **Locks can't go stale.** There is no lock table. An attempt that isn't finished holds its workspaces, its provider and its share of the machine.
 - **Evidence belongs to one attempt.** Each check records a fingerprint of the files it saw. If they changed afterwards, the check no longer counts. The fingerprint uses sizes and write times, not content.
+
+## What agents can do
+
+| | Claude Code | Codex |
+|---|---|---|
+| Reading | Its workspaces | Whatever its sandbox allows, which can be the whole disk |
+| Editing | Only `write` workspaces, by permission rules | Only `write` workspaces and the temporary folder, by its Windows sandbox |
+| Shell | None | Inside the sandbox, without network |
+| Checks | Through `run_check` | Through `run_check` |
+
+- **Checks run outside the agent.** Agents call the tool `run_check`, which only knows the commands of the approved plan. Agents can't write evidence themselves, and a workspace that contains Ettin's own folder is refused.
+- **Only subscriptions pay.** Before each session Ettin asks the agent program about its account, without using a model. It refuses API keys and signed-out accounts, and removes variables that could switch the account.
+- **Claude Code** reports paid usage while it works. Ettin ends the session at the first such report, so one request may already have been charged if extra usage is on.
+- **Codex** never reports it and spends existing credits on its own after the plan limit. So Ettin refuses to start Codex while the account has any credits.
+- **Output is cleaned** of credentials and email addresses before it is saved. The logs of checks are saved as they are.
 
 ## Tests
 
@@ -132,10 +156,8 @@ cargo test morning_report -- --nocapture    # read a simulated report
 
 Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboard tests.
 
-## Before real agents
+## Known gaps
 
-- Agents can still write into their own attempt folder, so the live adapters have to deny that.
-- The raw output of agents is kept as it is. It has to be redacted and shortened.
+- Not tried yet with real agents: whether the Codex sandbox works on this computer, and whether both agents accept the tool server.
 - Ending an attempt ends every process it started. Unreal's shared Zen server needs an exception.
 - Ettin doesn't see the locks of the PowerShell coordinator or an Unreal editor you opened. Don't run both coordinators at once.
-- Only the time limit ends a worker that hangs. Stall detection is missing.

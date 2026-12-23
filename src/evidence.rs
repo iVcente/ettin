@@ -37,12 +37,14 @@ fn checks_folder(folder: &Path) -> PathBuf {
 
 /// Runs the check called `name` for the attempt in `folder` and records the outcome.
 ///
+/// Returns the record and the file with the output of the command.
+///
 /// The command comes from the approved plan, so an agent can't choose what counts as evidence.
 ///
 /// # Errors
 ///
 /// Returns an error if the task has no such check, or it can't be run or recorded.
-pub fn run_check(folder: &Path, name: &str) -> io::Result<CheckRecord> {
+pub fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
     let launch: Launch = files::read_json(&host::launch_file(folder))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the attempt has no launch file"))?;
     let unknown = || {
@@ -69,7 +71,8 @@ pub fn run_check(folder: &Path, name: &str) -> io::Result<CheckRecord> {
         started_at.as_nanosecond(),
         std::process::id()
     );
-    let log = File::create(records.join(format!("{prefix}.log")))?;
+    let output = records.join(format!("{prefix}.log"));
+    let log = File::create(&output)?;
     let status = Command::new(&command.program)
         .args(&command.args)
         .current_dir(&workspace.path)
@@ -87,7 +90,7 @@ pub fn run_check(folder: &Path, name: &str) -> io::Result<CheckRecord> {
         inputs,
     };
     files::write_json(&records.join(format!("{prefix}.json")), &record)?;
-    Ok(record)
+    Ok((record, output))
 }
 
 /// Returns the reasons why `result` can't be accepted for the attempt in `folder`.

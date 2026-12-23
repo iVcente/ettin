@@ -12,12 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
+/// The longest text in the output of an agent that is kept whole.
+const TEXT_LIMIT: usize = 64 * 1024;
+
 /// The patterns that [`redact`] replaces, each with its replacement.
-static SECRETS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+static SECRETS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
     let pattern = |text| Regex::new(text).expect("the built-in patterns are valid");
     [
         (
             pattern(r"\b(?:sk-|ghp_|gho_|github_pat_)[A-Za-z0-9_\-]{8,}"),
+            "<secret>",
+        ),
+        (
+            pattern(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
             "<secret>",
         ),
         (
@@ -47,10 +54,46 @@ pub fn redact(text: &str) -> String {
 /// Applies [`redact`] to every text inside `value`.
 pub fn redact_json(value: &mut Value) {
     match value {
-        Value::String(text) => *text = redact(text),
+        Value::String(text) => match serde_json::from_str(text) {
+            // Some agents put JSON inside of a text. Its escapes must survive too.
+            Ok(mut inner @ Value::Object(_)) => {
+                redact_json(&mut inner);
+                *text = inner.to_string();
+            }
+            _ => *text = redact(text),
+        },
         Value::Array(items) => items.iter_mut().for_each(redact_json),
         Value::Object(fields) => fields.values_mut().for_each(redact_json),
         _ => {}
+    }
+}
+
+/// Shortens every text inside `value` that is longer than `limit` bytes.
+fn shorten_json(value: &mut Value, limit: usize) {
+    match value {
+        Value::String(text) if text.len() > limit => {
+            text.truncate(text.floor_char_boundary(limit));
+            text.push_str(" <shortened>");
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| shorten_json(item, limit)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| shorten_json(field, limit)),
+        _ => {}
+    }
+}
+
+/// Returns one line of agent output without secrets and without very long texts.
+pub fn clean_line(line: &str) -> String {
+    let mut value = match serde_json::from_str(line) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => Value::String(line.to_owned()),
+    };
+    redact_json(&mut value);
+    shorten_json(&mut value, TEXT_LIMIT);
+    match value {
+        Value::String(text) => text,
+        other => other.to_string(),
     }
 }
 
@@ -157,4 +200,29 @@ pub fn fingerprint(workspace: &Workspace) -> io::Result<String> {
     }
     lines.sort();
     Ok(hex(&Sha256::digest(lines.join("\n"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that cleaned lines are free of secrets and still valid JSON, even when nested.
+    #[test]
+    fn cleaned_lines_stay_readable() {
+        // The escape before the address must not become part of it.
+        let inner = r#"{"note":"first\nme@example.com"}"#;
+        let line = serde_json::json!({"text": inner, "key": "sk-ant-abcdefgh1234", "n": 1.5});
+        let clean = clean_line(&line.to_string());
+        let value: Value = serde_json::from_str(&clean).unwrap();
+        let nested: Value = serde_json::from_str(value["text"].as_str().unwrap()).unwrap();
+        assert_eq!(nested["note"], "first\n<email>");
+        assert_eq!(
+            (&value["key"], &value["n"]),
+            (&"<secret>".into(), &1.5.into())
+        );
+        assert_eq!(clean_line("plain me@example.com"), "plain <email>");
+
+        let long = serde_json::json!({"text": "\u{e4}".repeat(TEXT_LIMIT)}).to_string();
+        assert!(clean_line(&long).len() < TEXT_LIMIT + 100);
+    }
 }

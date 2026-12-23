@@ -4,7 +4,7 @@
 //! [`Scheduler::observe`], [`Scheduler::reserve`] and [`Scheduler::launch`] are separate steps, so a
 //! test can stop between any two of them, like a crash would.
 
-use crate::adapter::{self, Session};
+use crate::adapter::{self, Job, Session};
 use crate::claim::{self, Claim};
 use crate::clock::{Clock, minutes};
 use crate::config::{ConfigError, Home, Settings};
@@ -454,20 +454,33 @@ impl Scheduler {
         {
             baseline.insert(workspace.name.clone(), files::fingerprint(workspace)?);
         }
+        // Codex lets agents write where they start, so that has to be a folder they may edit.
+        let workspaces = &task.spec.workspaces;
+        let first = workspaces
+            .iter()
+            .find(|workspace| workspace.access == Access::Write)
+            .or(workspaces.first());
+        let directory = first.map_or_else(|| folder.clone(), |first| first.path.clone());
+        let job = Job {
+            folder: &folder,
+            directory: &directory,
+            spec: &task.spec,
+            provider,
+            ettin: &self.program,
+        };
         let launch = Launch {
             attempt: id.to_owned(),
             number: attempt.number,
+            adapter: provider.adapter,
             program: provider.program.clone(),
-            args: adapter::adapter(provider.adapter).arguments(),
-            directory: task
-                .spec
-                .workspaces
-                .first()
-                .map_or_else(|| folder.clone(), |first| first.path.clone()),
+            args: adapter::adapter(provider.adapter).arguments(&job),
+            directory: directory.clone(),
             workspaces: task.spec.workspaces.clone(),
             checks: task.spec.checks.clone(),
             baseline,
+            stall_seconds: u64::from(self.settings.limits.stall_minutes) * 60,
         };
+        files::write_atomic(&host::schema_file(&folder), adapter::SCHEMA)?;
         files::write_atomic(
             &host::prompt_file(&folder),
             &report::prompt(&self.state, run, task),
@@ -586,7 +599,29 @@ impl Scheduler {
             .project(&handoff.project)
             .map_err(|error| Refused(vec![error.to_string()]))?;
         let providers: BTreeSet<String> = self.settings.providers.keys().cloned().collect();
-        handoff::resolve(handoff, &project, &providers, by, self.clock.now())
+        let run = handoff::resolve(handoff, &project, &providers, by, self.clock.now())?;
+        self.refuse_own_files(&run)?;
+        Ok(run)
+    }
+
+    /// Refuses a run that could reach the files of the scheduler, which decide what is true.
+    fn refuse_own_files(&self, run: &crate::model::Run) -> Result<(), Refused> {
+        let full = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let home = full(self.home.path());
+        let workspaces = run.tasks.iter().flat_map(|task| &task.spec.workspaces);
+        let names: BTreeSet<&str> = workspaces
+            .filter(|workspace| {
+                let path = full(&workspace.path);
+                path.starts_with(&home) || home.starts_with(&path)
+            })
+            .map(|workspace| workspace.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let problem =
+            |name| format!("workspace '{name}' contains or is part of Ettin's own folder");
+        Err(Refused(names.into_iter().map(problem).collect()))
     }
 
     /// Works until a client asks to drain and the current attempts are done.
@@ -702,8 +737,8 @@ fn redact_ending(ending: Ending) -> Ending {
                 },
             }
         }
-        Ending::SignedOut { detail } => Ending::SignedOut {
-            detail: shorten(&detail),
+        Ending::Halt { reason } => Ending::Halt {
+            reason: shorten(&reason),
         },
         Ending::Transient { detail } => Ending::Transient {
             detail: shorten(&detail),

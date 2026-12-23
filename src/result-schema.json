@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task", "status", "failure", "summary", "acceptance", "findings", "decisions_needed", "carry_forward"],
+  "properties": {
+    "task": { "type": "string", "description": "The task ID from the title of the instructions." },
+    "status": { "type": "string", "enum": ["done", "partial", "blocked"] },
+    "failure": { "type": "string", "enum": ["none", "technical", "permission", "decision"], "description": "What kept you from finishing. Use none when the status is done." },
+    "summary": { "type": "string", "description": "What was done and what was not, in at most three sentences." },
+    "acceptance": {
+      "type": "array",
+      "description": "One entry per acceptance criterion.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "met", "evidence"],
+        "properties": {
+          "id": { "type": "string" },
+          "met": { "type": "boolean" },
+          "evidence": { "type": "string", "description": "What you saw that shows it." }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "Problems you noticed but did not fix.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "kind", "description"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["blocking", "minor"] },
+          "kind": { "type": "string", "enum": ["technical", "decision"], "description": "Whether another attempt could fix it or a person has to decide." },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "decisions_needed": { "type": "array", "items": { "type": "string" }, "description": "Questions for a person." },
+    "carry_forward": { "type": "array", "items": { "type": "string" }, "description": "Facts that later tasks need." }
+  }
+}

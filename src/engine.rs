@@ -459,10 +459,10 @@ fn apply_to_provider(
 ) -> Option<String> {
     match ending {
         Ending::Quota { resets_at } => Some(pause_provider(state, name, *resets_at, limits, now)),
-        Ending::SignedOut { detail } => {
+        Ending::Halt { reason } => {
             let provider = state.providers.entry(name.to_owned()).or_default();
-            provider.halted = Some(format!("sign-in failed, {detail}"));
-            Some(format!("{name} is signed out and needs attention."))
+            provider.halted = Some(reason.clone());
+            Some(format!("{name} needs attention: {reason}."))
         }
         _ => None,
     }
@@ -539,7 +539,7 @@ fn apply_to_task(
             repair_or_end(task, &reason, repairable, end);
         }
         Ending::Crash { detail } => repair_or_end(task, &detail, true, TaskStatus::Partial),
-        Ending::Quota { .. } | Ending::SignedOut { .. } => {
+        Ending::Quota { .. } | Ending::Halt { .. } => {
             task.status = TaskStatus::Pending;
             task.resume_note = Some(
                 "The previous session was cut off by the provider in the middle of the work."

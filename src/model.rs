@@ -381,7 +381,8 @@ pub struct WorkerResult {
 }
 
 /// How an agent session ended, in terms every provider shares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Ending {
     /// The session completed and returned a result.
     Report(Box<WorkerResult>),
@@ -390,10 +391,10 @@ pub enum Ending {
         /// When the provider says the limit resets.
         resets_at: Option<Timestamp>,
     },
-    /// The provider rejected the sign-in.
-    SignedOut {
-        /// What it said.
-        detail: String,
+    /// A person has to look at the provider before it can be used again.
+    Halt {
+        /// Why.
+        reason: String,
     },
     /// The service had a temporary problem.
     Transient {

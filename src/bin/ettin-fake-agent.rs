@@ -2,6 +2,8 @@
 //!
 //! It follows a script inside its prompt instead of calling a model. The script is a TOML block
 //! between "```script" and "```", with one `[[attempt]]` per attempt. The last one repeats.
+//!
+//! Started with the arguments of a real agent, it answers in the format of that agent.
 
 use ettin::adapter::FakeEvent;
 use ettin::files;
@@ -9,11 +11,26 @@ use ettin::host::{self, ATTEMPT_VARIABLE, Launch, PROGRAM_VARIABLE};
 use ettin::model::{Acceptance, ClaimedStatus, FailureKind, Finding, WorkerResult};
 use jiff::Timestamp;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::error::Error;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// The variable that gives the simulated Codex account credits.
+const CREDITS_VARIABLE: &str = "ETTIN_FAKE_CREDITS";
+
+/// The output format of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// The own format of the simulated agent.
+    Own,
+    /// The format of Claude Code.
+    Claude,
+    /// The format of Codex.
+    Codex,
+}
 
 /// The whole script.
 #[derive(Debug, Default, Deserialize)]
@@ -62,6 +79,16 @@ struct Step {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let dialect = match std::env::args().nth(1).as_deref() {
+        Some("auth") => {
+            println!(r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}}"#);
+            return Ok(());
+        }
+        Some("app-server") => return serve_account(),
+        Some("--print") => Dialect::Claude,
+        Some("exec") => Dialect::Codex,
+        _ => Dialect::Own,
+    };
     let folder = PathBuf::from(std::env::var_os(ATTEMPT_VARIABLE).ok_or("not inside an attempt")?);
     let launch: Launch = files::read_json(&host::launch_file(&folder))?.ok_or("no launch file")?;
     let mut prompt = String::new();
@@ -91,18 +118,56 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("the attempt has no task")?
         .to_owned();
     let criteria = criteria(&prompt);
-    print_event(&FakeEvent::Result {
-        result: Box::new(result(&step, task, &criteria)),
-    })
+    print_result(dialect, result(&step, task, &criteria))
+}
+
+/// Answers questions about the simulated Codex account until the input closes.
+fn serve_account() -> Result<(), Box<dyn Error>> {
+    let credits = std::env::var_os(CREDITS_VARIABLE).is_some();
+    for line in std::io::stdin().lines() {
+        let request: Value = serde_json::from_str(&line?)?;
+        let result = match request["method"].as_str() {
+            Some("account/read") => json!({"account": {"type": "chatgpt", "planType": "plus"}}),
+            Some("account/rateLimits/read") => json!({"rateLimits": {
+                "primary": {"usedPercent": 1},
+                "credits": {"hasCredits": credits, "unlimited": false},
+            }}),
+            _ => json!({}),
+        };
+        if let Some(id) = request.get("id") {
+            println!("{}", json!({"id": id, "result": result}));
+        }
+    }
+    Ok(())
+}
+
+/// Prints `result` the way the agent of this dialect does.
+fn print_result(dialect: Dialect, result: WorkerResult) -> Result<(), Box<dyn Error>> {
+    match dialect {
+        Dialect::Own => print_event(&FakeEvent::Result {
+            result: Box::new(result),
+        })?,
+        Dialect::Claude => println!(
+            "{}",
+            json!({"type": "result", "is_error": false, "structured_output": result})
+        ),
+        Dialect::Codex => {
+            let text = serde_json::to_string(&result)?;
+            let item = json!({"id": "item_1", "type": "agent_message", "text": text});
+            println!("{}", json!({"type": "item.completed", "item": item}));
+            println!("{}", json!({"type": "turn.completed", "usage": {}}));
+        }
+    }
+    Ok(())
 }
 
 /// Edits files, runs checks and waits, as `step` says.
 fn act(step: &Step) -> Result<(), Box<dyn Error>> {
     write_files(&step.edit)?;
     let program = std::env::var_os(PROGRAM_VARIABLE).ok_or("no program to call checks with")?;
+    let folder = PathBuf::from(std::env::var_os(ATTEMPT_VARIABLE).ok_or("not inside an attempt")?);
     for name in &step.check {
-        // The output belongs to the event stream, so the check must not write there.
-        Command::new(&program).arg("check").arg(name).output()?;
+        run_check(Path::new(&program), &folder, name)?;
     }
     write_files(&step.edit_after)?;
     std::thread::sleep(Duration::from_secs(step.seconds));
@@ -118,6 +183,34 @@ fn act(step: &Step) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+/// Runs the check called `name` through the tool server, like a real agent.
+fn run_check(program: &Path, folder: &Path, name: &str) -> Result<(), Box<dyn Error>> {
+    let mut server = Command::new(program)
+        .arg("tools")
+        .arg(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let call = json!({"name": "run_check", "arguments": {"name": name}});
+    let mut input = server.stdin.take().ok_or("the tool server has no input")?;
+    for message in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}),
+    ] {
+        writeln!(input, "{message}")?;
+    }
+    drop(input);
+    let output = server.wait_with_output()?;
+    let answers = String::from_utf8(output.stdout)?;
+    let answered = answers.lines().any(|line| line.contains("The check '"));
+    if answered {
+        Ok(())
+    } else {
+        Err(format!("the tool server gave no outcome: {answers}").into())
+    }
 }
 
 /// Writes each file with content that differs every time.

@@ -7,6 +7,7 @@
 //! - [`engine`] holds the scheduling rules. It does no input or output and never reads a clock.
 //! - [`scheduler`] applies the engine to the real world: storage, processes and files.
 //! - [`host`] is the small process that owns one attempt of one task.
+//! - [`tools`] lets the agent in an attempt run the checks of its task.
 //! - [`ipc`] carries requests from clients to the scheduler.
 //! - [`dashboard`] is the window for people, and the only place to approve a run.
 
@@ -26,3 +27,4 @@ pub mod process;
 pub mod report;
 pub mod scheduler;
 pub mod store;
+pub mod tools;
