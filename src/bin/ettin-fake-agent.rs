@@ -1,0 +1,184 @@
+//! A simulated agent for the tests.
+//!
+//! It follows a script inside its prompt instead of calling a model. The script is a TOML block
+//! between "```script" and "```", with one `[[attempt]]` per attempt. The last one repeats.
+
+use ettin::adapter::FakeEvent;
+use ettin::files;
+use ettin::host::{self, ATTEMPT_VARIABLE, Launch, PROGRAM_VARIABLE};
+use ettin::model::{Acceptance, ClaimedStatus, FailureKind, Finding, WorkerResult};
+use jiff::Timestamp;
+use serde::Deserialize;
+use std::error::Error;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// The whole script.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Script {
+    /// What to do in each attempt.
+    attempt: Vec<Step>,
+}
+
+/// What to do in one attempt. The fields are carried out in this order.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Step {
+    /// Files to write, relative to the working folder.
+    edit: Vec<PathBuf>,
+    /// Checks to run.
+    check: Vec<String>,
+    /// Files to write after the checks.
+    edit_after: Vec<PathBuf>,
+    /// A file to wait for, so a test can decide when the agent goes on.
+    wait_for: Option<PathBuf>,
+    /// Report paid overage, then go on.
+    overage: bool,
+    /// End at the usage limit.
+    limit: bool,
+    /// When the usage limit or the overage resets.
+    resets_at: Option<Timestamp>,
+    /// End with a rejected sign-in.
+    signed_out: bool,
+    /// End with a temporary service error.
+    unavailable: bool,
+    /// End without a result, with this exit code.
+    crash: Option<i32>,
+    /// The status to claim.
+    status: Option<ClaimedStatus>,
+    /// The failure to report.
+    failure: FailureKind,
+    /// Leave the criteria unmet.
+    unmet: bool,
+    /// Findings to report.
+    findings: Vec<Finding>,
+    /// The summary to report.
+    summary: Option<String>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let folder = PathBuf::from(std::env::var_os(ATTEMPT_VARIABLE).ok_or("not inside an attempt")?);
+    let launch: Launch = files::read_json(&host::launch_file(&folder))?.ok_or("no launch file")?;
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt)?;
+    let script = prompt
+        .split("```script")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next());
+    let script: Script = toml::from_str(script.unwrap_or_default())?;
+    let index = usize::try_from(launch.number)?.min(script.attempt.len());
+    let step = index
+        .checked_sub(1)
+        .map(|index| script.attempt[index].clone())
+        .unwrap_or_default();
+    act(&step)?;
+    if let Some(event) = early_end(&step) {
+        print_event(&event)?;
+        std::process::exit(1);
+    }
+    if let Some(code) = step.crash {
+        std::process::exit(code);
+    }
+    let task = launch
+        .attempt
+        .split('/')
+        .nth(1)
+        .ok_or("the attempt has no task")?
+        .to_owned();
+    let criteria = criteria(&prompt);
+    print_event(&FakeEvent::Result {
+        result: Box::new(result(&step, task, &criteria)),
+    })
+}
+
+/// Edits files, runs checks and waits, as `step` says.
+fn act(step: &Step) -> Result<(), Box<dyn Error>> {
+    write_files(&step.edit)?;
+    let program = std::env::var_os(PROGRAM_VARIABLE).ok_or("no program to call checks with")?;
+    for name in &step.check {
+        // The output belongs to the event stream, so the check must not write there.
+        Command::new(&program).arg("check").arg(name).output()?;
+    }
+    write_files(&step.edit_after)?;
+    if step.overage {
+        print_event(&FakeEvent::Overage {
+            resets_at: step.resets_at,
+        })?;
+    }
+    if let Some(path) = &step.wait_for {
+        let started = Instant::now();
+        while !path.exists() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+/// Writes each file with content that differs every time.
+fn write_files(paths: &[PathBuf]) -> std::io::Result<()> {
+    paths.iter().try_for_each(|path: &PathBuf| write_file(path))
+}
+
+/// Writes one file.
+fn write_file(path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, Timestamp::now().to_string())
+}
+
+/// Returns the event of a session that ends early, if `step` asks for one.
+fn early_end(step: &Step) -> Option<FakeEvent> {
+    if step.limit {
+        Some(FakeEvent::Limit {
+            resets_at: step.resets_at,
+        })
+    } else if step.signed_out {
+        Some(FakeEvent::SignedOut)
+    } else if step.unavailable {
+        Some(FakeEvent::Unavailable)
+    } else {
+        None
+    }
+}
+
+/// Returns the acceptance criteria listed in `prompt`.
+fn criteria(prompt: &str) -> Vec<String> {
+    let section = prompt
+        .split("# Acceptance criteria\n")
+        .nth(1)
+        .unwrap_or_default();
+    let lines = section.lines().take_while(|line| !line.starts_with('#'));
+    lines
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns the result that `step` describes.
+fn result(step: &Step, task: String, criteria: &[String]) -> WorkerResult {
+    let answer = |id: &String| Acceptance {
+        id: id.clone(),
+        met: !step.unmet,
+        evidence: "simulated".to_owned(),
+    };
+    WorkerResult {
+        status: step.status.unwrap_or(ClaimedStatus::Done),
+        failure: step.failure,
+        summary: step
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("Simulated {task}.")),
+        acceptance: criteria.iter().map(answer).collect(),
+        findings: step.findings.clone(),
+        decisions_needed: Vec::new(),
+        carry_forward: vec![format!("fact from {task}")],
+        task,
+    }
+}
+
+/// Prints one event as a line.
+fn print_event(event: &FakeEvent) -> Result<(), Box<dyn Error>> {
+    println!("{}", serde_json::to_string(event)?);
+    Ok(())
+}

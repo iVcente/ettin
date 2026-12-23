@@ -1,0 +1,24 @@
+[package]
+name = "ettin"
+version = "0.1.0"
+edition = "2024"
+description = "Coordinates coding agents across local projects."
+default-run = "ettin"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+interprocess = "2.4.11"
+jiff = { version = "1.1.1", features = ["serde"] }
+regex = "1.13.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,175 @@
+//! The database that survives restarts.
+//!
+//! Each run, attempt and provider is one row with a JSON body. The scheduler is the only writer and
+//! saves every change as one transaction, so a crash never leaves half of a decision behind.
+
+use crate::model::State;
+use jiff::Timestamp;
+use rusqlite::{Connection, OpenFlags, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// The version of the table layout.
+const SCHEMA_VERSION: i64 = 1;
+
+/// A problem with the database.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// SQLite reported a problem.
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    /// A row holds something this version doesn't understand.
+    #[error("a stored record is not readable: {0}")]
+    Record(#[from] serde_json::Error),
+    /// The file belongs to another version of Ettin.
+    #[error("the database has version {0}, this program needs version {SCHEMA_VERSION}")]
+    Version(i64),
+}
+
+/// An open database.
+#[derive(Debug)]
+pub struct Store(Connection);
+
+impl Store {
+    /// Opens the database at `path` for the scheduler and creates it if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be opened or belongs to another version.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        // The launch reservation has to be on the disk before a process starts.
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        if version(&connection)? == 0 {
+            connection.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE runs (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+                CREATE TABLE attempts (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+                CREATE TABLE providers (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+                CREATE TABLE events (number INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL) STRICT;
+                PRAGMA user_version = {SCHEMA_VERSION};
+                COMMIT;"
+            ))?;
+        }
+        Self::checked(connection)
+    }
+
+    /// Opens the database at `path` without the ability to change it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file doesn't exist, can't be opened or belongs to another version.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        Self::checked(connection)
+    }
+
+    /// Wraps `connection` if its layout has the right version.
+    fn checked(connection: Connection) -> Result<Self, StoreError> {
+        match version(&connection)? {
+            SCHEMA_VERSION => Ok(Self(connection)),
+            other => Err(StoreError::Version(other)),
+        }
+    }
+
+    /// Reads the whole state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a row can't be read.
+    pub fn load(&self) -> Result<State, StoreError> {
+        Ok(State {
+            runs: self.load_table("runs")?,
+            attempts: self.load_table("attempts")?,
+            providers: self.load_table("providers")?,
+        })
+    }
+
+    /// Reads every row of `table`.
+    fn load_table<T: DeserializeOwned>(
+        &self,
+        table: &str,
+    ) -> Result<BTreeMap<String, T>, StoreError> {
+        let mut statement = self.0.prepare(&format!("SELECT id, body FROM {table}"))?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        let mut records = BTreeMap::new();
+        for row in rows {
+            let (id, body): (String, String) = row?;
+            records.insert(id, serde_json::from_str(&body)?);
+        }
+        Ok(records)
+    }
+
+    /// Saves everything that differs between `before` and `after`, together with `events`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction fails. Nothing is saved then.
+    pub fn save(
+        &mut self,
+        before: &State,
+        after: &State,
+        events: &[String],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let transaction = self.0.transaction()?;
+        save_table(&transaction, "runs", &before.runs, &after.runs)?;
+        save_table(&transaction, "attempts", &before.attempts, &after.attempts)?;
+        save_table(
+            &transaction,
+            "providers",
+            &before.providers,
+            &after.providers,
+        )?;
+        for event in events {
+            transaction.execute(
+                "INSERT INTO events (at, text) VALUES (?1, ?2)",
+                params![now.to_string(), event],
+            )?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// Returns all recorded events in order, each with its time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a row can't be read.
+    pub fn events(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut statement = self
+            .0
+            .prepare("SELECT at, text FROM events ORDER BY number")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// Returns the layout version of the database, zero for a new file.
+fn version(connection: &Connection) -> Result<i64, StoreError> {
+    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Writes the records of `after` that are new or different. Records are never deleted.
+fn save_table<T: Serialize + PartialEq>(
+    transaction: &Transaction<'_>,
+    table: &str,
+    before: &BTreeMap<String, T>,
+    after: &BTreeMap<String, T>,
+) -> Result<(), StoreError> {
+    let sql = format!(
+        "INSERT INTO {table} (id, body) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET body = excluded.body"
+    );
+    let mut statement = transaction.prepare(&sql)?;
+    for (id, record) in after {
+        if before.get(id) != Some(record) {
+            statement.execute(params![id, serde_json::to_string(record)?])?;
+        }
+    }
+    Ok(())
+}

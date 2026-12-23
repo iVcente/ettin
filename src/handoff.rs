@@ -1,0 +1,316 @@
+//! Reading and checking the handoffs that controllers submit.
+
+use crate::config::Project;
+use crate::model::{
+    Access, CheckCommand, Machine, Run, RunControl, Task, TaskSpec, TaskStatus, Workspace,
+};
+use jiff::Timestamp;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The longest ID, which keeps the folders of an attempt well below the Windows path limit.
+const MAX_ID_LENGTH: usize = 48;
+
+/// Names that Windows doesn't allow for files, whatever their extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A handoff as written by a controller.
+///
+/// It names workspaces, checks and providers but can't define them. Those come from the project and
+/// the installation, which only a person edits.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handoff {
+    /// The ID of the run. Submitting the same handoff again finds the existing run.
+    pub id: String,
+    /// The project the work belongs to.
+    pub project: String,
+    /// A short description for people.
+    pub title: String,
+    /// How many hours after the approval new attempts may still start.
+    pub window_hours: Option<u32>,
+    /// The tasks in order of priority.
+    #[serde(rename = "task")]
+    pub tasks: Vec<HandoffTask>,
+}
+
+/// One task of a [`Handoff`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffTask {
+    /// The ID, unique within the handoff.
+    pub id: String,
+    /// The provider that has to run it.
+    pub provider: String,
+    /// The instructions for the agent.
+    pub brief: String,
+    /// Tasks that have to be done first.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Workspaces it may read.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Workspaces it may edit.
+    #[serde(default)]
+    pub write: Vec<String>,
+    /// How much of the machine it needs.
+    #[serde(default)]
+    pub machine: Machine,
+    /// Criteria the agent has to report as met.
+    #[serde(default)]
+    pub criteria: Vec<String>,
+    /// Checks of the project that must have passed on the final files.
+    #[serde(default)]
+    pub checks: Vec<String>,
+    /// The task whose work this one reviews.
+    pub reviews: Option<String>,
+}
+
+/// Why a handoff was refused, with every problem that was found.
+#[derive(Debug, thiserror::Error)]
+#[error("the handoff was refused:\n- {}", .0.join("\n- "))]
+pub struct Refused(pub Vec<String>);
+
+/// Reads a handoff from TOML.
+///
+/// # Errors
+///
+/// Returns an error if the text isn't valid TOML or has missing or unknown fields.
+pub fn parse(text: &str) -> Result<Handoff, Refused> {
+    toml::from_str(text).map_err(|error| Refused(vec![error.to_string()]))
+}
+
+/// Returns why `id` can't be used, or `None` if it can. IDs become file names.
+pub fn id_problem(id: &str) -> Option<String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if id.is_empty() || id.len() > MAX_ID_LENGTH || !id.chars().all(allowed) {
+        return Some(format!(
+            "'{id}' is not a valid ID, use 1 to {MAX_ID_LENGTH} letters, digits, '-' or '_'"
+        ));
+    }
+    if RESERVED_NAMES.contains(&id.to_ascii_lowercase().as_str()) {
+        return Some(format!("'{id}' is a name that Windows reserves"));
+    }
+    None
+}
+
+/// Checks `handoff` against its `project` and turns it into a run that waits for approval.
+///
+/// Every name is resolved here, so later edits to the project never change an approved plan.
+///
+/// # Errors
+///
+/// Returns every problem found: invalid or repeated IDs, unknown names, dependency cycles and
+/// folders that don't exist.
+pub fn resolve(
+    handoff: Handoff,
+    project: &Project,
+    providers: &BTreeSet<String>,
+    submitted_by: &str,
+    now: Timestamp,
+) -> Result<Run, Refused> {
+    let mut problems = Vec::new();
+    problems.extend(id_problem(&handoff.id));
+    if handoff.tasks.is_empty() {
+        problems.push("there are no tasks".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for task in &handoff.tasks {
+        problems.extend(id_problem(&task.id));
+        // Windows would put 'Build' and 'build' into the same folder.
+        if !seen.insert(task.id.to_ascii_lowercase()) {
+            problems.push(format!("task '{}' appears twice", task.id));
+        }
+    }
+    let known: BTreeSet<&str> = handoff.tasks.iter().map(|task| task.id.as_str()).collect();
+    let folders = resolve_folders(project, &mut problems);
+    let mut specs = Vec::new();
+    for task in &handoff.tasks {
+        specs.push(resolve_task(
+            task,
+            project,
+            providers,
+            &known,
+            &folders,
+            &mut problems,
+        ));
+    }
+    if let Some(stuck) = find_cycle(&handoff.tasks, &known) {
+        problems.push(format!(
+            "these tasks wait for each other: {}",
+            stuck.join(", ")
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(Refused(problems));
+    }
+    Ok(Run {
+        digest: digest(&handoff, &specs),
+        id: handoff.id,
+        project: handoff.project,
+        title: handoff.title,
+        submitted_by: submitted_by.to_owned(),
+        submitted_at: now,
+        approved_at: None,
+        window_hours: handoff.window_hours,
+        control: RunControl::Active,
+        tasks: specs.into_iter().map(new_task).collect(),
+    })
+}
+
+/// Returns the existing folders of `project` by name and reports the others.
+fn resolve_folders(project: &Project, problems: &mut Vec<String>) -> BTreeMap<String, PathBuf> {
+    let mut folders = BTreeMap::new();
+    for (name, path) in &project.workspaces {
+        match std::fs::canonicalize(path) {
+            Ok(full) if path.is_absolute() && full.is_dir() => {
+                folders.insert(name.clone(), plain_path(&full));
+            }
+            _ => problems.push(format!(
+                "workspace '{name}' of the project is not an existing absolute folder: {}",
+                path.display()
+            )),
+        }
+    }
+    folders
+}
+
+/// Returns `path` without the `\\?\` prefix that many programs don't understand.
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path.to_owned(),
+    }
+}
+
+/// Replaces the names in `task` with what they stand for and reports unknown ones.
+fn resolve_task(
+    task: &HandoffTask,
+    project: &Project,
+    providers: &BTreeSet<String>,
+    known: &BTreeSet<&str>,
+    folders: &BTreeMap<String, PathBuf>,
+    problems: &mut Vec<String>,
+) -> TaskSpec {
+    let id = &task.id;
+    if !providers.contains(&task.provider) {
+        problems.push(format!(
+            "task '{id}' names the unknown provider '{}'",
+            task.provider
+        ));
+    }
+    for other in task.depends_on.iter().chain(&task.reviews) {
+        if !known.contains(other.as_str()) {
+            problems.push(format!("task '{id}' refers to the unknown task '{other}'"));
+        }
+    }
+    if let Some(target) = &task.reviews
+        && !task.depends_on.contains(target)
+    {
+        problems.push(format!("review '{id}' has to depend on '{target}'"));
+    }
+    let mut workspaces: Vec<Workspace> = Vec::new();
+    let writes = task.write.iter().map(|name| (name, Access::Write));
+    for (name, access) in writes.chain(task.read.iter().map(|name| (name, Access::Read))) {
+        if workspaces.iter().any(|workspace| workspace.name == *name) {
+            problems.push(format!("task '{id}' lists the workspace '{name}' twice"));
+        } else if let Some(path) = folders.get(name) {
+            workspaces.push(Workspace {
+                name: name.clone(),
+                path: path.clone(),
+                access,
+                ignore: project.ignore.clone(),
+            });
+        } else if !project.workspaces.contains_key(name) {
+            problems.push(format!("task '{id}' names the unknown workspace '{name}'"));
+        }
+    }
+    let mut checks: BTreeMap<String, CheckCommand> = BTreeMap::new();
+    for name in &task.checks {
+        problems.extend(id_problem(name));
+        match project.checks.get(name) {
+            None => problems.push(format!("task '{id}' names the unknown check '{name}'")),
+            Some(check) => {
+                let declared = |list: &[String]| list.contains(&check.workspace);
+                if !declared(&task.read) && !declared(&task.write) {
+                    problems.push(format!(
+                        "check '{name}' of task '{id}' needs the workspace '{}'",
+                        check.workspace
+                    ));
+                }
+                checks.insert(name.clone(), check.clone());
+            }
+        }
+    }
+    TaskSpec {
+        id: id.clone(),
+        provider: task.provider.clone(),
+        brief: task.brief.clone(),
+        depends_on: task.depends_on.clone(),
+        workspaces,
+        machine: task.machine,
+        criteria: task.criteria.clone(),
+        checks,
+        reviews: task.reviews.clone(),
+    }
+}
+
+/// Returns the tasks that can never start because they wait for each other, if there are any.
+fn find_cycle(tasks: &[HandoffTask], known: &BTreeSet<&str>) -> Option<Vec<String>> {
+    let mut finished: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let before = finished.len();
+        for task in tasks {
+            // Unknown tasks are reported on their own and must not look like a cycle.
+            let ready =
+                |id: &String| finished.contains(id.as_str()) || !known.contains(id.as_str());
+            if task.depends_on.iter().all(ready) {
+                finished.insert(&task.id);
+            }
+        }
+        if finished.len() == before {
+            break;
+        }
+    }
+    let stuck = tasks
+        .iter()
+        .filter(|task| !finished.contains(task.id.as_str()));
+    let stuck: Vec<String> = stuck.map(|task| task.id.clone()).collect();
+    (!stuck.is_empty()).then_some(stuck)
+}
+
+/// Returns a digest of everything an approval covers.
+fn digest(handoff: &Handoff, specs: &[TaskSpec]) -> String {
+    let plan = (
+        &handoff.id,
+        &handoff.project,
+        &handoff.title,
+        handoff.window_hours,
+        specs,
+    );
+    let bytes = serde_json::to_vec(&plan).expect("a plan only holds types that JSON can represent");
+    crate::files::hex(&Sha256::digest(bytes))
+}
+
+/// Returns the progress record of a task that was never tried.
+fn new_task(spec: TaskSpec) -> Task {
+    Task {
+        spec,
+        status: TaskStatus::Pending,
+        attempts: 0,
+        repairs: 0,
+        retries: 0,
+        transient_failures: 0,
+        launch_failures: 0,
+        review_cycles: 0,
+        not_before: None,
+        resume_note: None,
+        outcome: "Not started.".to_owned(),
+    }
+}

@@ -1,0 +1,685 @@
+//! The process that applies the rules of [`crate::engine`] to the real world.
+//!
+//! Every change goes through [`Scheduler::commit`], which saves it before anything acts on it.
+//! [`Scheduler::observe`], [`Scheduler::reserve`] and [`Scheduler::launch`] are separate steps, so a
+//! test can stop between any two of them, like a crash would.
+
+use crate::adapter::{self, Session};
+use crate::claim::{self, Claim};
+use crate::clock::{Clock, minutes};
+use crate::config::{ConfigError, Home, Settings};
+use crate::engine::{self, EngineError};
+use crate::evidence;
+use crate::files;
+use crate::handoff::{self, Refused};
+use crate::host::{self, Exit, Launch};
+use crate::ipc::{self, Call, ErrorCode, Reply, Request};
+use crate::model::{
+    Access, Attempt, Ending, Phase, ProcessIdentity, RunControl, State, StopReason, WorkerResult,
+};
+use crate::process;
+use crate::report;
+use crate::store::{Store, StoreError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// How long a host process may take to claim its attempt.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often running attempts are looked at.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The longest sleep without work. It keeps wake times right after the computer slept.
+const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Why the scheduler can't start or continue.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerError {
+    /// Another scheduler uses the same home folder.
+    #[error("another scheduler is already running")]
+    AlreadyRunning,
+    /// The settings aren't usable.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The database isn't usable.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// A file or process operation failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// The owner of all runs, attempts and locks.
+pub struct Scheduler {
+    /// The folder with all files.
+    home: Home,
+    /// The source of the current time.
+    clock: Clock,
+    /// The Ettin program, which also contains the host.
+    program: PathBuf,
+    /// The settings read at the start.
+    settings: Settings,
+    /// The database.
+    store: Store,
+    /// The saved state. It only changes through [`Scheduler::commit`].
+    state: State,
+    /// The hosts started by this process that haven't claimed their attempt yet.
+    launched: BTreeMap<String, (Child, Instant)>,
+    /// How much of each output file was searched already.
+    searched: BTreeMap<String, u64>,
+    /// Whether current work finishes but nothing new starts.
+    draining: bool,
+    /// Held for the lifetime of the scheduler. Windows releases it after a crash.
+    _lock: File,
+}
+
+impl Scheduler {
+    /// Opens the scheduler of `home`. The `program` is the Ettin executable that hosts attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another scheduler is running, or the settings or the database can't be used.
+    pub fn open(home: Home, clock: Clock, program: PathBuf) -> Result<Self, SchedulerError> {
+        fs::create_dir_all(home.path())?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(home.lock())?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(SchedulerError::AlreadyRunning),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let settings = home.settings()?;
+        let store = Store::open(&home.database())?;
+        let state = store.load()?;
+        Ok(Self {
+            home,
+            clock,
+            program,
+            settings,
+            store,
+            state,
+            launched: BTreeMap::new(),
+            searched: BTreeMap::new(),
+            draining: false,
+            _lock: lock,
+        })
+    }
+
+    /// Returns the saved state.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Applies `change` to a copy of the state, saves the difference and only then keeps it.
+    fn commit<R>(&mut self, change: impl FnOnce(&mut State) -> R) -> Result<R, StoreError> {
+        let mut after = self.state.clone();
+        let result = change(&mut after);
+        if after == self.state {
+            return Ok(result);
+        }
+        let now = self.clock.now();
+        let events = report::changes(&self.state, &after);
+        self.store.save(&self.state, &after, &events, now)?;
+        for event in &events {
+            tracing::info!("{event}");
+        }
+        let before = std::mem::replace(&mut self.state, after);
+        for run in self
+            .state
+            .runs
+            .values()
+            .filter(|run| before.runs.get(&run.id) != Some(run))
+        {
+            // The database is the truth. A report that can't be written must not stop the work.
+            if let Err(error) = files::write_atomic(
+                &self.home.report(&run.id),
+                &report::render(&self.state, run, now),
+            ) {
+                tracing::warn!(run = run.id, %error, "Could not write a report.");
+            }
+        }
+        Ok(result)
+    }
+
+    /// Records that a person approved the plan of `run` with `digest`.
+    ///
+    /// No client request reaches this function yet. The dashboard will be the only way to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the change can't be saved. The inner error means that it was refused.
+    pub fn approve(
+        &mut self,
+        run: &str,
+        digest: &str,
+    ) -> Result<Result<(), EngineError>, StoreError> {
+        let now = self.clock.now();
+        self.commit(|state| engine::approve(state, run, digest, now))
+    }
+
+    /// Does everything that is due now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change can't be saved. The scheduler has to stop then.
+    pub fn tick(&mut self) -> Result<(), StoreError> {
+        self.observe()?;
+        if !self.draining {
+            for id in self.reserve()? {
+                self.launch(&id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compares every open attempt with its files and its process.
+    ///
+    /// This is also the whole recovery after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change can't be saved.
+    pub fn observe(&mut self) -> Result<(), StoreError> {
+        let open: Vec<Attempt> = self.state.open_attempts().cloned().collect();
+        for attempt in open {
+            match attempt.phase {
+                Phase::Reserved => self.observe_reserved(&attempt)?,
+                Phase::Running { host } => self.observe_running(&attempt, host)?,
+                Phase::Finished { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds out whether a host claimed `attempt`, and withdraws it when none will.
+    fn observe_reserved(&mut self, attempt: &Attempt) -> Result<(), StoreError> {
+        let id = attempt.id();
+        let folder = self.home.attempt(&id);
+        let mut claim = claim::read(&folder);
+        if let Ok(None) = claim {
+            if let Some((child, since)) = self.launched.get_mut(&id)
+                && since.elapsed() < CLAIM_TIMEOUT
+                && matches!(child.try_wait(), Ok(None))
+            {
+                return Ok(());
+            }
+            // Either a restart lost track of the host or it failed. It can't start after this.
+            claim = claim::take(&folder, Claim::Withdrawn).map(Some);
+        }
+        match claim {
+            Ok(Some(Claim::Host(host))) => {
+                self.launched.remove(&id);
+                self.commit(|state| engine::mark_running(state, &id, host))?;
+                self.observe_running(attempt, host)
+            }
+            Ok(Some(Claim::Withdrawn)) => {
+                self.launched.remove(&id);
+                let detail = "Its host process never took over.".to_owned();
+                self.finish(&id, Ending::NeverStarted { detail }, Vec::new())
+            }
+            // Without a readable claim the attempt keeps its locks, since a host could be running.
+            Ok(None) => Ok(()),
+            Err(error) => {
+                tracing::warn!(attempt = id, %error, "Could not read or make a claim.");
+                Ok(())
+            }
+        }
+    }
+
+    /// Judges `attempt` when its host is gone, and ends the host when it breaks a limit.
+    fn observe_running(
+        &mut self,
+        attempt: &Attempt,
+        host: ProcessIdentity,
+    ) -> Result<(), StoreError> {
+        let id = attempt.id();
+        if !process::is_alive(host) {
+            return self.judge(&id);
+        }
+        let limit = attempt.reserved_at + minutes(self.settings.limits.attempt_minutes);
+        let reason = if attempt.stop.is_some() {
+            attempt.stop
+        } else if self.find_overage(attempt) {
+            Some(StopReason::PaidOverage)
+        } else if self.clock.now() >= limit {
+            Some(StopReason::TimeLimit)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            // The reason is saved first, so a crash after this can't turn it into an ordinary failure.
+            self.commit(|state| engine::mark_stopping(state, &id, reason))?;
+            if let Err(error) = process::terminate(host) {
+                tracing::warn!(attempt = id, %error, "Could not end a worker, trying again.");
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns true if the output of `attempt` that arrived since the last look shows paid overage.
+    fn find_overage(&mut self, attempt: &Attempt) -> bool {
+        let Some(provider) = self.settings.providers.get(&attempt.provider) else {
+            return false;
+        };
+        let adapter = adapter::adapter(provider.adapter);
+        let offset = self.searched.entry(attempt.id()).or_default();
+        let read = || -> io::Result<Vec<u8>> {
+            let mut file = File::open(host::stream_file(&self.home.attempt(&attempt.id())))?;
+            file.seek(SeekFrom::Start(*offset))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        // The file appears shortly after the claim, so a missing one is normal.
+        let Ok(bytes) = read() else { return false };
+        // The last line may still be growing. It is searched again next time.
+        let complete = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1);
+        *offset += u64::try_from(complete).unwrap_or(0);
+        String::from_utf8_lossy(&bytes[..complete])
+            .lines()
+            .any(|line| adapter.is_paid_overage(line))
+    }
+
+    /// Reads what the ended attempt with `id` left behind and concludes it.
+    fn judge(&mut self, id: &str) -> Result<(), StoreError> {
+        let Some(attempt) = self.state.attempts.get(id).cloned() else {
+            return Ok(());
+        };
+        let folder = self.home.attempt(id);
+        let session = self.read_session(&attempt);
+        let ending = match (attempt.stop, session.ending) {
+            (Some(StopReason::PaidOverage), _) => Ending::Quota {
+                resets_at: session.overage.flatten(),
+            },
+            (Some(StopReason::TimeLimit), _) => Ending::Crash {
+                detail: "The session was ended at the time limit.".to_owned(),
+            },
+            (None, ending) => redact_ending(ending),
+        };
+        let gaps = match &ending {
+            Ending::Report(result) => self
+                .find_gaps(&attempt, result)
+                .unwrap_or_else(|error| vec![format!("The evidence can't be read: {error}.")]),
+            _ => Vec::new(),
+        };
+        if let Ending::Report(result) = &ending
+            && let Err(error) = files::write_json(&folder.join("result.json"), result)
+        {
+            tracing::warn!(attempt = id, %error, "Could not write a result file.");
+        }
+        // A session can finish before anyone notices that it cost extra. The next one must wait.
+        let overage = session.overage.filter(|_| attempt.stop.is_none());
+        self.finish(id, ending, gaps)?;
+        if let Some(resets_at) = overage {
+            let (limits, now) = (self.settings.limits.clone(), self.clock.now());
+            self.commit(|state| {
+                engine::pause_provider(state, &attempt.provider, resets_at, &limits, now)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Reads the output of an ended attempt with the adapter of its provider.
+    fn read_session(&self, attempt: &Attempt) -> Session {
+        let folder = self.home.attempt(&attempt.id());
+        let crash = |detail: &str| Session {
+            ending: Ending::Crash {
+                detail: detail.to_owned(),
+            },
+            overage: None,
+        };
+        let Some(provider) = self.settings.providers.get(&attempt.provider) else {
+            return crash("The provider was removed from the settings.");
+        };
+        let read = |path| {
+            fs::read(path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
+        };
+        let stream = read(host::stream_file(&folder));
+        match files::read_json::<Exit>(&host::exit_file(&folder)) {
+            Ok(Some(exit)) => {
+                let stderr = read(host::stderr_file(&folder));
+                adapter::adapter(provider.adapter).read_session(&stream, &stderr, &exit)
+            }
+            Ok(None) => {
+                // The host was cut off. Only the overage signal still matters.
+                let exit = Exit::Code(None);
+                let overage = adapter::adapter(provider.adapter)
+                    .read_session(&stream, "", &exit)
+                    .overage;
+                Session {
+                    overage,
+                    ..crash("The host process ended before the session did.")
+                }
+            }
+            Err(error) => crash(&format!("The exit record can't be read: {error}.")),
+        }
+    }
+
+    /// Returns the reasons not to accept `result`.
+    fn find_gaps(&self, attempt: &Attempt, result: &WorkerResult) -> io::Result<Vec<String>> {
+        let folder = self.home.attempt(&attempt.id());
+        let missing = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the plan or the launch record is missing",
+            )
+        };
+        let task = self
+            .state
+            .runs
+            .get(&attempt.run)
+            .and_then(|run| run.task(&attempt.task));
+        let launch: Option<Launch> = files::read_json(&host::launch_file(&folder))?;
+        evidence::gaps(
+            &folder,
+            &task.ok_or_else(missing)?.spec,
+            &launch.ok_or_else(missing)?,
+            result,
+        )
+    }
+
+    /// Records the end of the attempt with `id`.
+    fn finish(&mut self, id: &str, ending: Ending, gaps: Vec<String>) -> Result<(), StoreError> {
+        self.searched.remove(id);
+        let (limits, now) = (self.settings.limits.clone(), self.clock.now());
+        self.commit(|state| engine::finish(state, id, ending, gaps, &limits, now))
+    }
+
+    /// Reserves an attempt for every task that can start and returns their IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reservations can't be saved.
+    pub fn reserve(&mut self) -> Result<Vec<String>, StoreError> {
+        let now = self.clock.now();
+        self.commit(|state| engine::reserve_ready(state, now))
+    }
+
+    /// Starts the host process of a reserved attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change can't be saved. A failed start is recorded and isn't an error.
+    pub fn launch(&mut self, id: &str) -> Result<(), StoreError> {
+        match self.start_host(id) {
+            Ok(child) => {
+                self.launched.insert(id.to_owned(), (child, Instant::now()));
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(attempt = id, %error, "Could not start an attempt.");
+                self.finish(
+                    id,
+                    Ending::NeverStarted {
+                        detail: format!("{error}."),
+                    },
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    /// Writes the files of the attempt with `id` and starts its host.
+    fn start_host(&self, id: &str) -> io::Result<Child> {
+        let missing =
+            |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("the {what} is missing"));
+        let attempt = self
+            .state
+            .attempts
+            .get(id)
+            .ok_or_else(|| missing("attempt"))?;
+        let run = self
+            .state
+            .runs
+            .get(&attempt.run)
+            .ok_or_else(|| missing("run"))?;
+        let task = run.task(&attempt.task).ok_or_else(|| missing("task"))?;
+        let provider = self.settings.providers.get(&attempt.provider);
+        let provider = provider.ok_or_else(|| missing("provider in the settings"))?;
+        let folder = self.home.attempt(id);
+        fs::create_dir_all(&folder)?;
+        let mut baseline = BTreeMap::new();
+        for workspace in task
+            .spec
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.access == Access::Read)
+        {
+            baseline.insert(workspace.name.clone(), files::fingerprint(workspace)?);
+        }
+        let launch = Launch {
+            attempt: id.to_owned(),
+            number: attempt.number,
+            program: provider.program.clone(),
+            args: adapter::adapter(provider.adapter).arguments(),
+            directory: task
+                .spec
+                .workspaces
+                .first()
+                .map_or_else(|| folder.clone(), |first| first.path.clone()),
+            workspaces: task.spec.workspaces.clone(),
+            checks: task.spec.checks.clone(),
+            baseline,
+        };
+        files::write_atomic(
+            &host::prompt_file(&folder),
+            &report::prompt(&self.state, run, task),
+        )?;
+        files::write_json(&host::launch_file(&folder), &launch)?;
+        Command::new(&self.program)
+            .arg("host")
+            .arg(&folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(process::CREATE_NO_WINDOW)
+            .spawn()
+    }
+
+    /// Carries out a request of a client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change can't be saved. Refused requests are ordinary replies.
+    pub fn handle(&mut self, request: Request) -> Result<Reply, StoreError> {
+        let now = self.clock.now();
+        if let Some(reply) = report::answer(&self.state, &request, now) {
+            return Ok(reply);
+        }
+        let limits = self.settings.limits.clone();
+        let (result, message) = match request {
+            Request::Submit { text, by } => return self.submit(&text, &by),
+            Request::Pause { run } => {
+                let message = format!("Run '{run}' is paused. Current attempts finish first.");
+                (
+                    self.commit(|state| engine::control(state, &run, RunControl::Paused))?,
+                    message,
+                )
+            }
+            Request::Resume { run } => {
+                let message = format!("Run '{run}' continues.");
+                (
+                    self.commit(|state| engine::control(state, &run, RunControl::Active))?,
+                    message,
+                )
+            }
+            Request::Retry { run, task } => {
+                let message = format!("Task '{task}' of run '{run}' will be tried again.");
+                (
+                    self.commit(|state| engine::retry(state, &run, &task, &limits))?,
+                    message,
+                )
+            }
+            Request::ResumeProvider { provider } => {
+                let message = format!("Provider '{provider}' can be used again.");
+                (
+                    self.commit(|state| engine::resume_provider(state, &provider))?,
+                    message,
+                )
+            }
+            Request::Drain => {
+                self.draining = true;
+                (
+                    Ok(()),
+                    "The scheduler ends after the current attempts.".to_owned(),
+                )
+            }
+            Request::List
+            | Request::Show { .. }
+            | Request::Report { .. }
+            | Request::Attempt { .. } => {
+                unreachable!("reading requests were answered above")
+            }
+        };
+        Ok(match result {
+            Ok(()) => Reply::Done { message },
+            Err(error) => refusal(&error),
+        })
+    }
+
+    /// Adds the handoff in `text`, submitted by `by`, as a run that waits for approval.
+    fn submit(&mut self, text: &str, by: &str) -> Result<Reply, StoreError> {
+        let now = self.clock.now();
+        let run = match self.read_handoff(text, by) {
+            Ok(run) => run,
+            Err(refused) => return Ok(Reply::error(ErrorCode::Refused, refused.to_string())),
+        };
+        let id = run.id.clone();
+        let created = match self.commit(|state| engine::submit(state, run))? {
+            Ok(created) => created,
+            Err(error) => return Ok(refusal(&error)),
+        };
+        let run = report::view(&self.state, &self.state.runs[&id], now);
+        Ok(Reply::Submitted { created, run })
+    }
+
+    /// Reads and resolves a handoff with the current settings of its project.
+    fn read_handoff(&self, text: &str, by: &str) -> Result<crate::model::Run, Refused> {
+        let handoff = handoff::parse(text)?;
+        // The project name becomes a file name, so it is checked before it is used.
+        if let Some(problem) = handoff::id_problem(&handoff.project) {
+            return Err(Refused(vec![problem]));
+        }
+        let project = self
+            .home
+            .project(&handoff.project)
+            .map_err(|error| Refused(vec![error.to_string()]))?;
+        let providers: BTreeSet<String> = self.settings.providers.keys().cloned().collect();
+        handoff::resolve(handoff, &project, &providers, by, self.clock.now())
+    }
+
+    /// Works until a client asks to drain and the current attempts are done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change can't be saved.
+    pub fn run(&mut self, calls: &Receiver<Call>) -> Result<(), StoreError> {
+        loop {
+            self.tick()?;
+            let busy = self.state.open_attempts().next().is_some();
+            if self.draining && !busy {
+                return Ok(());
+            }
+            let wait = if busy {
+                POLL_INTERVAL
+            } else {
+                self.idle_time()
+            };
+            match calls.recv_timeout(wait) {
+                Ok(call) => {
+                    let reply = self.handle(call.request)?;
+                    // The client may have given up, which changes nothing here.
+                    let _ = call.reply.send(reply);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.draining = true,
+            }
+        }
+    }
+
+    /// Returns how long to sleep when no attempt is open.
+    fn idle_time(&self) -> Duration {
+        let now = self.clock.now();
+        let wake = engine::next_wake(&self.state, now);
+        let until = wake.and_then(|wake| Duration::try_from(wake.duration_since(now)).ok());
+        until.unwrap_or(IDLE_INTERVAL).min(IDLE_INTERVAL)
+    }
+}
+
+/// Opens the scheduler of `home`, answers clients and works until it is drained.
+///
+/// # Errors
+///
+/// Returns an error if the scheduler can't start or a change can't be saved.
+pub fn serve(home: Home, program: PathBuf) -> Result<(), SchedulerError> {
+    let mut scheduler = Scheduler::open(home.clone(), Clock::System, program)?;
+    let calls = ipc::listen(&home)?;
+    tracing::info!("The scheduler started.");
+    scheduler.run(&calls)?;
+    tracing::info!("The scheduler ended.");
+    Ok(())
+}
+
+/// Returns `ending` without secrets.
+fn redact_ending(ending: Ending) -> Ending {
+    match ending {
+        Ending::Report(result) => {
+            let clean = serde_json::to_value(&result).and_then(|mut value| {
+                files::redact_json(&mut value);
+                serde_json::from_value(value)
+            });
+            match clean {
+                Ok(result) => Ending::Report(result),
+                Err(error) => Ending::Crash {
+                    detail: format!("The result can't be stored: {error}."),
+                },
+            }
+        }
+        Ending::SignedOut { detail } => Ending::SignedOut {
+            detail: shorten(&detail),
+        },
+        Ending::Transient { detail } => Ending::Transient {
+            detail: shorten(&detail),
+        },
+        Ending::Crash { detail } => Ending::Crash {
+            detail: shorten(&detail),
+        },
+        Ending::NeverStarted { detail } => Ending::NeverStarted {
+            detail: shorten(&detail),
+        },
+        Ending::Quota { .. } => ending,
+    }
+}
+
+/// Returns the start of `text` without secrets, short enough for a table.
+fn shorten(text: &str) -> String {
+    files::redact(text).chars().take(400).collect()
+}
+
+/// Returns the reply for a request that the rules refuse.
+fn refusal(error: &EngineError) -> Reply {
+    let code = match error {
+        EngineError::UnknownRun(_)
+        | EngineError::UnknownTask { .. }
+        | EngineError::UnknownProvider(_) => ErrorCode::NotFound,
+        EngineError::DifferentPlan(_)
+        | EngineError::ApprovalMismatch(_)
+        | EngineError::NotRetryable { .. }
+        | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
+    };
+    Reply::error(code, error.to_string())
+}

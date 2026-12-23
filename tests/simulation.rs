@@ -1,0 +1,827 @@
+//! Whole nights with simulated agents: real processes and files, but a clock that jumps ahead.
+//!
+//! The generic scenarios of the PowerShell coordinator are all here. Its cutover scenarios belong to
+//! one project and stay with it.
+
+mod common;
+
+use common::{
+    Fixture, approve, find, handoff, order, progress, request, submit, task, time, wait_for,
+};
+use ettin::claim::{self, Claim};
+use ettin::host;
+use ettin::ipc::{ErrorCode, Reply, Request};
+use ettin::model::{Machine, Phase, TaskStatus};
+use ettin::process;
+use ettin::scheduler::{Scheduler, SchedulerError};
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
+/// Checks that tasks run in dependency order and pass their facts on.
+#[test]
+fn dependencies_run_in_order() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task(
+        "review",
+        "codex",
+        "depends_on = ['build']\nread = ['code']",
+        "",
+    ) + &task(
+        "build",
+        "claude",
+        "depends_on = ['audit']\nwrite = ['code']\nchecks = ['build']\ncriteria = ['works']",
+        "[[attempt]]\nedit = ['a.txt']\ncheck = ['build']",
+    ) + &task("audit", "claude", "read = ['code']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    for id in ["audit", "build", "review"] {
+        assert_eq!(
+            progress(&scheduler, "night", id),
+            (TaskStatus::Done, 1),
+            "{id}: {}",
+            find(&scheduler, "night", id).outcome
+        );
+    }
+    let prompt =
+        fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/review/1"))).unwrap();
+    assert!(prompt.contains("fact from build") && !prompt.contains("fact from audit"));
+}
+
+/// Checks that nothing starts without approval, and that a repeated handoff stays one run.
+#[test]
+fn submission_never_starts_work() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let text = handoff("night", "alpha", &task("a", "claude", "", ""));
+    assert!(submit(&mut scheduler, &text));
+    assert!(!submit(&mut scheduler, &text));
+    fixture.finish(&mut scheduler);
+    assert_eq!(scheduler.state().runs.len(), 1);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 0));
+
+    // The same ID with another plan must not slip under an earlier approval.
+    let other = Request::Submit {
+        text: text.replace("Do a.", "Do more."),
+        by: "test".to_owned(),
+    };
+    assert!(matches!(
+        request(&mut scheduler, other),
+        Reply::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+    assert!(
+        scheduler
+            .approve("night", "another digest")
+            .unwrap()
+            .is_err()
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 0));
+
+    approve(&mut scheduler, "night");
+    fixture.finish(&mut scheduler);
+    assert!(!submit(&mut scheduler, &text));
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that both providers work at the same time, each on its own project.
+#[test]
+fn projects_run_side_by_side() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let script = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    submit(
+        &mut scheduler,
+        &handoff(
+            "one",
+            "alpha",
+            &task("a", "claude", "write = ['code']", &script),
+        ),
+    );
+    submit(
+        &mut scheduler,
+        &handoff(
+            "two",
+            "beta",
+            &task("b", "codex", "write = ['code']", &script),
+        ),
+    );
+    approve(&mut scheduler, "one");
+    approve(&mut scheduler, "two");
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        scheduler
+            .state()
+            .open_attempts()
+            .filter(|attempt| matches!(attempt.phase, Phase::Running { .. }))
+            .count()
+            == 2
+    });
+    fs::write(gate, "").unwrap();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "one", "a"), (TaskStatus::Done, 1));
+    assert_eq!(progress(&scheduler, "two", "b"), (TaskStatus::Done, 1));
+}
+
+/// Checks that heavy work of different projects and providers takes turns.
+#[test]
+fn heavy_work_takes_turns() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    submit(
+        &mut scheduler,
+        &handoff(
+            "one",
+            "alpha",
+            &task("a", "claude", "write = ['code']\nmachine = 'heavy'", ""),
+        ),
+    );
+    submit(
+        &mut scheduler,
+        &handoff(
+            "two",
+            "beta",
+            &task("b", "codex", "write = ['code']\nmachine = 'heavy'", ""),
+        ),
+    );
+    approve(&mut scheduler, "one");
+    approve(&mut scheduler, "two");
+    assert_eq!(scheduler.reserve().unwrap(), ["one/a/1"]);
+    let Reply::Run { run } = request(
+        &mut scheduler,
+        Request::Show {
+            run: "two".to_owned(),
+        },
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        run.tasks[0].waiting.as_deref(),
+        Some("the machine is held by one/a/1")
+    );
+    scheduler.launch("one/a/1").unwrap();
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        let heavy = scheduler
+            .state()
+            .open_attempts()
+            .filter(|attempt| attempt.machine == Machine::Heavy);
+        assert!(heavy.count() <= 1);
+        progress(&scheduler, "two", "b").0 == TaskStatus::Done
+    });
+    assert_eq!(progress(&scheduler, "one", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that a reader waits for a writer, but not for another reader.
+#[test]
+fn readers_share_and_writers_do_not() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "write",
+        &(task("a", "claude", "write = ['code']", "") + &task("b", "codex", "read = ['code']", "")),
+    );
+    assert_eq!(scheduler.reserve().unwrap(), ["write/a/1"]);
+
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "read",
+        &(task("a", "claude", "read = ['code']", "") + &task("b", "codex", "read = ['code']", "")),
+    );
+    assert_eq!(scheduler.reserve().unwrap(), ["read/a/1", "read/b/1"]);
+}
+
+/// Checks that a usage limit stops one provider until the reset plus the margin, and not the other.
+#[test]
+fn quota_pauses_only_its_provider() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let script = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T03:00:00Z'\n[[attempt]]";
+    let tasks = task("a", "claude", "write = ['code']", script)
+        + &task("b", "claude", "", "")
+        + &task("c", "codex", "", "")
+        + &task("d", "codex", "depends_on = ['c']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.settle(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 1));
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Pending, 0));
+    assert_eq!(progress(&scheduler, "night", "d"), (TaskStatus::Done, 1));
+    fixture.finish(&mut scheduler);
+    assert_eq!(fixture.clock.now(), time("2026-12-24T03:05:00Z"));
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Done, 1));
+    assert_eq!(find(&scheduler, "night", "a").repairs, 0);
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/a/2"))).unwrap();
+    assert!(prompt.contains("This is attempt 2") && prompt.contains("cut off by the provider"));
+}
+
+/// Checks the growing waits without a reported reset, and that a person is needed in the end.
+#[test]
+fn unknown_resets_back_off_and_halt() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", "", "[[attempt]]\nlimit = true"),
+    );
+    fixture.finish(&mut scheduler);
+    // The sixth limit in a row halts, after waits of 30, 60, 120, 120 and 120 minutes.
+    assert_eq!(fixture.clock.now(), time("2026-12-24T08:30:00Z"));
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 6));
+    assert!(scheduler.state().providers["claude"].halted.is_some());
+}
+
+/// Checks that a worker is ended as soon as it costs extra, and that this isn't its failure.
+#[test]
+fn paid_overage_ends_the_worker() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let never = fixture.path("alpha", "never");
+    let script = format!(
+        "[[attempt]]\noverage = true\nresets_at = '2026-12-24T02:00:00Z'\nwait_for = '{}'\n[[attempt]]",
+        never.display()
+    );
+    fixture.start(&mut scheduler, "night", &task("a", "claude", "", &script));
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(find(&scheduler, "night", "a").repairs, 0);
+    assert_eq!(fixture.clock.now(), time("2026-12-24T02:05:00Z"));
+}
+
+/// Checks that overage noticed only after a good result still pauses the provider.
+#[test]
+fn late_overage_pauses_the_provider() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let script = "[[attempt]]\noverage = true\nresets_at = '2026-12-24T02:00:00Z'";
+    fixture.start(&mut scheduler, "night", &task("a", "claude", "", script));
+    let id = scheduler.reserve().unwrap().remove(0);
+    scheduler.launch(&id).unwrap();
+    wait_for(|| host::exit_file(&fixture.home.attempt(&id)).exists());
+    let Some(Claim::Host(host)) = claim::read(&fixture.home.attempt(&id)).unwrap() else {
+        panic!()
+    };
+    wait_for(|| !process::is_alive(host));
+    scheduler.observe().unwrap();
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 1));
+    assert_eq!(
+        scheduler.state().providers["claude"].paused_until,
+        Some(time("2026-12-24T02:05:00Z"))
+    );
+}
+
+/// Checks that a service error waits while other work goes on, and that a lost sign-in halts.
+#[test]
+fn service_errors_wait_and_sign_in_halts() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task(
+        "a",
+        "claude",
+        "",
+        "[[attempt]]\nunavailable = true\n[[attempt]]",
+    ) + &task("b", "claude", "", "")
+        + &task(
+            "c",
+            "claude",
+            "depends_on = ['a']",
+            "[[attempt]]\nsigned_out = true\n[[attempt]]",
+        )
+        + &task("d", "codex", "", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    assert_eq!(fixture.clock.now(), time("2026-12-24T01:05:00Z"));
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Done, 1));
+    assert_eq!(progress(&scheduler, "night", "c"), (TaskStatus::Pending, 1));
+    assert_eq!(progress(&scheduler, "night", "d"), (TaskStatus::Done, 1));
+
+    // The halt survives a restart and ends only on request.
+    drop(scheduler);
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "c"), (TaskStatus::Pending, 1));
+    request(
+        &mut scheduler,
+        Request::ResumeProvider {
+            provider: "claude".to_owned(),
+        },
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "c"), (TaskStatus::Done, 2));
+}
+
+/// Checks that technical failures get one repair, then hold back everything that depends on them.
+#[test]
+fn one_repair_then_partial() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task(
+        "a",
+        "claude",
+        "",
+        "[[attempt]]\nstatus = 'partial'\nfailure = 'technical'",
+    ) + &task("b", "claude", "depends_on = ['a']", "")
+        + &task("c", "codex", "", "[[attempt]]\ncrash = 7\n[[attempt]]");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Partial, 2));
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Pending, 0));
+    assert_eq!(progress(&scheduler, "night", "c"), (TaskStatus::Done, 2));
+}
+
+/// Checks that open decisions aren't retried, and that requested retries have a limit.
+#[test]
+fn decisions_wait_for_a_person() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task(
+            "a",
+            "claude",
+            "",
+            "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'",
+        ),
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Blocked, 1));
+    let retry = Request::Retry {
+        run: "night".to_owned(),
+        task: "a".to_owned(),
+    };
+    for attempts in 2..=4 {
+        assert!(matches!(
+            request(&mut scheduler, retry.clone()),
+            Reply::Done { .. }
+        ));
+        fixture.finish(&mut scheduler);
+        assert_eq!(
+            progress(&scheduler, "night", "a"),
+            (TaskStatus::Blocked, attempts)
+        );
+    }
+    assert!(matches!(
+        request(&mut scheduler, retry),
+        Reply::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+}
+
+/// Runs one task that claims success and returns how its first attempt was judged.
+fn judge_claim(fields: &str, script: &str, broken: bool) -> Vec<String> {
+    let fixture = Fixture::new();
+    if broken {
+        fs::write(fixture.path("alpha", "code/broken"), "").unwrap();
+    }
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", fields, script),
+    );
+    fixture.finish(&mut scheduler);
+    // The repair repeats the same claim, so it has to fail as well.
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Partial, 2));
+    match &scheduler.state().attempts["night/a/1"].phase {
+        Phase::Finished { gaps, .. } => gaps.clone(),
+        other => panic!("unexpected phase {other:?}"),
+    }
+}
+
+/// Checks that claims without matching evidence are rejected, each for the right reason.
+#[test]
+fn claims_need_evidence() {
+    let write = "write = ['code']\nchecks = ['build']";
+    assert_eq!(
+        judge_claim(write, "", false),
+        ["The check 'build' was not run."]
+    );
+    let failed = "[[attempt]]\ncheck = ['build']";
+    assert_eq!(
+        judge_claim(write, failed, true),
+        ["The last check 'build' failed."]
+    );
+    let stale = "[[attempt]]\ncheck = ['build']\nedit_after = ['asset.bin']";
+    assert_eq!(
+        judge_claim(write, stale, false),
+        ["Files changed after the last check 'build'."]
+    );
+    let unmet = "[[attempt]]\nunmet = true";
+    assert_eq!(
+        judge_claim("criteria = ['works']", unmet, false),
+        ["The criterion 'works' is not met or has no evidence."]
+    );
+    let rogue = "[[attempt]]\nedit = ['rogue.txt']";
+    assert_eq!(
+        judge_claim("read = ['code']", rogue, false),
+        ["The read-only workspace 'code' changed during the task."]
+    );
+}
+
+/// Checks that a repair can't lean on the checks of the attempt before it.
+#[test]
+fn evidence_belongs_to_its_attempt() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let script = "[[attempt]]\ncheck = ['build']\nunmet = true\n[[attempt]]";
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task(
+            "a",
+            "claude",
+            "write = ['code']\nchecks = ['build']\ncriteria = ['works']",
+            script,
+        ),
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Partial, 2));
+    assert!(
+        find(&scheduler, "night", "a")
+            .outcome
+            .contains("was not run")
+    );
+}
+
+/// Checks that generated folders don't make evidence stale.
+#[test]
+fn ignored_folders_do_not_count() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("alpha", "code/Binaries")).unwrap();
+    let mut scheduler = fixture.open();
+    let script = "[[attempt]]\ncheck = ['build']\nedit_after = ['Binaries/game.dll']";
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task(
+            "a",
+            "claude",
+            "write = ['code']\nchecks = ['build']",
+            script,
+        ),
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that blocking review findings reopen the work once, and need a person the second time.
+#[test]
+fn reviews_reopen_once() {
+    let finding =
+        "findings = [{ severity = 'blocking', kind = 'technical', description = 'It leaks.' }]";
+    for (script, end) in [
+        (
+            format!("[[attempt]]\n{finding}\n[[attempt]]"),
+            TaskStatus::Done,
+        ),
+        (format!("[[attempt]]\n{finding}"), TaskStatus::Blocked),
+    ] {
+        let fixture = Fixture::new();
+        let mut scheduler = fixture.open();
+        let tasks = task("work", "claude", "write = ['code']", "")
+            + &task(
+                "review",
+                "codex",
+                "depends_on = ['work']\nreviews = 'work'\nread = ['code']",
+                &script,
+            )
+            + &task("ship", "claude", "depends_on = ['review']", "");
+        fixture.start(&mut scheduler, "night", &tasks);
+        fixture.finish(&mut scheduler);
+        assert_eq!(progress(&scheduler, "night", "work"), (TaskStatus::Done, 2));
+        assert_eq!(progress(&scheduler, "night", "review"), (end, 2));
+        let shipped = if end == TaskStatus::Done {
+            (TaskStatus::Done, 1)
+        } else {
+            (TaskStatus::Pending, 0)
+        };
+        assert_eq!(progress(&scheduler, "night", "ship"), shipped);
+        let prompt =
+            fs::read_to_string(host::prompt_file(&fixture.home.attempt("night/work/2"))).unwrap();
+        assert!(prompt.contains("It leaks."));
+    }
+}
+
+/// Checks a crash after the reservation was saved but before any process was started.
+#[test]
+fn crash_before_the_host_starts() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", "write = ['code']", ""),
+    );
+    assert_eq!(scheduler.reserve().unwrap(), ["night/a/1"]);
+    drop(scheduler);
+
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(
+        claim::read(&fixture.home.attempt("night/a/1")).unwrap(),
+        Some(Claim::Withdrawn)
+    );
+}
+
+/// Checks a crash right after the host was started, when nobody knows yet whether it runs.
+#[test]
+fn crash_before_the_host_claims() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", "write = ['code']", ""),
+    );
+    let id = scheduler.reserve().unwrap().remove(0);
+    scheduler.launch(&id).unwrap();
+    drop(scheduler);
+
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    // Either side may win the claim, but only one agent may ever have run.
+    assert_eq!(progress(&scheduler, "night", "a").0, TaskStatus::Done);
+    let ran = |id: &String| host::stream_file(&fixture.home.attempt(id)).exists();
+    assert_eq!(order(&scheduler).iter().filter(|id| ran(id)).count(), 1);
+}
+
+/// Checks that a host that shows up too late doesn't start an agent.
+#[test]
+fn late_host_backs_off() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", "write = ['code']", ""),
+    );
+    let id = scheduler.reserve().unwrap().remove(0);
+    let folder = fixture.home.attempt(&id);
+    claim::take(&folder, Claim::Withdrawn).unwrap();
+    scheduler.launch(&id).unwrap();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert!(!host::stream_file(&folder).exists());
+}
+
+/// Checks that a restart adopts a running worker, and also one that ended while nobody looked.
+#[test]
+fn restart_adopts_workers() {
+    for ends_unseen in [false, true] {
+        let fixture = Fixture::new();
+        let mut scheduler = fixture.open();
+        let gate = fixture.path("alpha", "gate");
+        let script = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+        fixture.start(
+            &mut scheduler,
+            "night",
+            &(task("a", "claude", "write = ['code']", &script)
+                + &task("b", "claude", "depends_on = ['a']", "")),
+        );
+        wait_for(|| {
+            scheduler.tick().unwrap();
+            matches!(
+                scheduler.state().attempts["night/a/1"].phase,
+                Phase::Running { .. }
+            )
+        });
+        drop(scheduler);
+        if ends_unseen {
+            fs::write(&gate, "").unwrap();
+            wait_for(|| host::exit_file(&fixture.home.attempt("night/a/1")).exists());
+        }
+        let mut scheduler = fixture.open();
+        scheduler.tick().unwrap();
+        fs::write(&gate, "").unwrap();
+        fixture.finish(&mut scheduler);
+        assert_eq!(order(&scheduler), ["night/a/1", "night/b/1"]);
+        assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Done, 1));
+    }
+}
+
+/// Checks that the time limit ends the agent together with its host.
+#[test]
+fn time_limit_ends_the_whole_worker() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let script = format!("[[attempt]]\nwait_for = '{}'\n[[attempt]]", gate.display());
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", "write = ['code']", &script),
+    );
+    let stream = host::stream_file(&fixture.home.attempt("night/a/1"));
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        stream.exists()
+    });
+    fixture.clock.advance_to(time("2026-12-24T04:30:00Z"));
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    // If the first agent were still alive, it would go on now and report a result.
+    fs::write(gate, "").unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(stream).unwrap(), "");
+}
+
+/// Checks that no work starts after the window, and that a restart doesn't extend it.
+#[test]
+fn window_closes_until_approved_again() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let limit = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T03:00:00Z'\n[[attempt]]";
+    let text = handoff(
+        "night",
+        "alpha",
+        &("window_hours = 1\n".to_owned() + &task("a", "claude", "", limit)),
+    );
+    submit(&mut scheduler, &text);
+    approve(&mut scheduler, "night");
+    fixture.settle(&mut scheduler);
+    fixture.clock.advance_to(time("2026-12-24T03:05:00Z"));
+    drop(scheduler);
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 1));
+    approve(&mut scheduler, "night");
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+}
+
+/// Checks that a paused run finishes its current work, and continues after a restart and a resume.
+#[test]
+fn pause_and_resume() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &(task("a", "claude", "", "") + &task("b", "claude", "", "")),
+    );
+    scheduler.tick().unwrap();
+    request(
+        &mut scheduler,
+        Request::Pause {
+            run: "night".to_owned(),
+        },
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 1));
+    drop(scheduler);
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Pending, 0));
+    request(
+        &mut scheduler,
+        Request::Resume {
+            run: "night".to_owned(),
+        },
+    );
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Done, 1));
+}
+
+/// Checks that only one scheduler can use a home folder.
+#[test]
+fn second_scheduler_is_refused() {
+    let fixture = Fixture::new();
+    let first = fixture.open();
+    let second = Scheduler::open(fixture.home.clone(), fixture.clock.clone(), "ettin".into());
+    assert!(matches!(second, Err(SchedulerError::AlreadyRunning)));
+    drop(first);
+    fixture.open();
+}
+
+/// Checks that an agent that can't be started is given up after three tries.
+#[test]
+fn missing_agent_blocks_the_task() {
+    let fixture = Fixture::new();
+    let settings = "[providers.claude]\nadapter = 'fake'\nprogram = 'C:\\missing\\agent.exe'\n";
+    fs::write(fixture.home.path().join("config.toml"), settings).unwrap();
+    let mut scheduler = fixture.open();
+    fixture.start(&mut scheduler, "night", &task("a", "claude", "", ""));
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Blocked, 3));
+}
+
+/// Checks that a bad handoff is refused with all its problems at once.
+#[test]
+fn bad_handoffs_are_refused() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task("a", "claude", "depends_on = ['b']\nwrite = ['secrets']", "")
+        + &task(
+            "b",
+            "gemini",
+            "depends_on = ['a', 'ghost']\nchecks = ['deploy']",
+            "",
+        )
+        + &task("A", "claude", "", "")
+        + &task("../up", "claude", "", "")
+        + &task("nul", "claude", "", "");
+    let reply = request(
+        &mut scheduler,
+        Request::Submit {
+            text: handoff("night", "alpha", &tasks),
+            by: "test".to_owned(),
+        },
+    );
+    let Reply::Error {
+        code: ErrorCode::Refused,
+        message,
+    } = reply
+    else {
+        panic!("unexpected reply {reply:?}")
+    };
+    for problem in [
+        "'../up' is not a valid ID",
+        "'nul' is a name that Windows reserves",
+        "task 'A' appears twice",
+        "unknown workspace 'secrets'",
+        "unknown provider 'gemini'",
+        "unknown task 'ghost'",
+        "unknown check 'deploy'",
+        "wait for each other: a, b",
+    ] {
+        assert!(
+            message.contains(problem),
+            "'{problem}' is missing in: {message}"
+        );
+    }
+    let outside = handoff("night", "../../alpha", &task("a", "claude", "", ""));
+    let reply = request(
+        &mut scheduler,
+        Request::Submit {
+            text: outside,
+            by: "test".to_owned(),
+        },
+    );
+    assert!(matches!(
+        reply,
+        Reply::Error {
+            code: ErrorCode::Refused,
+            ..
+        }
+    ));
+    assert!(scheduler.state().runs.is_empty());
+}
+
+/// Checks that the morning report tells the whole story without secrets.
+///
+/// Run it with `--nocapture` to read the report.
+#[test]
+fn morning_report() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let secret = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T03:00:00Z'\n[[attempt]]\nsummary = 'Told me@example.com about sk-ant-abcdefgh12345678.'\nfindings = [{ severity = 'minor', kind = 'technical', description = 'A typo is left.' }]";
+    let tasks = task(
+        "build",
+        "claude",
+        "write = ['code']\nchecks = ['build']",
+        "[[attempt]]\ncheck = ['build']",
+    ) + &task("study", "codex", "", secret)
+        + &task(
+            "choose",
+            "claude",
+            "",
+            "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\nsummary = 'Two licenses would work.'",
+        )
+        + &task("apply", "claude", "depends_on = ['choose']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    let Reply::Report { text } = request(
+        &mut scheduler,
+        Request::Report {
+            run: "night".to_owned(),
+        },
+    ) else {
+        panic!()
+    };
+    println!("{text}");
+    for part in [
+        "2 of 4 tasks done",
+        "Two licenses would work.",
+        "A typo is left.",
+        "waiting for 'choose', which is blocked",
+        "Told <email> about <secret>.",
+    ] {
+        assert!(text.contains(part), "'{part}' is missing in: {text}");
+    }
+    assert!(!text.contains("example.com") && !text.contains("sk-ant"));
+    assert!(fixture.home.report("night").exists());
+}

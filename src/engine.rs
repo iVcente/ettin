@@ -1,0 +1,668 @@
+//! The scheduling rules.
+//!
+//! Everything here is a function of the state and a time passed in. There is no input or output,
+//! so a test can play a whole night in an instant and always get the same answer.
+
+use crate::clock::{local, minutes};
+use crate::config::Limits;
+use crate::model::{
+    Access, Attempt, ClaimedStatus, Ending, FailureKind, Finding, Machine, Phase, ProcessIdentity,
+    Run, RunControl, Severity, State, StopReason, Task, TaskStatus, WorkerResult, Workspace,
+};
+use jiff::Timestamp;
+use std::fmt;
+
+/// The repairs a task gets without anyone asking.
+const AUTOMATIC_REPAIRS: u32 = 1;
+
+/// The attempts in a row that may fail to start before a person has to look.
+const LAUNCH_FAILURES: u32 = 3;
+
+/// Why a request can't be carried out.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineError {
+    /// There is no such run.
+    #[error("there is no run '{0}'")]
+    UnknownRun(String),
+    /// There is no such task.
+    #[error("run '{run}' has no task '{task}'")]
+    UnknownTask {
+        /// The run.
+        run: String,
+        /// The missing task.
+        task: String,
+    },
+    /// There is nothing known about the provider.
+    #[error("there is no provider '{0}' to resume")]
+    UnknownProvider(String),
+    /// The ID belongs to a different plan.
+    #[error("run '{0}' already exists with a different plan, submit the new plan under a new ID")]
+    DifferentPlan(String),
+    /// The approval was given for another plan.
+    #[error("the approval doesn't match the stored plan of run '{0}'")]
+    ApprovalMismatch(String),
+    /// Only tasks that ended without success can be retried.
+    #[error("task '{task}' is {status}, only partial or blocked tasks can be retried")]
+    NotRetryable {
+        /// The task.
+        task: String,
+        /// Where it stands.
+        status: TaskStatus,
+    },
+    /// The task was retried too often.
+    #[error("task '{0}' has used all its retries")]
+    RetriesUsed(String),
+}
+
+/// What keeps a pending task from starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wait {
+    /// Nobody approved the run yet.
+    Approval,
+    /// The run is paused.
+    Paused,
+    /// The time window of the run is over.
+    WindowClosed,
+    /// Another task has to be done first.
+    Dependency {
+        /// That task.
+        task: String,
+        /// Where it stands.
+        status: TaskStatus,
+    },
+    /// The previous attempt asked for a break.
+    Backoff(Timestamp),
+    /// A person has to look at the provider.
+    ProviderHalted {
+        /// The provider.
+        provider: String,
+        /// What happened.
+        reason: String,
+    },
+    /// The provider is at its usage limit.
+    ProviderPaused {
+        /// The provider.
+        provider: String,
+        /// When it can be tried again.
+        until: Timestamp,
+    },
+    /// The provider is running something else.
+    ProviderBusy {
+        /// The provider.
+        provider: String,
+        /// The attempt it runs.
+        holder: String,
+    },
+    /// Another attempt uses a workspace in a way that doesn't allow sharing.
+    Workspace {
+        /// The workspace.
+        name: String,
+        /// The attempt that holds it.
+        holder: String,
+    },
+    /// Another attempt needs the machine.
+    Machine {
+        /// The attempt that holds it.
+        holder: String,
+    },
+}
+
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Approval => write!(f, "waiting for approval"),
+            Self::Paused => write!(f, "the run is paused"),
+            Self::WindowClosed => {
+                write!(f, "the time window is over, a new approval opens it again")
+            }
+            Self::Dependency { task, status } => {
+                write!(f, "waiting for '{task}', which is {status}")
+            }
+            Self::Backoff(until) => write!(f, "trying again at {}", local(*until)),
+            Self::ProviderHalted { provider, reason } => {
+                write!(f, "{provider} needs attention: {reason}")
+            }
+            Self::ProviderPaused { provider, until } => {
+                write!(
+                    f,
+                    "{provider} is at its usage limit until {}",
+                    local(*until)
+                )
+            }
+            Self::ProviderBusy { provider, holder } => {
+                write!(f, "{provider} is busy with {holder}")
+            }
+            Self::Workspace { name, holder } => write!(f, "workspace '{name}' is held by {holder}"),
+            Self::Machine { holder } => write!(f, "the machine is held by {holder}"),
+        }
+    }
+}
+
+/// Adds a resolved `run` that waits for approval.
+///
+/// Returns false if the same plan was submitted before. The existing run is left as it is.
+///
+/// # Errors
+///
+/// Returns an error if the ID belongs to a different plan.
+pub fn submit(state: &mut State, run: Run) -> Result<bool, EngineError> {
+    // IDs become file names, and Windows ignores their case.
+    let existing = state
+        .runs
+        .values()
+        .find(|other| other.id.eq_ignore_ascii_case(&run.id));
+    match existing {
+        Some(other) if other.digest == run.digest => Ok(false),
+        Some(other) => Err(EngineError::DifferentPlan(other.id.clone())),
+        None => {
+            state.runs.insert(run.id.clone(), run);
+            Ok(true)
+        }
+    }
+}
+
+/// Records that a person approved the plan with `digest`. Approving again opens a new time window.
+///
+/// # Errors
+///
+/// Returns an error if the run doesn't exist or has a different plan.
+pub fn approve(
+    state: &mut State,
+    run: &str,
+    digest: &str,
+    now: Timestamp,
+) -> Result<(), EngineError> {
+    let run = run_mut(state, run)?;
+    if run.digest != digest {
+        return Err(EngineError::ApprovalMismatch(run.id.clone()));
+    }
+    run.approved_at = Some(now);
+    Ok(())
+}
+
+/// Pauses or continues a run. Current attempts always finish.
+///
+/// # Errors
+///
+/// Returns an error if the run doesn't exist.
+pub fn control(state: &mut State, run: &str, control: RunControl) -> Result<(), EngineError> {
+    run_mut(state, run)?.control = control;
+    Ok(())
+}
+
+/// Lets a task that ended without success try again, up to the limit per task.
+///
+/// # Errors
+///
+/// Returns an error if the task doesn't exist, isn't partial or blocked, or used all its retries.
+pub fn retry(state: &mut State, run: &str, task: &str, limits: &Limits) -> Result<(), EngineError> {
+    let task = task_mut(state, run, task)?;
+    if !matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked) {
+        return Err(EngineError::NotRetryable {
+            task: task.spec.id.clone(),
+            status: task.status,
+        });
+    }
+    if task.retries >= limits.retries {
+        return Err(EngineError::RetriesUsed(task.spec.id.clone()));
+    }
+    task.retries += 1;
+    task.launch_failures = 0;
+    task.status = TaskStatus::Pending;
+    task.resume_note = Some(format!(
+        "A retry was requested. The previous attempt ended like this: {}",
+        task.outcome
+    ));
+    task.outcome = "Retry requested.".to_owned();
+    Ok(())
+}
+
+/// Lets a halted or paused provider be used again.
+///
+/// # Errors
+///
+/// Returns an error if nothing is known about the provider.
+pub fn resume_provider(state: &mut State, provider: &str) -> Result<(), EngineError> {
+    match state.providers.get_mut(provider) {
+        Some(known) => {
+            *known = Default::default();
+            Ok(())
+        }
+        None => Err(EngineError::UnknownProvider(provider.to_owned())),
+    }
+}
+
+/// Returns what keeps `task` from starting at `now`, or `None` if it can start.
+///
+/// Only meaningful for pending tasks.
+pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> Option<Wait> {
+    if run.approved_at.is_none() {
+        return Some(Wait::Approval);
+    }
+    if run.control == RunControl::Paused {
+        return Some(Wait::Paused);
+    }
+    if run.deadline().is_some_and(|deadline| now >= deadline) {
+        return Some(Wait::WindowClosed);
+    }
+    for id in &task.spec.depends_on {
+        let status = run
+            .task(id)
+            .map_or(TaskStatus::Blocked, |other| other.status);
+        if status != TaskStatus::Done {
+            return Some(Wait::Dependency {
+                task: id.clone(),
+                status,
+            });
+        }
+    }
+    if let Some(until) = task.not_before
+        && until > now
+    {
+        return Some(Wait::Backoff(until));
+    }
+    let provider = task.spec.provider.clone();
+    if let Some(known) = state.providers.get(&provider) {
+        if let Some(reason) = known.halted.clone() {
+            return Some(Wait::ProviderHalted { provider, reason });
+        }
+        if let Some(until) = known.paused_until
+            && until > now
+        {
+            return Some(Wait::ProviderPaused { provider, until });
+        }
+    }
+    state
+        .open_attempts()
+        .find_map(|attempt| conflict(task, attempt))
+}
+
+/// Returns why `task` can't run next to `attempt`, if it can't.
+fn conflict(task: &Task, attempt: &Attempt) -> Option<Wait> {
+    let holder = attempt.id();
+    if attempt.provider == task.spec.provider {
+        return Some(Wait::ProviderBusy {
+            provider: attempt.provider.clone(),
+            holder,
+        });
+    }
+    for wanted in &task.spec.workspaces {
+        if attempt
+            .workspaces
+            .iter()
+            .any(|held| workspaces_clash(wanted, held))
+        {
+            return Some(Wait::Workspace {
+                name: wanted.name.clone(),
+                holder,
+            });
+        }
+    }
+    let alone = |machine| machine == Machine::Quiet;
+    let both_heavy = task.spec.machine == Machine::Heavy && attempt.machine == Machine::Heavy;
+    if both_heavy || alone(task.spec.machine) || alone(attempt.machine) {
+        return Some(Wait::Machine { holder });
+    }
+    None
+}
+
+/// Returns true if two tasks can't use these workspaces at the same time.
+///
+/// A folder inside another one counts as the same place.
+fn workspaces_clash(a: &Workspace, b: &Workspace) -> bool {
+    let shared = a.access == Access::Read && b.access == Access::Read;
+    !shared && (a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
+}
+
+/// Reserves an attempt for every task that can start at `now` and returns their IDs.
+///
+/// Runs that were approved earlier go first. Within a run, the order of the handoff decides.
+pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
+    let mut order: Vec<(Option<Timestamp>, String)> = state
+        .runs
+        .values()
+        .map(|run| (run.approved_at, run.id.clone()))
+        .collect();
+    order.sort();
+    let mut reserved = Vec::new();
+    for (_, run_id) in order {
+        for index in 0..state.runs[&run_id].tasks.len() {
+            let run = &state.runs[&run_id];
+            let task = &run.tasks[index];
+            if task.status != TaskStatus::Pending || waiting_reason(state, run, task, now).is_some()
+            {
+                continue;
+            }
+            let attempt = Attempt {
+                run: run_id.clone(),
+                task: task.spec.id.clone(),
+                number: task.attempts + 1,
+                provider: task.spec.provider.clone(),
+                workspaces: task.spec.workspaces.clone(),
+                machine: task.spec.machine,
+                reserved_at: now,
+                stop: None,
+                phase: Phase::Reserved,
+            };
+            let id = attempt.id();
+            if let Some(task) = state
+                .runs
+                .get_mut(&run_id)
+                .and_then(|run| run.tasks.get_mut(index))
+            {
+                task.attempts += 1;
+                task.status = TaskStatus::Active;
+                task.outcome = format!("Attempt {} is active.", task.attempts);
+            }
+            state.attempts.insert(id.clone(), attempt);
+            reserved.push(id);
+        }
+    }
+    reserved
+}
+
+/// Records that `host` owns the attempt with `id`.
+pub fn mark_running(state: &mut State, id: &str, host: ProcessIdentity) {
+    if let Some(attempt) = state.attempts.get_mut(id) {
+        attempt.phase = Phase::Running { host };
+    }
+}
+
+/// Records why the worker of the attempt with `id` is about to be ended.
+pub fn mark_stopping(state: &mut State, id: &str, reason: StopReason) {
+    if let Some(attempt) = state.attempts.get_mut(id) {
+        attempt.stop = Some(reason);
+    }
+}
+
+/// Returns the next time at which a waiting task could start on its own.
+pub fn next_wake(state: &State, now: Timestamp) -> Option<Timestamp> {
+    let tasks = state
+        .runs
+        .values()
+        .flat_map(|run| run.tasks.iter().map(move |task| (run, task)));
+    tasks
+        .filter(|(_, task)| task.status == TaskStatus::Pending)
+        .filter_map(|(run, task)| match waiting_reason(state, run, task, now)? {
+            Wait::Backoff(until) | Wait::ProviderPaused { until, .. } => Some(until),
+            _ => None,
+        })
+        .min()
+}
+
+/// Judges the attempt with `id`, frees its resources and decides what happens to its task.
+///
+/// `gaps` are the reasons why a reported result can't be believed. An attempt that was already
+/// judged is left alone.
+pub fn finish(
+    state: &mut State,
+    id: &str,
+    ending: Ending,
+    gaps: Vec<String>,
+    limits: &Limits,
+    now: Timestamp,
+) {
+    let Some(attempt) = state
+        .attempts
+        .get(id)
+        .filter(|attempt| attempt.is_open())
+        .cloned()
+    else {
+        return;
+    };
+    let result = match &ending {
+        Ending::Report(result) => Some((**result).clone()),
+        _ => None,
+    };
+    if result.is_some() {
+        state
+            .providers
+            .entry(attempt.provider.clone())
+            .or_default()
+            .quota_strikes = 0;
+    }
+    let provider_note = apply_to_provider(state, &attempt.provider, &ending, limits, now);
+    if let Some(task) = state
+        .runs
+        .get_mut(&attempt.run)
+        .and_then(|run| run.task_mut(&attempt.task))
+    {
+        apply_to_task(task, ending, &gaps, provider_note, limits, now);
+    }
+    if let Some(result) = &result {
+        settle_review(state, &attempt, result);
+    }
+    let verdict = state
+        .runs
+        .get(&attempt.run)
+        .and_then(|run| run.task(&attempt.task))
+        .map(|task| format!("{}: {}", task.status, task.outcome))
+        .unwrap_or_default();
+    if let Some(attempt) = state.attempts.get_mut(id) {
+        attempt.phase = Phase::Finished {
+            at: now,
+            verdict,
+            result,
+            gaps,
+        };
+    }
+}
+
+/// Pauses or halts the provider when `ending` calls for it, and says what was done.
+fn apply_to_provider(
+    state: &mut State,
+    name: &str,
+    ending: &Ending,
+    limits: &Limits,
+    now: Timestamp,
+) -> Option<String> {
+    match ending {
+        Ending::Quota { resets_at } => Some(pause_provider(state, name, *resets_at, limits, now)),
+        Ending::SignedOut { detail } => {
+            let provider = state.providers.entry(name.to_owned()).or_default();
+            provider.halted = Some(format!("sign-in failed, {detail}"));
+            Some(format!("{name} is signed out and needs attention."))
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the provider called `name` from starting work until its usage limit resets.
+///
+/// Too many limits in a row halt it until a person looks. Returns a sentence that says what was done.
+pub fn pause_provider(
+    state: &mut State,
+    name: &str,
+    resets_at: Option<Timestamp>,
+    limits: &Limits,
+    now: Timestamp,
+) -> String {
+    let provider = state.providers.entry(name.to_owned()).or_default();
+    let until = match resets_at {
+        Some(reset) if reset > now => reset + minutes(limits.quota_margin_minutes),
+        _ => now + minutes(step(&limits.quota_backoff_minutes, provider.quota_strikes)),
+    };
+    provider.quota_strikes += 1;
+    provider.paused_until = Some(until);
+    if provider.quota_strikes >= limits.quota_strikes {
+        provider.halted = Some(format!("{} usage limits in a row", provider.quota_strikes));
+        return format!("{name} reached its usage limit too often and needs attention.");
+    }
+    format!(
+        "{name} reached its usage limit and waits until {}.",
+        local(until)
+    )
+}
+
+/// Returns the entry of `steps` for the given number of earlier waits. The last one repeats.
+fn step(steps: &[u32], earlier: u32) -> u32 {
+    let index = usize::try_from(earlier).unwrap_or(usize::MAX);
+    steps.get(index).or(steps.last()).copied().unwrap_or(60)
+}
+
+/// Moves `task` to its next status after an attempt ended.
+fn apply_to_task(
+    task: &mut Task,
+    ending: Ending,
+    gaps: &[String],
+    provider_note: Option<String>,
+    limits: &Limits,
+    now: Timestamp,
+) {
+    if !matches!(ending, Ending::Transient { .. }) {
+        task.transient_failures = 0;
+    }
+    if !matches!(ending, Ending::NeverStarted { .. }) {
+        task.launch_failures = 0;
+    }
+    task.not_before = None;
+    match ending {
+        Ending::Report(result) if gaps.is_empty() && result.status == ClaimedStatus::Done => {
+            task.status = TaskStatus::Done;
+            task.resume_note = None;
+            task.outcome = result.summary;
+        }
+        Ending::Report(result) => {
+            let reason = if gaps.is_empty() {
+                result.summary.clone()
+            } else {
+                format!("The result was not accepted. {}", gaps.join(" "))
+            };
+            let stuck = result.status == ClaimedStatus::Blocked;
+            let end = if stuck {
+                TaskStatus::Blocked
+            } else {
+                TaskStatus::Partial
+            };
+            let repairable = matches!(result.failure, FailureKind::None | FailureKind::Technical);
+            repair_or_end(task, &reason, repairable, end);
+        }
+        Ending::Crash { detail } => repair_or_end(task, &detail, true, TaskStatus::Partial),
+        Ending::Quota { .. } | Ending::SignedOut { .. } => {
+            task.status = TaskStatus::Pending;
+            task.resume_note = Some(
+                "The previous session was cut off by the provider in the middle of the work."
+                    .to_owned(),
+            );
+            task.outcome = provider_note.unwrap_or_default();
+        }
+        Ending::Transient { detail } => {
+            let earlier = usize::try_from(task.transient_failures).unwrap_or(usize::MAX);
+            match limits.transient_backoff_minutes.get(earlier) {
+                Some(wait) => {
+                    let until = now + minutes(*wait);
+                    task.transient_failures += 1;
+                    task.status = TaskStatus::Pending;
+                    task.not_before = Some(until);
+                    task.resume_note =
+                        Some("The previous session ended on a temporary service error.".to_owned());
+                    task.outcome = format!(
+                        "Temporary service error, trying again at {}. {detail}",
+                        local(until)
+                    );
+                }
+                None => {
+                    task.transient_failures = 0;
+                    repair_or_end(task, &detail, true, TaskStatus::Partial);
+                }
+            }
+        }
+        Ending::NeverStarted { detail } => {
+            task.launch_failures += 1;
+            if task.launch_failures >= LAUNCH_FAILURES {
+                task.status = TaskStatus::Blocked;
+                task.outcome = format!(
+                    "The agent could not be started {LAUNCH_FAILURES} times in a row. {detail}"
+                );
+            } else {
+                task.status = TaskStatus::Pending;
+                task.outcome = format!("The agent was not started. {detail}");
+            }
+        }
+    }
+}
+
+/// Gives `task` its automatic repair if `repairable` and unused, and ends it as `end` otherwise.
+fn repair_or_end(task: &mut Task, reason: &str, repairable: bool, end: TaskStatus) {
+    if repairable && task.repairs < AUTOMATIC_REPAIRS {
+        task.repairs += 1;
+        task.status = TaskStatus::Pending;
+        task.resume_note = Some(format!("This is the only automatic repair. {reason}"));
+        task.outcome = format!("One repair follows. {reason}");
+    } else {
+        task.status = end;
+        task.outcome = reason.to_owned();
+    }
+}
+
+/// Acts on the blocking findings of an accepted review.
+///
+/// Technical problems reopen the reviewed task once. Anything else needs a person.
+fn settle_review(state: &mut State, attempt: &Attempt, result: &WorkerResult) {
+    let Some(run) = state.runs.get_mut(&attempt.run) else {
+        return;
+    };
+    let Some(review) = run.task(&attempt.task) else {
+        return;
+    };
+    let Some(target_id) = review.spec.reviews.clone() else {
+        return;
+    };
+    let is_blocking = |finding: &&Finding| finding.severity == Severity::Blocking;
+    let blocking: Vec<&Finding> = result.findings.iter().filter(is_blocking).collect();
+    if review.status != TaskStatus::Done || blocking.is_empty() {
+        return;
+    }
+    let first_cycle = review.review_cycles == 0;
+    let list = blocking
+        .iter()
+        .map(|finding| finding.description.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let technical = blocking
+        .iter()
+        .all(|finding| finding.kind == FailureKind::Technical);
+    let reopened = run.task_mut(&target_id).is_some_and(|target| {
+        if !technical || !first_cycle || target.repairs >= AUTOMATIC_REPAIRS {
+            return false;
+        }
+        target.repairs += 1;
+        target.status = TaskStatus::Pending;
+        target.resume_note = Some(format!(
+            "A review found blocking problems. Fix only these: {list}"
+        ));
+        target.outcome = "Reopened once by a review.".to_owned();
+        true
+    });
+    if let Some(review) = run.task_mut(&attempt.task) {
+        if reopened {
+            review.review_cycles += 1;
+            review.status = TaskStatus::Pending;
+            review.resume_note = Some(format!(
+                "This is the second review. Check these earlier findings first: {list}"
+            ));
+            review.outcome = format!("Found blocking problems and reopened '{target_id}'.");
+        } else {
+            review.status = TaskStatus::Blocked;
+            review.outcome = format!("Blocking findings need a decision: {list}");
+        }
+    }
+}
+
+/// Returns the run called `id` for editing.
+fn run_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Run, EngineError> {
+    state
+        .runs
+        .get_mut(id)
+        .ok_or_else(|| EngineError::UnknownRun(id.to_owned()))
+}
+
+/// Returns a task for editing.
+fn task_mut<'a>(state: &'a mut State, run: &str, task: &str) -> Result<&'a mut Task, EngineError> {
+    run_mut(state, run)?
+        .task_mut(task)
+        .ok_or_else(|| EngineError::UnknownTask {
+            run: run.to_owned(),
+            task: task.to_owned(),
+        })
+}

@@ -1,0 +1,26 @@
+//! Ettin coordinates coding agents across local projects.
+//!
+//! One scheduler process owns every decision. The command line, and later the dashboard, are clients
+//! that send it requests, so work continues when they close.
+//!
+//! - [`handoff`] reads what a controller submits and checks it.
+//! - [`engine`] holds the scheduling rules. It does no input or output and never reads a clock.
+//! - [`scheduler`] applies the engine to the real world: storage, processes and files.
+//! - [`host`] is the small process that owns one attempt of one task.
+//! - [`ipc`] carries requests from clients to the scheduler.
+
+pub mod adapter;
+pub mod claim;
+pub mod clock;
+pub mod config;
+pub mod engine;
+pub mod evidence;
+pub mod files;
+pub mod handoff;
+pub mod host;
+pub mod ipc;
+pub mod model;
+pub mod process;
+pub mod report;
+pub mod scheduler;
+pub mod store;

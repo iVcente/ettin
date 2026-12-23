@@ -1,0 +1,374 @@
+//! Views of the state for people and controllers, and the prompt for agents.
+
+use crate::clock::local;
+use crate::engine;
+use crate::ipc::{ErrorCode, Reply, Request};
+use crate::model::{
+    Attempt, FailureKind, Phase, Run, RunControl, Severity, State, Task, TaskStatus, WorkerResult,
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write;
+
+/// A run as clients see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunView {
+    /// The ID.
+    pub id: String,
+    /// The project.
+    pub project: String,
+    /// The description.
+    pub title: String,
+    /// The digest of the plan.
+    pub digest: String,
+    /// Who submitted it.
+    pub submitted_by: String,
+    /// When it was approved.
+    pub approved_at: Option<Timestamp>,
+    /// Whether new attempts may start.
+    pub control: RunControl,
+    /// The tasks.
+    pub tasks: Vec<TaskView>,
+}
+
+/// A task as clients see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskView {
+    /// The ID.
+    pub id: String,
+    /// The provider.
+    pub provider: String,
+    /// Where it stands.
+    pub status: TaskStatus,
+    /// Why a pending task isn't running.
+    pub waiting: Option<String>,
+    /// The number of attempts.
+    pub attempts: u32,
+    /// The latest news.
+    pub outcome: String,
+}
+
+/// Returns the view of `run` at `now`.
+pub fn view(state: &State, run: &Run, now: Timestamp) -> RunView {
+    let task_view = |task: &Task| TaskView {
+        id: task.spec.id.clone(),
+        provider: task.spec.provider.clone(),
+        status: task.status,
+        waiting: (task.status == TaskStatus::Pending)
+            .then(|| engine::waiting_reason(state, run, task, now))
+            .flatten()
+            .map(|wait| wait.to_string()),
+        attempts: task.attempts,
+        outcome: task.outcome.clone(),
+    };
+    RunView {
+        id: run.id.clone(),
+        project: run.project.clone(),
+        title: run.title.clone(),
+        digest: run.digest.clone(),
+        submitted_by: run.submitted_by.clone(),
+        approved_at: run.approved_at,
+        control: run.control,
+        tasks: run.tasks.iter().map(task_view).collect(),
+    }
+}
+
+/// Answers requests that only read. Returns `None` for all others.
+///
+/// It needs nothing but the state, so clients can use it while no scheduler is running.
+pub fn answer(state: &State, request: &Request, now: Timestamp) -> Option<Reply> {
+    let missing = |what: &str, id: &str| {
+        Reply::error(ErrorCode::NotFound, format!("there is no {what} '{id}'"))
+    };
+    Some(match request {
+        Request::List => Reply::Runs {
+            runs: state
+                .runs
+                .values()
+                .map(|run| view(state, run, now))
+                .collect(),
+        },
+        Request::Show { run } => match state.runs.get(run) {
+            Some(run) => Reply::Run {
+                run: view(state, run, now),
+            },
+            None => missing("run", run),
+        },
+        Request::Report { run } => match state.runs.get(run) {
+            Some(run) => Reply::Report {
+                text: render(state, run, now),
+            },
+            None => missing("run", run),
+        },
+        Request::Attempt { id } => match state.attempts.get(id) {
+            Some(attempt) => Reply::Attempt {
+                attempt: Box::new(attempt.clone()),
+            },
+            None => missing("attempt", id),
+        },
+        _ => return None,
+    })
+}
+
+/// Returns one sentence for every task or provider that differs between two states.
+pub fn changes(before: &State, after: &State) -> Vec<String> {
+    let mut lines = Vec::new();
+    for run in after.runs.values() {
+        let old = before.runs.get(&run.id);
+        match old {
+            None => lines.push(format!(
+                "Run {} was submitted by {}.",
+                run.id, run.submitted_by
+            )),
+            Some(old) if old.approved_at != run.approved_at => {
+                lines.push(format!("Run {} was approved.", run.id))
+            }
+            Some(old) if old.control != run.control => {
+                let word = if run.control == RunControl::Paused {
+                    "paused"
+                } else {
+                    "resumed"
+                };
+                lines.push(format!("Run {} was {word}.", run.id));
+            }
+            Some(_) => {}
+        }
+        for task in &run.tasks {
+            let same = |old: &Task| (old.status, &old.outcome) == (task.status, &task.outcome);
+            if old
+                .and_then(|old| old.task(&task.spec.id))
+                .is_some_and(|old| !same(old))
+            {
+                lines.push(format!(
+                    "{}/{} is {}. {}",
+                    run.id, task.spec.id, task.status, task.outcome
+                ));
+            }
+        }
+    }
+    for (name, provider) in &after.providers {
+        if provider.halted.is_some()
+            && before
+                .providers
+                .get(name)
+                .and_then(|old| old.halted.as_ref())
+                .is_none()
+        {
+            lines.push(format!("Provider {name} was halted."));
+        }
+    }
+    lines
+}
+
+/// Returns the finished attempts of `run` with their results, in the order they ended.
+fn finished<'a>(
+    state: &'a State,
+    run: &Run,
+) -> Vec<(&'a Attempt, Timestamp, Option<&'a WorkerResult>, &'a str)> {
+    let own = state
+        .attempts
+        .values()
+        .filter(|attempt| attempt.run == run.id);
+    let mut list: Vec<_> = own
+        .filter_map(|attempt| match &attempt.phase {
+            Phase::Finished {
+                at,
+                verdict,
+                result,
+                ..
+            } => Some((attempt, *at, result.as_ref(), verdict.as_str())),
+            _ => None,
+        })
+        .collect();
+    list.sort_by_key(|(attempt, at, ..)| (*at, attempt.number));
+    list
+}
+
+/// Returns the last reported result of the task called `id`.
+fn latest_result<'a>(state: &'a State, run: &Run, id: &str) -> Option<&'a WorkerResult> {
+    let results = finished(state, run)
+        .into_iter()
+        .filter(|(attempt, ..)| attempt.task == id);
+    results.filter_map(|(_, _, result, _)| result).next_back()
+}
+
+/// Returns `text` in a form that fits into a Markdown table cell.
+fn cell(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "/")
+}
+
+/// Returns the morning report of `run` as Markdown.
+pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
+    let view = view(state, run, now);
+    let count = |status| {
+        run.tasks
+            .iter()
+            .filter(|task| task.status == status)
+            .count()
+    };
+    let mut text = format!("# {}\n\n", run.title);
+    let mut line = |content: String| {
+        // Writing to a String can't fail.
+        let _ = writeln!(text, "{content}");
+    };
+    line(format!(
+        "Run `{}` of project `{}`, as of {}.\n",
+        run.id,
+        run.project,
+        local(now)
+    ));
+    line(format!(
+        "**{} of {} tasks done**, {} active, {} pending, {} need attention.\n",
+        count(TaskStatus::Done),
+        run.tasks.len(),
+        count(TaskStatus::Active),
+        count(TaskStatus::Pending),
+        count(TaskStatus::Partial) + count(TaskStatus::Blocked),
+    ));
+    match (run.approved_at, run.deadline()) {
+        (None, _) => line("Not approved yet, so nothing has started.\n".to_owned()),
+        (Some(at), None) => line(format!("Approved {}.\n", local(at))),
+        (Some(at), Some(end)) => line(format!(
+            "Approved {}, new work may start until {}.\n",
+            local(at),
+            local(end)
+        )),
+    }
+    line("| Task | Provider | Status | Attempts | Latest |\n|---|---|---|---|---|".to_owned());
+    for task in &view.tasks {
+        let news = match &task.waiting {
+            Some(waiting) => format!("{} Now: {waiting}.", task.outcome),
+            None => task.outcome.clone(),
+        };
+        line(format!(
+            "| {} | {} | {} | {} | {} |",
+            task.id,
+            task.provider,
+            task.status,
+            task.attempts,
+            cell(&news)
+        ));
+    }
+    let mut findings = Vec::new();
+    let mut decisions = Vec::new();
+    for task in &run.tasks {
+        let Some(result) = latest_result(state, run, &task.spec.id) else {
+            continue;
+        };
+        for finding in &result.findings {
+            let weight = if finding.severity == Severity::Blocking {
+                "blocking"
+            } else {
+                "minor"
+            };
+            let decide = if finding.kind == FailureKind::Decision {
+                ", needs a decision"
+            } else {
+                ""
+            };
+            findings.push(format!(
+                "- {} ({weight}{decide}): {}",
+                task.spec.id, finding.description
+            ));
+        }
+        decisions.extend(
+            result
+                .decisions_needed
+                .iter()
+                .map(|decision| format!("- {}: {decision}", task.spec.id)),
+        );
+    }
+    let providers = state.providers.iter().filter_map(|(name, provider)| {
+        match (&provider.halted, provider.paused_until) {
+            (Some(reason), _) => Some(format!("- {name} needs attention: {reason}")),
+            (None, Some(until)) if until > now => Some(format!(
+                "- {name} waits for its usage limit until {}",
+                local(until)
+            )),
+            _ => None,
+        }
+    });
+    let history = finished(state, run)
+        .into_iter()
+        .map(|(attempt, at, _, verdict)| {
+            format!("- {} `{}` {}", local(at), attempt.id(), cell(verdict))
+        });
+    let sections = [
+        ("Decisions needed", decisions),
+        ("Open findings", findings),
+        ("Providers", providers.collect()),
+        ("History", history.collect()),
+    ];
+    for (title, lines) in sections {
+        if !lines.is_empty() {
+            line(format!("\n## {title}\n\n{}", lines.join("\n")));
+        }
+    }
+    text
+}
+
+/// Returns the instructions for a fresh agent that works on `task`.
+///
+/// It only contains the brief, what the task depends on and what the previous attempt left behind.
+pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
+    let spec = &task.spec;
+    let mut parts = vec![format!("# Task {}\n\n{}", spec.id, spec.brief)];
+    let list = |items: Vec<String>| {
+        items
+            .iter()
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut section = |title: &str, body: String| {
+        if !body.is_empty() {
+            parts.push(format!("# {title}\n\n{body}"));
+        }
+    };
+    let workspace = |workspace: &crate::model::Workspace| {
+        let access = if workspace.access == crate::model::Access::Read {
+            "read only"
+        } else {
+            "may be edited"
+        };
+        format!(
+            "{}: {} ({access})",
+            workspace.name,
+            workspace.path.display()
+        )
+    };
+    section(
+        "Workspaces",
+        list(spec.workspaces.iter().map(workspace).collect()),
+    );
+    section("Acceptance criteria", list(spec.criteria.clone()));
+    if !spec.checks.is_empty() {
+        let commands = spec
+            .checks
+            .keys()
+            .map(|name| format!("`& $env:ETTIN_PROGRAM check {name}`"))
+            .collect();
+        let rule = "Each of these has to pass after your last edit. Earlier passes don't count.";
+        section("Checks", format!("{rule}\n\n{}", list(commands)));
+    }
+    for id in &spec.depends_on {
+        if let Some(result) = latest_result(state, run, id) {
+            let facts = list(result.carry_forward.clone());
+            section(
+                &format!("Earlier task {id}"),
+                format!("{}\n\n{facts}", result.summary).trim().to_owned(),
+            );
+        }
+    }
+    if let Some(note) = &task.resume_note {
+        let rule = "Look at the actual files before you continue, and keep finished work.";
+        section(
+            &format!("This is attempt {}", task.attempts),
+            format!("{note}\n\n{rule}"),
+        );
+    }
+    parts.join("\n\n") + "\n"
+}
