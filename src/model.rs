@@ -286,6 +286,10 @@ pub struct State {
     pub attempts: BTreeMap<String, Attempt>,
     /// The providers by name.
     pub providers: BTreeMap<String, ProviderState>,
+    /// The program outside of Ettin that keeps heavy work from starting, for people.
+    ///
+    /// It is only looked up while heavy work could start.
+    pub outside_program: Option<String>,
 }
 
 impl State {

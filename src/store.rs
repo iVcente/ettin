@@ -1,7 +1,8 @@
 //! The database that survives restarts.
 //!
-//! Each run, attempt and provider is one row with a JSON body. The scheduler is the only writer and
-//! saves every change as one transaction, so a crash never leaves half of a decision behind.
+//! Each run, attempt and provider is one row with a JSON body, and so is the note about the machine.
+//! The scheduler is the only writer and saves every change as one transaction, so a crash never leaves
+//! half of a decision behind.
 
 use crate::model::State;
 use jiff::Timestamp;
@@ -13,7 +14,14 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The version of the table layout.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// The row of the table `machine` that holds [`State::outside_program`].
+const OUTSIDE_PROGRAM: &str = "outside-program";
+
+/// The statement that creates the table `machine`, which version 1 didn't have.
+const CREATE_MACHINE: &str =
+    "CREATE TABLE machine (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
 
 /// A problem with the database.
 #[derive(Debug, thiserror::Error)]
@@ -45,16 +53,21 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // The launch reservation has to be on the disk before a process starts.
         connection.pragma_update(None, "synchronous", "FULL")?;
-        if version(&connection)? == 0 {
-            connection.execute_batch(&format!(
+        match version(&connection)? {
+            0 => connection.execute_batch(&format!(
                 "BEGIN;
                 CREATE TABLE runs (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
                 CREATE TABLE attempts (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
                 CREATE TABLE providers (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
                 CREATE TABLE events (number INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL) STRICT;
+                {CREATE_MACHINE}
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
-            ))?;
+            ))?,
+            1 => connection.execute_batch(&format!(
+                "BEGIN; {CREATE_MACHINE} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?,
+            _ => {}
         }
         Self::checked(connection)
     }
@@ -84,10 +97,12 @@ impl Store {
     ///
     /// Returns an error if a row can't be read.
     pub fn load(&self) -> Result<State, StoreError> {
+        let mut machine: BTreeMap<String, Option<String>> = self.load_table("machine")?;
         Ok(State {
             runs: self.load_table("runs")?,
             attempts: self.load_table("attempts")?,
             providers: self.load_table("providers")?,
+            outside_program: machine.remove(OUTSIDE_PROGRAM).flatten(),
         })
     }
 
@@ -138,6 +153,10 @@ impl Store {
             &before.providers,
             &after.providers,
         )?;
+        let machine = |state: &State| {
+            BTreeMap::from([(OUTSIDE_PROGRAM.to_owned(), state.outside_program.clone())])
+        };
+        save_table(&transaction, "machine", &machine(before), &machine(after))?;
         for event in events {
             transaction.execute(
                 "INSERT INTO events (at, text) VALUES (?1, ?2)",
@@ -183,4 +202,39 @@ fn save_table<T: Serialize + PartialEq>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that a database of version 1 keeps its records and can hold the new note.
+    #[test]
+    fn older_databases_are_upgraded() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ettin.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            r#"CREATE TABLE runs (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+            CREATE TABLE attempts (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+            CREATE TABLE providers (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+            CREATE TABLE events (number INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL) STRICT;
+            INSERT INTO providers VALUES ('claude', '{"quota_strikes": 2}');
+            PRAGMA user_version = 1;"#,
+        )
+        .unwrap();
+        drop(old);
+
+        let mut store = Store::open(&path).unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(before.providers["claude"].quota_strikes, 2);
+        assert_eq!(before.outside_program, None);
+        let after = State {
+            outside_program: Some("an editor".to_owned()),
+            ..before.clone()
+        };
+        store.save(&before, &after, &[], Timestamp::now()).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().load().unwrap(), after);
+    }
 }

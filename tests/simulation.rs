@@ -9,12 +9,14 @@ use common::{
     Fixture, approve, find, handoff, order, progress, request, submit, task, time, wait_for,
 };
 use ettin::claim::{self, Claim};
+use ettin::engine::{self, Wait};
 use ettin::host;
 use ettin::ipc::{ErrorCode, Reply, Request};
 use ettin::model::{Machine, Phase, TaskStatus};
 use ettin::process;
 use ettin::scheduler::{Scheduler, SchedulerError};
 use std::fs;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -180,6 +182,91 @@ fn heavy_work_takes_turns() {
         progress(&scheduler, "two", "b").0 == TaskStatus::Done
     });
     assert_eq!(progress(&scheduler, "one", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that heavy work waits for a program that someone has open, and light work doesn't.
+#[test]
+fn heavy_work_waits_for_open_programs() {
+    let fixture = Fixture::new();
+    let editor = fixture.copy_agent(&format!("ettin-editor-{}.exe", std::process::id()));
+    let config = fixture.home.path().join("config.toml");
+    // The case differs on purpose.
+    let machine = format!(
+        "\n[machine]\nheavy_programs = ['Ettin-Editor-{}.EXE']\n",
+        std::process::id()
+    );
+    fs::write(&config, fs::read_to_string(&config).unwrap() + &machine).unwrap();
+    let stop = editor.with_extension("stop");
+    let mut open = Command::new(&editor)
+        .arg("linger")
+        .arg(&stop)
+        .spawn()
+        .unwrap();
+
+    let mut scheduler = fixture.open();
+    let tasks = task("build", "claude", "machine = 'heavy'", "")
+        + &task("measure", "claude", "machine = 'quiet'", "")
+        + &task("read", "codex", "read = ['code']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "read"), (TaskStatus::Done, 1));
+    // The reason has to survive in the database, because clients read it there.
+    drop(scheduler);
+    let mut scheduler = fixture.open();
+    let state = scheduler.state();
+    for id in ["build", "measure"] {
+        let task = find(&scheduler, "night", id);
+        let reason = engine::waiting_reason(state, &state.runs["night"], task, fixture.clock.now());
+        let program = format!(
+            "ettin-editor-{}.exe (process {})",
+            std::process::id(),
+            open.id()
+        );
+        assert_eq!(reason, Some(Wait::OutsideProgram(program)));
+        assert_eq!(task.attempts, 0);
+    }
+
+    fs::write(&stop, "").unwrap();
+    open.wait().unwrap();
+    fixture.finish(&mut scheduler);
+    for id in ["build", "measure"] {
+        assert_eq!(progress(&scheduler, "night", id), (TaskStatus::Done, 1));
+    }
+    assert_eq!(scheduler.state().outside_program, None);
+}
+
+/// Checks that a shared service that leaves the job on purpose outlives the attempt.
+#[test]
+fn shared_services_survive() {
+    let fixture = Fixture::new();
+    let names = [format!("ettin-service-{}.exe", std::process::id())];
+    let service = fixture.copy_agent(&names[0]);
+    let project = fixture.home.path().join("projects/alpha.toml");
+    let check = format!(
+        "\n[checks.serve]\nprogram = '{}'\nargs = ['start-service', '{}']\nworkspace = 'code'\n",
+        env!("CARGO_BIN_EXE_ettin-fake-agent"),
+        service.display()
+    );
+    fs::write(&project, fs::read_to_string(&project).unwrap() + &check).unwrap();
+    let mut scheduler = fixture.open();
+    let fields = "read = ['code']\nchecks = ['serve']";
+    let script = "[[attempt]]\ncheck = ['serve']";
+    fixture.start(
+        &mut scheduler,
+        "night",
+        &task("a", "claude", fields, script),
+    );
+    fixture.finish(&mut scheduler);
+    let survived = process::find_program(&names).unwrap().is_some();
+    fs::write(service.with_extension("stop"), "").unwrap();
+    wait_for(|| process::find_program(&names).unwrap().is_none());
+    assert_eq!(
+        progress(&scheduler, "night", "a"),
+        (TaskStatus::Done, 1),
+        "{}",
+        find(&scheduler, "night", "a").outcome
+    );
+    assert!(survived);
 }
 
 /// Checks that a reader waits for a writer, but not for another reader.

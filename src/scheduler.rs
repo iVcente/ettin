@@ -162,11 +162,30 @@ impl Scheduler {
     pub fn tick(&mut self) -> Result<(), StoreError> {
         self.observe()?;
         if !self.draining {
+            self.look_outside()?;
             for id in self.reserve()? {
                 self.launch(&id)?;
             }
         }
         Ok(())
+    }
+
+    /// Finds out whether a program outside of Ettin needs the machine.
+    fn look_outside(&mut self) -> Result<(), StoreError> {
+        let names = &self.settings.machine.heavy_programs;
+        let program = if names.is_empty() || !engine::needs_free_machine(&self.state) {
+            None
+        } else {
+            match process::find_program(names) {
+                Ok(found) => found.map(|(name, pid)| format!("{name} (process {pid})")),
+                Err(error) => {
+                    // Doubt keeps heavy work back, because two heavy jobs at once can ruin both.
+                    tracing::warn!(%error, "Could not list the running programs.");
+                    Some("a program that can't be identified".to_owned())
+                }
+            }
+        };
+        self.commit(|state| state.outside_program = program)
     }
 
     /// Compares every open attempt with its files and its process.

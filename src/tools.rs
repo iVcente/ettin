@@ -1,8 +1,8 @@
 //! The tool server that agents call to run the checks of their task.
 //!
 //! It speaks the Model Context Protocol on its standard streams, which every supported agent
-//! understands. The agent starts it, but it runs outside the restrictions of the agent. So an agent can
-//! ask for evidence without being able to write any.
+//! understands. It only passes requests on to the host of the attempt, which runs the checks. So an
+//! agent can ask for evidence without being able to write any.
 
 use crate::evidence;
 use crate::files;
@@ -71,9 +71,9 @@ fn describe(launch: &Launch) -> Value {
     })
 }
 
-/// Runs the check called `name` and returns what the agent should know about it.
+/// Has the check called `name` run and returns what the agent should know about it.
 fn run_check(folder: &Path, name: &str) -> Value {
-    let (text, failed) = match evidence::run_check(folder, name) {
+    let (text, failed) = match evidence::request_check(folder, name) {
         Ok((record, log)) => {
             let word = if record.success { "passed" } else { "failed" };
             let output = files::tail(&log, OUTPUT_LIMIT)

@@ -5,6 +5,7 @@
 use crate::adapter;
 use crate::claim::{self, Claim};
 use crate::config::AdapterKind;
+use crate::evidence;
 use crate::files;
 use crate::model::{CheckCommand, Ending, Workspace};
 use crate::process;
@@ -120,7 +121,7 @@ pub fn exit_file(folder: &Path) -> PathBuf {
 pub fn run(folder: &Path) -> io::Result<()> {
     let launch: Launch = files::read_json(&launch_file(folder))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the attempt has no launch file"))?;
-    process::contain_children()?;
+    process::contain_children(true)?;
     let own = Claim::Host(process::current()?);
     if claim::take(folder, own)? != own {
         return Ok(());
@@ -134,12 +135,19 @@ pub fn run(folder: &Path) -> io::Result<()> {
     files::write_json(&exit_file(folder), &exit)
 }
 
-/// Runs the agent until it ends or gets stuck.
+/// Runs the agent until it ends or gets stuck, and the checks that it asks for in the meantime.
 fn run_agent(folder: &Path, launch: &Launch) -> io::Result<Exit> {
     let (stream, errors) = (
         File::create(stream_file(folder))?,
         File::create(stderr_file(folder))?,
     );
+    let checks = folder.to_owned();
+    thread::spawn(move || {
+        // The agent hears nothing after a problem here, so it ends as stuck instead of unchecked.
+        if let Err(error) = evidence::serve_requests(&checks) {
+            tracing::warn!(%error, "Can't run checks any more.");
+        }
+    });
     let mut agent = adapter::command(&launch.program)
         .args(&launch.args)
         .current_dir(&launch.directory)

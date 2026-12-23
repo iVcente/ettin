@@ -1,5 +1,6 @@
 //! Checks that produce evidence, and the comparison of a claimed result with that evidence.
 
+use crate::claim::{self, Claim};
 use crate::files;
 use crate::host::{self, Launch};
 use crate::model::{Access, ClaimedStatus, TaskSpec, WorkerResult};
@@ -12,6 +13,11 @@ use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+/// How often both sides look for requests and answers.
+const REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The outcome of one check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +41,63 @@ fn checks_folder(folder: &Path) -> PathBuf {
     folder.join("checks")
 }
 
+/// The answer of the host to a request for a check.
+type Answer = Result<(CheckRecord, PathBuf), String>;
+
+/// Returns the folder where the tool server leaves requests for the host.
+fn requests_folder(folder: &Path) -> PathBuf {
+    folder.join("requests")
+}
+
+/// Asks the host of the attempt in `folder` to run the check called `name` and waits for the outcome.
+///
+/// Returns the same as [`run_check`]. The host runs it, because agents can lock the programs they
+/// start into a job that shared services like Unreal's cache server can't leave.
+///
+/// # Errors
+///
+/// Returns an error if the check couldn't run or the host is gone.
+pub fn request_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
+    let requests = requests_folder(folder);
+    let stamp = Timestamp::now().as_nanosecond();
+    let id = format!("{stamp:020}-{}", std::process::id());
+    let answer = requests.join(format!("{id}.answer"));
+    files::write_json(&requests.join(format!("{id}.request")), &name)?;
+    loop {
+        if let Some(answer) = files::read_json::<Answer>(&answer)? {
+            return answer.map_err(io::Error::other);
+        }
+        match claim::read(folder)? {
+            Some(Claim::Host(host)) if process::is_alive(host) => thread::sleep(REQUEST_INTERVAL),
+            _ => return Err(io::Error::other("the attempt is over")),
+        }
+    }
+}
+
+/// Runs the checks that are requested for the attempt in `folder`, one after the other, forever.
+///
+/// # Errors
+///
+/// Returns an error if a request can't be read or answered.
+pub fn serve_requests(folder: &Path) -> io::Result<()> {
+    let requests = requests_folder(folder);
+    fs::create_dir_all(&requests)?;
+    loop {
+        for entry in fs::read_dir(&requests)? {
+            let request = entry?.path();
+            let answer = request.with_extension("answer");
+            if request.extension().is_none_or(|kind| kind != "request") || answer.exists() {
+                continue;
+            }
+            if let Some(name) = files::read_json::<String>(&request)? {
+                let outcome: Answer = run_check(folder, &name).map_err(|error| error.to_string());
+                files::write_json(&answer, &outcome)?;
+            }
+        }
+        thread::sleep(REQUEST_INTERVAL);
+    }
+}
+
 /// Runs the check called `name` for the attempt in `folder` and records the outcome.
 ///
 /// Returns the record and the file with the output of the command.
@@ -44,7 +107,7 @@ fn checks_folder(folder: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Returns an error if the task has no such check, or it can't be run or recorded.
-pub fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
+fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
     let launch: Launch = files::read_json(&host::launch_file(folder))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the attempt has no launch file"))?;
     let unknown = || {

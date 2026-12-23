@@ -76,6 +76,13 @@ impl Fixture {
         self.folder.path().join(project).join(inner)
     }
 
+    /// Makes a copy of the simulated agent called `name`, so its processes can be told apart.
+    pub fn copy_agent(&self, name: &str) -> PathBuf {
+        let program = self.folder.path().join(name);
+        fs::copy(env!("CARGO_BIN_EXE_ettin-fake-agent"), &program).unwrap();
+        program
+    }
+
     /// Opens the scheduler, as a start or a restart would.
     pub fn open(&self) -> Scheduler {
         Scheduler::open(

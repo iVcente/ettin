@@ -105,6 +105,8 @@ pub enum Wait {
         /// The attempt that holds it.
         holder: String,
     },
+    /// Someone has a program open that needs the machine.
+    OutsideProgram(String),
 }
 
 impl fmt::Display for Wait {
@@ -134,6 +136,7 @@ impl fmt::Display for Wait {
             }
             Self::Workspace { name, holder } => write!(f, "workspace '{name}' is held by {holder}"),
             Self::Machine { holder } => write!(f, "the machine is held by {holder}"),
+            Self::OutsideProgram(program) => write!(f, "waiting until {program} is closed"),
         }
     }
 }
@@ -272,9 +275,29 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
             return Some(Wait::ProviderPaused { provider, until });
         }
     }
-    state
+    let conflict = state
         .open_attempts()
-        .find_map(|attempt| conflict(task, attempt))
+        .find_map(|attempt| conflict(task, attempt));
+    let outside = || {
+        let program = state.outside_program.clone()?;
+        (task.spec.machine != Machine::Light).then_some(Wait::OutsideProgram(program))
+    };
+    conflict.or_else(outside)
+}
+
+/// Returns true if it matters now whether a heavy program runs outside of Ettin.
+///
+/// While heavy work of Ettin runs, such a program is most likely its own.
+pub fn needs_free_machine(state: &State) -> bool {
+    let wants = |run: &Run| {
+        let mut tasks = run.tasks.iter();
+        run.approved_at.is_some()
+            && tasks.any(|task| {
+                task.status == TaskStatus::Pending && task.spec.machine != Machine::Light
+            })
+    };
+    let holds = |attempt: &Attempt| attempt.machine != Machine::Light;
+    state.runs.values().any(wants) && !state.open_attempts().any(holds)
 }
 
 /// Returns why `task` can't run next to `attempt`, if it can't.

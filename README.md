@@ -69,6 +69,9 @@ program = 'C:\Tools\codex.exe' # the executable itself, not the codex.cmd that n
 [limits]
 attempt_minutes = 210
 stall_minutes = 30           # no output and no processor use for this long ends an attempt
+
+[machine]
+heavy_programs = ["UnrealEditor.exe", "UnrealEditor-Cmd.exe"] # heavy and quiet tasks wait while one runs
 ```
 
 `projects/<id>.toml` lists what handoffs may use. A handoff can only name these things, never define them.
@@ -123,13 +126,14 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | `claim`, `host` | One small process owns each attempt and ends everything it started |
 | `evidence` | Compares claims with checks that ran on the final files |
 | `adapter` | What differs between providers |
-| `tools` | The tool server that lets an agent run the checks of its task |
+| `tools` | The tool server that lets an agent ask for the checks of its task |
 | `handoff`, `config` | What people and controllers write |
 | `ipc`, `report`, `main` | Clients |
 | `dashboard` | The window. It reads the database and sends requests like any other client |
 
 - **No duplicate writer.** The reservation is saved before a host starts. The host must create a claim file before it starts the agent, and the scheduler must create the same file before it gives up on a host. Only one can succeed.
 - **Locks can't go stale.** There is no lock table. An attempt that isn't finished holds its workspaces, its provider and its share of the machine.
+- **Your programs come first.** While a program from `heavy_programs` is open, heavy and quiet tasks wait and say which one it is.
 - **Evidence belongs to one attempt.** Each check records a fingerprint of the files it saw. If they changed afterwards, the check no longer counts. The fingerprint uses sizes and write times, not content.
 
 ## What agents can do
@@ -141,7 +145,7 @@ Submitting the same handoff twice finds the same run. A changed plan needs a new
 | Shell | None | Inside the sandbox, without network |
 | Checks | Through `run_check` | Through `run_check` |
 
-- **Checks run outside the agent.** Agents call the tool `run_check`, which only knows the commands of the approved plan. Agents can't write evidence themselves, and a workspace that contains Ettin's own folder is refused.
+- **Checks run outside the agent.** Agents call the tool `run_check`, which passes the request to Ettin and only knows the commands of the approved plan. Agents can't write evidence themselves, and a workspace that contains Ettin's own folder is refused.
 - **Only subscriptions pay.** Before each session Ettin asks the agent program about its account, without using a model. It refuses API keys and signed-out accounts, and removes variables that could switch the account.
 - **Claude Code** reports paid usage while it works. Ettin ends the session at the first such report, so one request may already have been charged if extra usage is on.
 - **Codex** never reports it and spends existing credits on its own after the plan limit. So Ettin refuses to start Codex while the account has any credits.
@@ -160,5 +164,6 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 
 - Checks run without a sandbox, and a build or a test runs code that the agent just wrote. Only a check that runs no project code avoids that.
 - Codex needs a Windows version with its `mxc` sandbox. The other kinds need an administrator or protect less.
-- Ending an attempt ends every process it started. Unreal's shared Zen server needs an exception.
-- Ettin doesn't see the locks of the PowerShell coordinator or an Unreal editor you opened. Don't run both coordinators at once.
+- Ending an attempt ends every process it started, except one that asks Windows to leave the job, like Unreal's shared Zen server. An agent with a shell could start such a process too. It stays inside the agent's sandbox.
+- Ettin looks for `heavy_programs` only before it starts a heavy or quiet task. If you open an editor while one runs, both compete for the machine.
+- Ettin doesn't see the locks of the PowerShell coordinator. Don't run both coordinators at once.

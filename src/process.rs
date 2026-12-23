@@ -9,13 +9,16 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WAIT_OBJECT_0,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
@@ -30,12 +33,12 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The process creation flag that takes a program out of the job of whoever starts it.
 pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-/// A process handle that closes itself.
+/// A handle that closes itself.
 struct Handle(HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: The handle came from OpenProcess() and nothing else closes it.
+        // SAFETY: Whoever made this value owned the handle, and nothing else closes it.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -111,6 +114,42 @@ pub fn program_of(pid: u32) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
+/// Returns the file name and ID of a running program whose file name is in `names`, if there is one.
+///
+/// Upper and lower case don't matter.
+///
+/// # Errors
+///
+/// Returns an error if Windows doesn't list the programs.
+pub fn find_program(names: &[String]) -> io::Result<Option<(String, u32)>> {
+    // SAFETY: The call takes plain values and returns an owned handle.
+    let snapshot = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).expect("the structure is small"),
+        ..Default::default()
+    };
+    // SAFETY: The snapshot is open, and `entry` is valid and knows its own size.
+    let mut next = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    loop {
+        match next {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let length = entry.szExeFile.iter().position(|unit| *unit == 0);
+        let name = &entry.szExeFile[..length.unwrap_or(entry.szExeFile.len())];
+        let name = String::from_utf16_lossy(name);
+        if names
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(&name))
+        {
+            return Ok(Some((name, entry.th32ProcessID)));
+        }
+        // SAFETY: Like above.
+        next = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+}
+
 /// Ends the process if it is still the same one.
 ///
 /// # Errors
@@ -128,12 +167,18 @@ pub fn terminate(identity: ProcessIdentity) -> io::Result<()> {
 ///
 /// When this process ends for any reason, Windows ends the others too. No orphan can keep writing.
 ///
+/// With `services_may_leave`, a program started with [`CREATE_BREAKAWAY_FROM_JOB`] lives on. Unreal
+/// starts the cache server that way that all its editors share.
+///
 /// # Errors
 ///
 /// Returns an error if Windows refuses the job.
-pub fn contain_children() -> io::Result<()> {
+pub fn contain_children(services_may_leave: bool) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if services_may_leave {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    }
     let size = u32::try_from(size_of_val(&limits)).expect("the structure is small");
     // SAFETY: The pointer and the size describe `limits`, which outlives the call. The job handle is
     // left open on purpose. Windows closes it when this process ends, which ends the job.

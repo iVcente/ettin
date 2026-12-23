@@ -3,17 +3,21 @@
 //! It follows a script inside its prompt instead of calling a model. The script is a TOML block
 //! between "```script" and "```", with one `[[attempt]]` per attempt. The last one repeats.
 //!
-//! Started with the arguments of a real agent, it answers in the format of that agent.
+//! Started with the arguments of a real agent, it answers in the format of that agent. Started with
+//! `linger <file>`, it only waits for that file, like a program that someone left open. Started with
+//! `start-service <copy>`, it starts a copy of itself that does so, the way Unreal starts its server.
 
 use ettin::adapter::FakeEvent;
 use ettin::files;
 use ettin::host::{self, ATTEMPT_VARIABLE, Launch, PROGRAM_VARIABLE};
 use ettin::model::{Acceptance, ClaimedStatus, FailureKind, Finding, WorkerResult};
+use ettin::process::{self, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -85,10 +89,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Some("app-server") => return serve_account(),
+        Some("linger") => {
+            let stop = std::env::args_os().nth(2).ok_or("no file to wait for")?;
+            wait_for(Path::new(&stop));
+            return Ok(());
+        }
+        Some("start-service") => {
+            let service = std::env::args_os().nth(2).ok_or("no service to start")?;
+            return Ok(start_service(Path::new(&service))?);
+        }
         Some("--print") => Dialect::Claude,
         Some("exec") => Dialect::Codex,
         _ => Dialect::Own,
     };
+    // Codex locks its tool servers in like this. Nothing may depend on leaving the job of an agent.
+    process::contain_children(false)?;
     let folder = PathBuf::from(std::env::var_os(ATTEMPT_VARIABLE).ok_or("not inside an attempt")?);
     let launch: Launch = files::read_json(&host::launch_file(&folder))?.ok_or("no launch file")?;
     let mut prompt = String::new();
@@ -177,12 +192,30 @@ fn act(step: &Step) -> Result<(), Box<dyn Error>> {
         })?;
     }
     if let Some(path) = &step.wait_for {
-        let started = Instant::now();
-        while !path.exists() && started.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_for(path);
     }
     Ok(())
+}
+
+/// Starts `service`, a copy of this program, so that it leaves the job it is started in.
+fn start_service(service: &Path) -> std::io::Result<()> {
+    Command::new(service)
+        .arg("linger")
+        .arg(service.with_extension("stop"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .map(drop)
+}
+
+/// Waits until `path` exists, but not forever, so a failed test leaves nothing running.
+fn wait_for(path: &Path) {
+    let started = Instant::now();
+    while !path.exists() && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Runs the check called `name` through the tool server, like a real agent.

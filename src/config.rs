@@ -31,8 +31,20 @@ pub enum ConfigError {
 pub struct Settings {
     /// The waiting times and limits.
     pub limits: Limits,
+    /// What the scheduler should know about the machine.
+    pub machine: MachineSettings,
     /// The providers that tasks can name.
     pub providers: BTreeMap<String, Provider>,
+}
+
+/// What the scheduler should know about the machine it shares with a person.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MachineSettings {
+    /// The file names of programs that need the machine as much as a heavy task, such as an editor.
+    ///
+    /// While one of them runs, no heavy or quiet task starts.
+    pub heavy_programs: Vec<String>,
 }
 
 /// The waiting times and limits of the scheduler.
