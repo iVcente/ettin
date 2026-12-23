@@ -1,12 +1,12 @@
 <#
- Build the programs, the package for updates and the installer. Nothing is uploaded.
- The results in dist are ettin-<version>-win-x64.zip, the name that updates look for, and ettin-<version>-setup.exe.
+ Build the programs and the installer, which updates use too. Nothing is uploaded.
+ The result is dist\ettin-<version>-setup.exe, the name that updates look for.
  It needs Inno Setup 6, for example from: winget install JRSoftware.InnoSetup
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Select-String -LiteralPath "$root\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$stage = Join-Path $root "dist\ettin-$version-win-x64"
+$stage = Join-Path $root 'target\installer'
 $release = Join-Path $root 'target\release'
 $compiler = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $compiler) { throw 'Inno Setup 6 is missing.' }
@@ -26,9 +26,8 @@ if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -F
 foreach ($file in "$release\ettin.exe", "$release\ettin-ui.exe", "$root\README.md", "$root\LICENSE") { Copy-Item -LiteralPath $file -Destination $stage }
 $said = & "$stage\ettin.exe" --version
 if ($said -ne "ettin $version") { throw "The program calls itself '$said' instead of 'ettin $version'." }
-Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
 & $compiler /Qp "/DVersion=$version" "/DSource=$stage" "/DOutput=$root\dist" "$PSScriptRoot\installer.iss"
 if ($LASTEXITCODE -ne 0) { throw 'The installer could not be compiled.' }
-foreach ($file in "$stage.zip", "$root\dist\ettin-$version-setup.exe") {
-	Write-Host "$file $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower())"
-}
+$installer = "$root\dist\ettin-$version-setup.exe"
+Write-Host "Wrote $installer"
+Write-Host "SHA-256 $((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower())"

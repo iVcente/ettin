@@ -14,7 +14,7 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 2. Choose your agents on the page that opens. ettin finds Claude Code and Codex by itself.
 3. Press "Add project" and choose a folder. To let agents prove their work, add checks to the project file, see [Files](#files).
 
-**Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the package against the checksum that GitHub publishes, replaces both programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
+**Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the installer against the checksum that GitHub publishes, replaces the programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
 
 **Uninstalling removes everything**: the programs, the settings, the projects set up in ettin and the history. Your real project folders stay as they are.
 
@@ -194,8 +194,8 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 ## Release
 
 1. Raise the version in `Cargo.toml` and commit it.
-2. Run `scripts/package.ps1`. It needs [Inno Setup](https://jrsoftware.org/isinfo.php) and builds the installer and the package for updates in `dist`.
-3. Create a GitHub release with the tag `v<version>` and attach both files under exactly these names.
+2. Run `scripts/package.ps1`. It needs [Inno Setup](https://jrsoftware.org/isinfo.php) and builds `dist\ettin-<version>-setup.exe`.
+3. Create a GitHub release with the tag `v<version>` and attach the installer under exactly that name. Updates use it too.
 
 ## Known gaps
 

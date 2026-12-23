@@ -17,7 +17,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,21 +52,11 @@ impl Setup {
 
         let release = fixture.path("alpha", "release");
         fs::create_dir_all(&release).unwrap();
-        for name in ["ettin.exe", "ettin-ui.exe"] {
-            fs::copy(env!("CARGO_BIN_EXE_ettin-fake-agent"), release.join(name)).unwrap();
-        }
-        let packed = Command::new("C:\\Windows\\System32\\tar.exe")
-            .args([
-                "-a",
-                "-cf",
-                "ettin-99.0.0-win-x64.zip",
-                "ettin.exe",
-                "ettin-ui.exe",
-            ])
-            .current_dir(&release)
-            .status()
-            .unwrap();
-        assert!(packed.success());
+        fs::copy(
+            env!("CARGO_BIN_EXE_ettin-fake-agent"),
+            release.join("ettin-99.0.0-setup.exe"),
+        )
+        .unwrap();
         let feed = Feed {
             latest: address(&release.join("latest.json")),
             packages: address(&release),
@@ -86,14 +75,14 @@ impl Setup {
 
     /// Returns the file with the new version.
     fn package(&self) -> PathBuf {
-        self.release.join("ettin-99.0.0-win-x64.zip")
+        self.release.join("ettin-99.0.0-setup.exe")
     }
 
     /// Describes the latest release the way GitHub does.
     fn publish(&self, tag: &str, digest: &str, folder: &Path) {
         let asset = json!({
-            "name": "ettin-99.0.0-win-x64.zip",
-            "browser_download_url": address(&folder.join("ettin-99.0.0-win-x64.zip")),
+            "name": "ettin-99.0.0-setup.exe",
+            "browser_download_url": address(&folder.join("ettin-99.0.0-setup.exe")),
             "digest": digest,
         });
         let latest = json!({"tag_name": tag, "assets": [asset]});

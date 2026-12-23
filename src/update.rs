@@ -1,7 +1,7 @@
 //! Finds, checks and installs new versions of the programs.
 //!
-//! Releases are packages on GitHub. Downloading and unpacking is left to `curl` and `tar`, which are
-//! part of Windows. Only programs in the folder `app` of the home folder are ever replaced, so a
+//! Releases are on GitHub and consist of the installer, which also hands out the programs without
+//! installing them. Downloading is left to `curl`, which is part of Windows. Only programs in the folder `app` of the home folder are ever replaced, so a
 //! version that was just compiled stays as it is.
 
 use crate::config::Home;
@@ -11,7 +11,6 @@ use crate::process;
 use crate::store::{Store, StoreError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
@@ -171,7 +170,7 @@ impl Installation {
         if version <= current {
             return Ok(None);
         }
-        let name = format!("ettin-{version}-win-x64.zip");
+        let name = format!("ettin-{version}-setup.exe");
         let unusable = |what: &str| UpdateError::Release(format!("{name} {what}"));
         let asset = release.assets.iter().find(|asset| asset.name == name);
         let asset = asset.ok_or_else(|| unusable("is missing"))?;
@@ -181,19 +180,22 @@ impl Installation {
         let digest = asset.digest.as_deref();
         let expected = digest.and_then(|digest| digest.strip_prefix("sha256:"));
         let expected = expected.ok_or_else(|| unusable("has no checksum"))?;
-        let archive = folder.join(&name);
-        fetch(&asset.browser_download_url, &archive)?;
-        let actual = files::hex(&Sha256::digest(fs::read(&archive)?));
+        let installer = folder.join(&name);
+        fetch(&asset.browser_download_url, &installer)?;
+        let actual = files::hex(&Sha256::digest(fs::read(&installer)?));
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(unusable("doesn't match its checksum"));
         }
         let programs = folder.join("programs");
         fs::create_dir_all(&programs)?;
-        let options = [OsStr::new("-xf"), archive.as_ref(), "-C".as_ref()];
-        run(system("tar.exe")
-            .args(options)
-            .arg(&programs)
-            .args(PROGRAMS))?;
+        // The installer never reports success here, since it installs nothing. The files count.
+        quiet(&installer)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES"])
+            .arg(format!("/UNPACK={}", programs.display()))
+            .status()?;
+        if !PROGRAMS.iter().all(|name| programs.join(name).is_file()) {
+            return Err(unusable("doesn't contain the programs"));
+        }
         let said = run(quiet(&programs.join(PROGRAMS[0])).arg("--version"))?;
         if said.trim() != format!("ettin {version}") {
             return Err(unusable("contains another version"));

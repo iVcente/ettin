@@ -107,6 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Some("--home") => return pretend_installed(),
+        Some("/VERYSILENT") => return pretend_installer(),
         Some("--print") => Dialect::Claude,
         Some("exec") => Dialect::Codex,
         _ => Dialect::Own,
@@ -160,6 +161,17 @@ fn pretend_installed() -> Result<(), Box<dyn Error>> {
         Some(_) => Err("the window is broken on purpose".into()),
         None => Ok(()),
     }
+}
+
+/// Behaves like the installer of a new version that an update asks for the programs.
+fn pretend_installer() -> Result<(), Box<dyn Error>> {
+    let mut arguments = std::env::args();
+    let folder = arguments.find_map(|text| text.strip_prefix("/UNPACK=").map(PathBuf::from));
+    let folder = folder.ok_or("no folder")?;
+    for name in ["ettin.exe", "ettin-ui.exe"] {
+        std::fs::copy(std::env::current_exe()?, folder.join(name))?;
+    }
+    Err("nothing was installed".into())
 }
 
 /// Answers questions about the simulated Codex account until the input closes.

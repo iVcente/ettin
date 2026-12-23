@@ -83,6 +83,29 @@ begin
     Result := Exec(Program_, '--home "' + ExtractFileDir(ExpandConstant('{app}')) + '" make-way', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
+{ Copies one program to Folder. }
+procedure Unpack(Name, Folder: String);
+begin
+  ExtractTemporaryFile(Name);
+  if not CopyFile(ExpandConstant('{tmp}\') + Name, AddBackslash(Folder) + Name, False) then
+    Log('Could not copy ' + Name + ' to ' + Folder + '.');
+end;
+
+{ Only hands out the programs if an update asks for them. The dashboard replaces them itself, }
+{ because it can bring the old version back. }
+function InitializeSetup(): Boolean;
+var
+  Folder: String;
+begin
+  Folder := ExpandConstant('{param:UNPACK}');
+  Result := Folder = '';
+  if not Result then
+  begin
+    Unpack('ettin.exe', Folder);
+    Unpack('ettin-ui.exe', Folder);
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
