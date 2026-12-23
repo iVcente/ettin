@@ -6,7 +6,7 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-The scheduler, the command line and the dashboard work, proven with simulated agents. The adapters for Claude Code and Codex are written and tested against sample output, but **have never run a real agent**.
+The scheduler, the command line and the dashboard work, proven with simulated agents. The adapters for Claude Code and Codex have each finished a small read-only task with the real agent. **Editing, reviews and usage limits are only proven with simulated agents.**
 
 ## Try it
 
@@ -158,6 +158,7 @@ Set `ETTIN_SCREENSHOTS` to an existing folder to keep pictures from the dashboar
 
 ## Known gaps
 
-- Not tried yet with real agents: whether the Codex sandbox works on this computer, and whether both agents accept the tool server.
+- Checks run without a sandbox, and a build or a test runs code that the agent just wrote. Only a check that runs no project code avoids that.
+- Codex needs a Windows version with its `mxc` sandbox. The other kinds need an administrator or protect less.
 - Ending an attempt ends every process it started. Unreal's shared Zen server needs an exception.
 - Ettin doesn't see the locks of the PowerShell coordinator or an Unreal editor you opened. Don't run both coordinators at once.

@@ -91,6 +91,41 @@ fn both_agents_finish_work() {
     }
 }
 
+/// Checks that agents find their files when the home folder was given relative to another folder.
+#[test]
+fn relative_home_works() {
+    let fixture = real_adapters();
+    let mut scheduler = fixture.open();
+    let fields = "write = ['code']\nchecks = ['build']";
+    let script = "[[attempt]]\ncheck = ['build']";
+    let tasks = task("a", "claude", fields, script) + &task("b", "codex", "", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    drop(scheduler);
+    let home = fixture.home.path();
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_ettin"))
+        .args(["--home", "home", "serve"])
+        .current_dir(home.parent().unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(|| {
+        let text = common::client(&fixture, &["show", "night"]).1;
+        !text.contains(" pending ") && !text.contains(" active ")
+    });
+    assert_eq!(common::client(&fixture, &["drain"]).0, 0);
+    assert!(server.wait().unwrap().success());
+    let report = common::client(&fixture, &["report", "night"]).1;
+    assert!(report.contains("2 of 2 tasks done"), "{report}");
+    // The simulated Codex doesn't read its schema, so the path is checked here.
+    let launch: Launch = files::read_json(&host::launch_file(&fixture.home.attempt("night/b/1")))
+        .unwrap()
+        .unwrap();
+    let flag = launch
+        .args
+        .iter()
+        .position(|text| text == "--output-schema");
+    assert!(PathBuf::from(&launch.args[flag.unwrap() + 1]).is_absolute());
+}
+
 /// Checks that an account with credits stops everything before the agent starts.
 #[test]
 fn credits_are_never_spent() {

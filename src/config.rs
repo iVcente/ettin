@@ -117,8 +117,11 @@ pub struct Home(PathBuf);
 
 impl Home {
     /// Uses `path` as the home folder.
+    ///
+    /// A relative path is resolved right away, because agents run in other folders.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        let path = path.into();
+        Self(std::path::absolute(&path).unwrap_or(path))
     }
 
     /// Returns the usual place, `Ettin` in the local application data of the user.

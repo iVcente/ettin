@@ -42,6 +42,9 @@ impl Adapter for Codex {
             sandbox,
             "--config",
             "approval_policy=\"never\"",
+            // The other kinds need an administrator or protect less. Without this one Codex fails.
+            "--config",
+            "windows.sandbox=\"mxc\"",
             "--web-search",
             "disabled",
             "--output-schema",
