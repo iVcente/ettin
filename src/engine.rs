@@ -7,7 +7,7 @@ use crate::clock::{local, minutes};
 use crate::config::Limits;
 use crate::model::{
     Access, Attempt, ClaimedStatus, Ending, FailureKind, Finding, Machine, ModelChoice, Phase,
-    ProcessIdentity, Run, RunControl, Severity, State, StopReason, Task, TaskStatus, WorkerResult,
+    ProcessIdentity, Run, RunControl, State, StopReason, Task, TaskSpec, TaskStatus, WorkerResult,
     Workspace,
 };
 use jiff::Timestamp;
@@ -57,6 +57,17 @@ pub enum EngineError {
     /// The task was retried too often.
     #[error("task '{0}' has used all its retries")]
     RetriesUsed(String),
+    /// Only a person can settle a task, and only one that ended without success.
+    #[error("task '{task}' is {status}, only partial or blocked tasks can be accepted")]
+    NotAcceptable {
+        /// The task.
+        task: String,
+        /// Where it stands.
+        status: TaskStatus,
+    },
+    /// Nothing can be done with a cancelled run.
+    #[error("run '{0}' was cancelled, submit the work under a new ID")]
+    Cancelled(String),
 }
 
 /// What keeps a pending task from starting.
@@ -66,6 +77,8 @@ pub enum Wait {
     Approval,
     /// The run is paused.
     Paused,
+    /// The run was cancelled.
+    Cancelled,
     /// Another run has to succeed first.
     Run {
         /// That run.
@@ -126,6 +139,7 @@ impl fmt::Display for Wait {
         match self {
             Self::Approval => write!(f, "waiting for approval"),
             Self::Paused => write!(f, "the run is paused"),
+            Self::Cancelled => write!(f, "the run was cancelled"),
             Self::Run { run, stage } => write!(f, "waiting for run '{run}', which {stage}"),
             Self::WindowClosed => {
                 write!(f, "the time window is over, a new approval opens it again")
@@ -207,7 +221,8 @@ pub fn set_automatic(state: &mut State, project: &str, automatic: bool) {
 ///
 /// # Errors
 ///
-/// Returns an error if the run doesn't exist, has a different plan or a choice can't be used.
+/// Returns an error if the run doesn't exist or was cancelled, has a different plan or a choice can't
+/// be used.
 pub fn approve(
     state: &mut State,
     run: &str,
@@ -215,7 +230,7 @@ pub fn approve(
     choices: &BTreeMap<String, ModelChoice>,
     now: Timestamp,
 ) -> Result<(), EngineError> {
-    let run = run_mut(state, run)?;
+    let run = open_run_mut(state, run)?;
     if run.digest != digest {
         return Err(EngineError::ApprovalMismatch(run.id.clone()));
     }
@@ -239,18 +254,60 @@ pub fn approve(
 ///
 /// # Errors
 ///
-/// Returns an error if the run doesn't exist.
+/// Returns an error if the run doesn't exist or was cancelled.
 pub fn control(state: &mut State, run: &str, control: RunControl) -> Result<(), EngineError> {
-    run_mut(state, run)?.control = control;
+    open_run_mut(state, run)?.control = control;
+    Ok(())
+}
+
+/// Ends a run for good. The scheduler ends its current attempts, and nothing of it starts again.
+///
+/// # Errors
+///
+/// Returns an error if the run doesn't exist.
+pub fn cancel(state: &mut State, run: &str) -> Result<(), EngineError> {
+    run_mut(state, run)?.control = RunControl::Cancelled;
+    Ok(())
+}
+
+/// Records that a person takes the work of a task as it is, so that everything after it can go on.
+///
+/// # Errors
+///
+/// Returns an error if the task doesn't exist or isn't partial or blocked, or its run was cancelled.
+pub fn accept(state: &mut State, run: &str, task: &str) -> Result<(), EngineError> {
+    open_run_mut(state, run)?;
+    let task = task_mut(state, run, task)?;
+    if !matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked) {
+        return Err(EngineError::NotAcceptable {
+            task: task.spec.id.clone(),
+            status: task.status,
+        });
+    }
+    task.status = TaskStatus::Done;
+    task.resume_note = None;
+    task.outcome = format!("Accepted by a person. Before that: {}", task.outcome);
     Ok(())
 }
 
 /// Lets a task that ended without success try again, up to the limit per task.
 ///
+/// The `answer` is passed on to the agent, which may have stopped to ask for a decision. A review
+/// that rejected the work sends it back first, together with the answer.
+///
 /// # Errors
 ///
-/// Returns an error if the task doesn't exist, isn't partial or blocked, or used all its retries.
-pub fn retry(state: &mut State, run: &str, task: &str, limits: &Limits) -> Result<(), EngineError> {
+/// Returns an error if the task doesn't exist, isn't partial or blocked, or used all its retries, or
+/// its run was cancelled.
+pub fn retry(
+    state: &mut State,
+    run: &str,
+    task: &str,
+    answer: Option<&str>,
+    limits: &Limits,
+) -> Result<(), EngineError> {
+    open_run_mut(state, run)?;
+    let rejection = last_rejection(state, run, task);
     let task = task_mut(state, run, task)?;
     if !matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked) {
         return Err(EngineError::NotRetryable {
@@ -264,11 +321,20 @@ pub fn retry(state: &mut State, run: &str, task: &str, limits: &Limits) -> Resul
     task.retries += 1;
     task.launch_failures = 0;
     task.status = TaskStatus::Pending;
+    let answer = answer.map(str::trim).filter(|answer| !answer.is_empty());
+    let answer = answer.map(|answer| format!("The owner decided: {answer}"));
+    task.directions.extend(answer.clone());
     task.resume_note = Some(format!(
         "A retry was requested. The previous attempt ended like this: {}",
         task.outcome
     ));
     task.outcome = "Retry requested.".to_owned();
+    if let (Some(list), Some(target)) = (rejection, task.spec.reviews.clone()) {
+        task.resume_note = Some(review_again(&list));
+        let target = task_mut(state, run, &target)?;
+        reopen(target, &list);
+        target.directions.extend(answer);
+    }
     Ok(())
 }
 
@@ -291,6 +357,9 @@ pub fn resume_provider(state: &mut State, provider: &str) -> Result<(), EngineEr
 ///
 /// Only meaningful for pending tasks.
 pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> Option<Wait> {
+    if run.control == RunControl::Cancelled {
+        return Some(Wait::Cancelled);
+    }
     if run.approved_at.is_none() {
         return Some(Wait::Approval);
     }
@@ -338,7 +407,7 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     }
     let conflict = state
         .open_attempts()
-        .find_map(|attempt| conflict(task, attempt));
+        .find_map(|attempt| conflict(state, task, attempt));
     let outside = || {
         let program = state.outside_program.clone()?;
         (task.spec.machine != Machine::Light).then_some(Wait::OutsideProgram(program))
@@ -349,7 +418,9 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
 /// Returns where a `run` stands that isn't done yet, as the end of a sentence.
 fn unfinished_stage(run: &Run) -> &'static str {
     let stuck = |task: &Task| matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked);
-    if run.approved_at.is_none() {
+    if run.control == RunControl::Cancelled {
+        "was cancelled"
+    } else if run.approved_at.is_none() {
         "waits for approval"
     } else if run.control == RunControl::Paused {
         "is paused"
@@ -381,6 +452,7 @@ pub fn needs_free_machine(state: &State) -> bool {
     let wants = |run: &Run| {
         let mut tasks = run.tasks.iter();
         run.approved_at.is_some()
+            && run.control != RunControl::Cancelled
             && tasks.any(|task| {
                 task.status == TaskStatus::Pending && task.spec.machine != Machine::Light
             })
@@ -390,7 +462,7 @@ pub fn needs_free_machine(state: &State) -> bool {
 }
 
 /// Returns why `task` can't run next to `attempt`, if it can't.
-fn conflict(task: &Task, attempt: &Attempt) -> Option<Wait> {
+fn conflict(state: &State, task: &Task, attempt: &Attempt) -> Option<Wait> {
     let holder = attempt.id();
     if attempt.provider == task.spec.provider {
         return Some(Wait::ProviderBusy {
@@ -398,12 +470,18 @@ fn conflict(task: &Task, attempt: &Attempt) -> Option<Wait> {
             holder,
         });
     }
+    let holder_task = state
+        .runs
+        .get(&attempt.run)
+        .and_then(|run| run.task(&attempt.task));
     for wanted in &task.spec.workspaces {
-        if attempt
-            .workspaces
-            .iter()
-            .any(|held| workspaces_clash(wanted, held))
-        {
+        let clash = |held: &Workspace| {
+            // The output of a check would look like a change to another reader.
+            let checked = runs_check_in(&task.spec, wanted)
+                || holder_task.is_some_and(|holder| runs_check_in(&holder.spec, held));
+            workspaces_clash(wanted, held, checked)
+        };
+        if attempt.workspaces.iter().any(clash) {
             return Some(Wait::Workspace {
                 name: wanted.name.clone(),
                 holder,
@@ -418,11 +496,19 @@ fn conflict(task: &Task, attempt: &Attempt) -> Option<Wait> {
     None
 }
 
+/// Returns true if `spec` has a check that runs in `workspace`.
+fn runs_check_in(spec: &TaskSpec, workspace: &Workspace) -> bool {
+    spec.checks
+        .values()
+        .any(|check| check.workspace == workspace.name)
+}
+
 /// Returns true if two tasks can't use these workspaces at the same time.
 ///
-/// A folder inside another one counts as the same place.
-fn workspaces_clash(a: &Workspace, b: &Workspace) -> bool {
-    let shared = a.access == Access::Read && b.access == Access::Read;
+/// A folder inside another one counts as the same place. Readers share it, unless it is `checked`,
+/// which means that one of them runs commands there.
+fn workspaces_clash(a: &Workspace, b: &Workspace, checked: bool) -> bool {
+    let shared = !checked && a.access == Access::Read && b.access == Access::Read;
     !shared && (a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
 }
 
@@ -634,7 +720,10 @@ fn apply_to_task(
     }
     task.not_before = None;
     match ending {
-        Ending::Report(result) if gaps.is_empty() && result.status == ClaimedStatus::Done => {
+        Ending::Report(result)
+            if gaps.is_empty()
+                && (result.status == ClaimedStatus::Done || result.is_rejection(&task.spec)) =>
+        {
             task.status = TaskStatus::Done;
             task.resume_note = None;
             task.outcome = result.summary;
@@ -696,6 +785,11 @@ fn apply_to_task(
                 task.outcome = format!("The agent was not started. {detail}");
             }
         }
+        Ending::Cancelled => {
+            task.status = TaskStatus::Partial;
+            task.outcome =
+                "Ended in the middle of the work, because the run was cancelled.".to_owned();
+        }
     }
 }
 
@@ -725,44 +819,75 @@ fn settle_review(state: &mut State, attempt: &Attempt, result: &WorkerResult) {
     let Some(target_id) = review.spec.reviews.clone() else {
         return;
     };
-    let is_blocking = |finding: &&Finding| finding.severity == Severity::Blocking;
-    let blocking: Vec<&Finding> = result.findings.iter().filter(is_blocking).collect();
+    let blocking = result.blocking_findings();
     if review.status != TaskStatus::Done || blocking.is_empty() {
         return;
     }
     let first_cycle = review.review_cycles == 0;
-    let list = blocking
-        .iter()
-        .map(|finding| finding.description.as_str())
-        .collect::<Vec<_>>()
-        .join(" / ");
+    let list = describe(&blocking);
     let technical = blocking
         .iter()
         .all(|finding| finding.kind == FailureKind::Technical);
     let reopened = run.task_mut(&target_id).is_some_and(|target| {
-        if !technical || !first_cycle || target.repairs >= AUTOMATIC_REPAIRS {
+        if !technical || !first_cycle {
             return false;
         }
-        target.repairs += 1;
-        target.status = TaskStatus::Pending;
-        target.resume_note = Some(format!(
-            "A review found blocking problems. Fix only these: {list}"
-        ));
-        target.outcome = "Reopened once by a review.".to_owned();
+        reopen(target, &list);
         true
     });
     if let Some(review) = run.task_mut(&attempt.task) {
         if reopened {
             review.review_cycles += 1;
             review.status = TaskStatus::Pending;
-            review.resume_note = Some(format!(
-                "This is the second review. Check these earlier findings first: {list}"
-            ));
+            review.resume_note = Some(review_again(&list));
             review.outcome = format!("Found blocking problems and reopened '{target_id}'.");
         } else {
             review.status = TaskStatus::Blocked;
             review.outcome = format!("Blocking findings need a decision: {list}");
         }
+    }
+}
+
+/// Returns the descriptions of `findings` in one line.
+fn describe(findings: &[&Finding]) -> String {
+    let descriptions: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding.description.as_str())
+        .collect();
+    descriptions.join(" / ")
+}
+
+/// Sends `task` back to work on the problems in `list`, which a review found.
+fn reopen(task: &mut Task, list: &str) {
+    task.status = TaskStatus::Pending;
+    task.resume_note = Some("A review sent the finished work back. Fix only that.".to_owned());
+    task.directions.push(format!(
+        "A review found this, and it has to be fixed: {list}"
+    ));
+    task.outcome = "Sent back by a review.".to_owned();
+}
+
+/// Returns the note for a reviewer that already found the problems in `list` once.
+fn review_again(list: &str) -> String {
+    format!("The work was sent back once. Check these earlier findings first: {list}")
+}
+
+/// Returns the blocking problems that made the last attempt of `task` in `run` reject other work.
+fn last_rejection(state: &State, run: &str, task: &str) -> Option<String> {
+    let spec = &state.runs.get(run)?.task(task)?.spec;
+    let attempts = state.attempts.values();
+    let last = attempts
+        .filter(|attempt| attempt.run == run && attempt.task == task)
+        .max_by_key(|attempt| attempt.number)?;
+    match &last.phase {
+        Phase::Finished {
+            result: Some(result),
+            gaps,
+            ..
+        } if gaps.is_empty() && result.is_rejection(spec) => {
+            Some(describe(&result.blocking_findings()))
+        }
+        _ => None,
     }
 }
 
@@ -772,6 +897,15 @@ fn run_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Run, EngineErro
         .runs
         .get_mut(id)
         .ok_or_else(|| EngineError::UnknownRun(id.to_owned()))
+}
+
+/// Returns the run called `id` for editing, unless it was cancelled.
+fn open_run_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Run, EngineError> {
+    let run = run_mut(state, id)?;
+    if run.control == RunControl::Cancelled {
+        return Err(EngineError::Cancelled(run.id.clone()));
+    }
+    Ok(run)
 }
 
 /// Returns a task for editing.

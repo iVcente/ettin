@@ -16,12 +16,12 @@ use crate::config::Home;
 use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
-use crate::report;
+use crate::report::{self, Stage};
 use crate::update::Version;
 use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
 use egui::{
-    Align, Button, Color32, Label, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Ui,
-    ViewportCommand,
+    Align, Button, Color32, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Sense, Stroke,
+    Ui, ViewportCommand, WidgetInfo,
 };
 use egui_extras::{Column, TableBuilder};
 use jiff::Timestamp;
@@ -102,6 +102,10 @@ pub struct Dashboard {
     watched: Option<Watched>,
     /// The page of the selected run.
     page: Page,
+    /// What a person writes to the agent of the selected task before a retry.
+    answer: String,
+    /// The run that is about to be cancelled, while the dialog asks about it.
+    cancelling: Option<String>,
     /// The approval dialog, while it is open.
     approving: Option<Approval>,
     /// Whether there are no settings yet.
@@ -149,6 +153,8 @@ impl Dashboard {
             attempt: None,
             watched: None,
             page: Page::Tasks,
+            answer: String::new(),
+            cancelling: None,
             approving: None,
             needs_setup: false,
             setup: SetupPage::default(),
@@ -294,6 +300,7 @@ impl Dashboard {
         self.run = id;
         self.task = None;
         self.attempt = None;
+        self.answer.clear();
         self.page = Page::Tasks;
     }
 
@@ -356,6 +363,7 @@ impl Dashboard {
             }
         });
         self.show_approval(ui.ctx());
+        self.show_cancelling(ui.ctx());
         self.show_project_dialog(ui.ctx());
         self.show_settings(ui.ctx());
         self.watch_selection();
@@ -542,7 +550,12 @@ impl Dashboard {
                         );
                     });
                 });
-                if response.response.interact(Sense::click()).clicked() {
+                let response = response.response.interact(Sense::click());
+                // Without a name nobody but a mouse could find the card.
+                response.widget_info(|| {
+                    WidgetInfo::selected(egui::Role::Button, true, selected, &run.title)
+                });
+                if response.clicked() {
                     self.select_run(Some(run.id.clone()));
                 }
             }
@@ -638,6 +651,9 @@ impl Dashboard {
         let online = self.connection == Connection::Running;
         let closed = run.deadline().is_some_and(|deadline| now >= deadline);
         let id = run.id.clone();
+        if matches!(report::stage(run), Stage::Done | Stage::Cancelled) {
+            return;
+        }
         ui.add_enabled_ui(online, |ui| {
             let approval = match (run.approved_at, closed) {
                 (None, _) => Some("Review and approve"),
@@ -652,12 +668,17 @@ impl Dashboard {
             if run.approved_at.is_some() {
                 let (text, request) = match run.control {
                     RunControl::Active => ("Pause", Request::Pause { run: id }),
-                    RunControl::Paused => ("Resume", Request::Resume { run: id }),
+                    RunControl::Paused | RunControl::Cancelled => {
+                        ("Resume", Request::Resume { run: id })
+                    }
                 };
                 let hint = "Pausing lets current work finish and starts nothing new in this run.";
                 if ui.button(text).on_hover_text(hint).clicked() {
                     self.command(Command::Send(request));
                 }
+            }
+            if ui.button("Cancel run").clicked() {
+                self.cancelling = Some(run.id.clone());
             }
         });
         if !online {
@@ -738,6 +759,43 @@ impl Dashboard {
             // Clicking the selected task again closes its details.
             self.task = if self.task == clicked { None } else { clicked };
             self.attempt = None;
+            self.answer.clear();
+        }
+    }
+
+    /// Asks once more before a run is cancelled, while that is open.
+    fn show_cancelling(&mut self, context: &egui::Context) {
+        let Some(id) = self.cancelling.clone() else {
+            return;
+        };
+        let mut decided = None;
+        let dialog = Modal::new(Id::unique("cancelling")).frame(theme::dialog());
+        let dialog = dialog.show(context, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Cancel this run?");
+            let text = format!(
+                "Agents that work on {id} are stopped right away and nothing of it starts again. Files \
+                that they already changed stay as they are."
+            );
+            ui.add(Label::new(weak(text)).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel it for good").clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Keep it").clicked() {
+                    decided = Some(false);
+                }
+            });
+        });
+        if dialog.should_close() {
+            decided = decided.or(Some(false));
+        }
+        if let Some(confirmed) = decided {
+            self.cancelling = None;
+            if confirmed {
+                self.command(Command::Send(Request::Cancel { run: id }));
+            }
         }
     }
 
@@ -781,19 +839,14 @@ fn primary(ui: &mut Ui, text: &str) -> egui::Response {
 
 /// Returns the color and the word for where `run` stands.
 fn run_stage(run: &Run) -> (Color32, &'static str) {
-    let any = |status| run.tasks.iter().any(|task| task.status == status);
-    if run.approved_at.is_none() {
-        (theme::WARNING, "Needs approval")
-    } else if run.control == RunControl::Paused {
-        (theme::WARNING, "Paused")
-    } else if any(TaskStatus::Active) {
-        (theme::ACCENT, "Working")
-    } else if any(TaskStatus::Partial) || any(TaskStatus::Blocked) {
-        (theme::ERROR, "Needs attention")
-    } else if any(TaskStatus::Pending) {
-        (theme::WEAK, "Waiting")
-    } else {
-        (theme::SUCCESS, "Finished")
+    match report::stage(run) {
+        Stage::Unapproved => (theme::WARNING, "Needs approval"),
+        Stage::Working => (theme::ACCENT, "Working"),
+        Stage::Waiting => (theme::WEAK, "Waiting"),
+        Stage::Paused => (theme::WARNING, "Paused"),
+        Stage::NeedsAttention => (theme::ERROR, "Needs attention"),
+        Stage::Done => (theme::SUCCESS, "Finished"),
+        Stage::Cancelled => (theme::WEAK, "Cancelled"),
     }
 }
 

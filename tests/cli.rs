@@ -122,7 +122,7 @@ fn clients_talk_to_the_scheduler() {
     assert_eq!(client(&fixture, &["drain"]).0, 0);
     assert!(server.0.wait().unwrap().success());
     // Reading still works, changing doesn't.
-    assert!(client(&fixture, &["list"]).1.contains("unapproved"));
+    assert!(client(&fixture, &["list"]).1.contains("needs approval"));
     assert_eq!(client(&fixture, &["pause", "night"]).0, 6);
 }
 

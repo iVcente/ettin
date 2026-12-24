@@ -9,7 +9,7 @@ use crate::model::{
 use crate::snapshot;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 /// A run as clients see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,8 +28,64 @@ pub struct RunView {
     pub approved_at: Option<Timestamp>,
     /// Whether new attempts may start.
     pub control: RunControl,
+    /// Where it stands as a whole.
+    pub stage: Stage,
     /// The tasks.
     pub tasks: Vec<TaskView>,
+}
+
+/// Where a run stands as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    /// Nobody approved it yet.
+    Unapproved,
+    /// An agent works on it.
+    Working,
+    /// Nothing works on it now, but it goes on by itself.
+    Waiting,
+    /// Nothing new starts until someone resumes it.
+    Paused,
+    /// A task ended without success, so someone has to look.
+    NeedsAttention,
+    /// Every task is done.
+    Done,
+    /// It was given up.
+    Cancelled,
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unapproved => "needs approval",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Paused => "paused",
+            Self::NeedsAttention => "needs attention",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
+/// Returns where `run` stands as a whole.
+pub fn stage(run: &Run) -> Stage {
+    let any = |status| run.tasks.iter().any(|task| task.status == status);
+    if run.is_done() {
+        Stage::Done
+    } else if run.control == RunControl::Cancelled {
+        Stage::Cancelled
+    } else if run.approved_at.is_none() {
+        Stage::Unapproved
+    } else if any(TaskStatus::Active) {
+        Stage::Working
+    } else if any(TaskStatus::Partial) || any(TaskStatus::Blocked) {
+        Stage::NeedsAttention
+    } else if run.control == RunControl::Paused {
+        Stage::Paused
+    } else {
+        Stage::Waiting
+    }
 }
 
 /// A task as clients see it.
@@ -70,6 +126,7 @@ pub fn view(state: &State, run: &Run, now: Timestamp) -> RunView {
         submitted_by: run.submitted_by.clone(),
         approved_at: run.approved_at,
         control: run.control,
+        stage: stage(run),
         tasks: run.tasks.iter().map(task_view).collect(),
     }
 }
@@ -132,10 +189,10 @@ pub fn changes(before: &State, after: &State) -> Vec<String> {
                 lines.push(format!("Run {} was approved.", run.id))
             }
             Some(old) if old.control != run.control => {
-                let word = if run.control == RunControl::Paused {
-                    "paused"
-                } else {
-                    "resumed"
+                let word = match run.control {
+                    RunControl::Paused => "paused",
+                    RunControl::Active => "resumed",
+                    RunControl::Cancelled => "cancelled",
                 };
                 lines.push(format!("Run {} was {word}.", run.id));
             }
@@ -241,6 +298,9 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
     }
     if run.automatic {
         line("Approved automatically, because the project is set up that way.\n".to_owned());
+    }
+    if run.control == RunControl::Cancelled {
+        line("Cancelled, so nothing of it starts again.\n".to_owned());
     }
     match (run.approved_at, run.deadline()) {
         (None, _) => line("Not approved yet, so nothing has started.\n".to_owned()),
@@ -369,7 +429,22 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
         "Workspaces",
         list(spec.workspaces.iter().map(workspace).collect()),
     );
+    if !task.directions.is_empty() {
+        let rule = "This was decided after the task was written. Where they differ, it counts more than \
+            the task, and later entries count more than earlier ones.";
+        let directions = list(task.directions.clone());
+        section("Decided since then", format!("{rule}\n\n{directions}"));
+    }
     section("Acceptance criteria", list(spec.criteria.clone()));
+    if let Some(reviewed) = &spec.reviews {
+        let rule = format!(
+            "This task reviews the work of the task `{reviewed}`. Don't fix anything yourself. Report \
+            every problem that has to be fixed as a finding with the severity `blocking`, and the work \
+            goes back with it. The status is about the review: `done` once you looked at everything, \
+            also when you reject the work."
+        );
+        section("Review", rule);
+    }
     if !spec.checks.is_empty() {
         let names = spec.checks.keys().map(|name| format!("`{name}`")).collect();
         let rule = "Run each of these with the tool `run_check` of the server `ettin`. Each has to pass \
@@ -422,8 +497,9 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
     }
     parts.push(
         "# Rules\n\nNobody can answer questions while you work. Stay within the workspaces above. If you \
-        need a decision or a permission, stop and report it. End with the structured result, and only \
-        claim what you saw."
+        need a decision or a permission, stop and report it. Finished work stays `done` when you had no \
+        tool to try it out, just say so in the summary. End with the structured result, and only claim \
+        what you saw."
             .to_owned(),
     );
     parts.join("\n\n") + "\n"

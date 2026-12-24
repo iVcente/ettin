@@ -6,7 +6,7 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code has fixed a one-line bug and Codex has reviewed the fix. **Edits by Codex, reviews that send work back and usage limits are only proven with simulated agents.**
+The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code and Codex have both fixed small bugs on throwaway projects, reviewed each other and sent work back. **Usage limits, long nights and big projects are only proven with simulated agents or not at all.**
 
 ## Install
 
@@ -39,7 +39,7 @@ A night without you looks like this:
 
 ## Dashboard
 
-`ettin-ui.exe` shows the runs, what each task is waiting for, its attempts, checks and output, and the morning report. It can start the scheduler, approve, pause, resume, retry and stop. Closing it changes nothing for the scheduler.
+`ettin-ui.exe` shows the runs, what each task is waiting for, its attempts, checks and output, and the morning report. It can start the scheduler, approve, pause, resume, cancel and stop. When a task ends without success, you can answer the agent and retry, or accept the work as it is. Closing it changes nothing for the scheduler.
 
 **Settings:**
 
@@ -68,7 +68,8 @@ ettin report <run>             # the morning report
 ettin attempt <run>/<task>/<n>
 ettin pause <run>              # current attempts finish, nothing new starts
 ettin resume <run>
-ettin retry <run> <task>
+ettin retry <run> <task>       # --answer "..." tells the agent what you decided
+ettin cancel <run>             # stop its agents and end it for good
 ettin resume-provider <name>   # after a sign-in problem or too many usage limits
 ettin drain                    # finish current attempts, then end the scheduler
 ```
@@ -167,7 +168,7 @@ id = "review"
 provider = "codex"
 brief = "Review the fix."
 depends_on = ["fix"]
-reviews = "fix"              # blocking technical findings reopen the task once
+reviews = "fix"              # blocking technical findings send the work back once
 read = ["code"]
 ```
 
@@ -198,7 +199,7 @@ Documents are copied when the handoff is submitted, so later edits don't change 
 - **No duplicate writer.** The reservation is saved before a host starts. The host must create a claim file before it starts the agent, and the scheduler must create the same file before it gives up on a host. Only one can succeed.
 - **Locks can't go stale.** There is no lock table. An attempt that isn't finished holds its workspaces, its provider and its share of the machine.
 - **Your programs come first.** While a program from `heavy_programs` is open, heavy and quiet tasks wait and say which one it is.
-- **Evidence belongs to one attempt.** Each check records a fingerprint of the files it saw. If they changed afterwards, the check no longer counts. The fingerprint uses sizes and write times, not content.
+- **Evidence belongs to one attempt.** Each check records a fingerprint of the files it saw. If the agent changed them afterwards, the check no longer counts. Files that checks write themselves are left out. The fingerprint uses sizes and write times, not content.
 
 ## What agents can do
 

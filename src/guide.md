@@ -59,6 +59,8 @@ Review the fix. Compare with before/code.diff in the workspace "documents".
 ```
 
 - **Brief**: nobody can answer questions while an agent works. Write down every decision, the scope, and what is out of scope.
+- **What agents can do**: Claude Code reads, searches, edits and creates files. It has no shell, so it can't delete, rename or run anything except the checks of its task. Give such work to Codex, which has a shell without network.
+- **Checks** may write files. What a check changes doesn't count as work, but anything the agent edits after a check makes that check run again.
 - **Machine**: `heavy` for builds, editors and tests, one at a time. `quiet` for measurements that need the computer alone. `light` for everything else.
 - **Documents** are copied when you submit. Later edits change nothing, so submit when they are final. Name them as `name` or `name/path/to/file`, with the names listed below. The agents find them in the workspace `documents` under the same path.
 - **Snapshot** needs a Git repository. Right before the run begins ettin saves `before/<workspace>.diff` with the uncommitted changes, `before/<workspace>-status.txt`, and new text files in `before/<workspace>-new`. Use it whenever a later task reviews the work.
@@ -80,6 +82,8 @@ Each project has the checkbox "Start runs automatically" on the left of the etti
 
 - Usage limits: ettin waits and goes on by itself. Do nothing.
 - `ettin show <run>` says what each task waits for. `ettin report <run>` lists findings and decisions.
-- A task that is partial or blocked needs a decision. Solve the cause, then `ettin retry <run> <task>`. Ask the user first, because it uses their subscription again.
+- A task that is partial or blocked needs a decision. Solve the cause, then `ettin retry <run> <task> --answer "<the decision>"`. The agent gets the answer. Ask the user first, because it uses their subscription again.
+- If the work is fine although ettin didn't accept it, the user can press "Accept as it is" in the window. You can't.
+- `ettin cancel <run>` stops its agents and ends it for good. Only do that when the user asks for it.
 - `ettin pause <run>` and `ettin resume <run>` hold a run back. Work that already started always finishes.
 - If the plan itself was wrong, submit a new handoff with a new `id`.

@@ -3,8 +3,8 @@
 use super::{Command, Dashboard, dot, duration, plan, theme, weak};
 use crate::clock::local;
 use crate::ipc::Request;
-use crate::model::{Attempt, Phase, Run, Severity, Task, TaskStatus, WorkerResult};
-use egui::{Grid, Label, RichText, ScrollArea, Ui};
+use crate::model::{Attempt, Phase, Run, RunControl, Severity, Task, TaskStatus, WorkerResult};
+use egui::{Grid, Label, RichText, ScrollArea, TextEdit, Ui};
 use jiff::Timestamp;
 
 impl Dashboard {
@@ -50,18 +50,37 @@ impl Dashboard {
         });
     }
 
-    /// Draws the retry button of a task that ended without success.
+    /// Draws what a person can do about a task that ended without success.
     fn show_retry(&mut self, ui: &mut Ui, run: &Run, task: &Task) {
-        let online = self.connection == super::Connection::Running;
-        if ui
-            .add_enabled(online, egui::Button::new("Retry this task"))
-            .clicked()
-        {
-            self.command(Command::Send(Request::Retry {
-                run: run.id.clone(),
-                task: task.spec.id.clone(),
-            }));
+        if run.control == RunControl::Cancelled {
+            return;
         }
+        let online = self.connection == super::Connection::Running;
+        let label = ui.label(weak("Your answer or instructions for the next try").small());
+        let field = TextEdit::multiline(&mut self.answer).desired_rows(2);
+        ui.add(field.desired_width(f32::INFINITY))
+            .labelled_by(label.id);
+        ui.horizontal(|ui| {
+            let (id, name) = (run.id.clone(), task.spec.id.clone());
+            let retry = ui.add_enabled(online, egui::Button::new("Retry this task"));
+            if retry.clicked() {
+                let answer = std::mem::take(&mut self.answer);
+                self.command(Command::Send(Request::Retry {
+                    run: id,
+                    task: name,
+                    answer: Some(answer).filter(|answer| !answer.trim().is_empty()),
+                }));
+                return;
+            }
+            let hint = "Counts the task as done, so that everything after it can go on.";
+            let accept = ui.add_enabled(online, egui::Button::new("Accept as it is"));
+            if accept.on_hover_text(hint).clicked() {
+                self.command(Command::Send(Request::Accept {
+                    run: id,
+                    task: name,
+                }));
+            }
+        });
     }
 
     /// Draws one attempt with its evidence and output.

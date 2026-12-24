@@ -13,7 +13,7 @@ use ettin::config::AdapterKind;
 use ettin::dashboard::{Dashboard, Programs, WindowCall};
 use ettin::desktop::Desktop;
 use ettin::ipc;
-use ettin::model::State;
+use ettin::model::{RunControl, State};
 use ettin::store::Store;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -252,6 +252,64 @@ fn problems_are_visible() {
     click(&mut window, "Report");
     wait_for_text(&mut window, "3 of 4 tasks done");
     picture(&mut window, "report");
+    click(&mut window, "Stop after current work");
+    server.join().unwrap();
+}
+
+/// Checks that a person can answer an agent, take work as it is and cancel a run.
+#[test]
+fn people_can_decide() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let blocked =
+        "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\nsummary = 'MIT or GPL?'\n";
+    let tasks = task("choose", "claude", "", &format!("{blocked}[[attempt]]"))
+        + &task("draw", "codex", "", blocked)
+        + &task("ship", "claude", "depends_on = ['draw']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.finish(&mut scheduler);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Scheduler is running");
+    click(&mut window, "choose");
+    wait_for_text(&mut window, "Your answer or instructions");
+    let label = "Your answer or instructions for the next try";
+    let role = Role::MultilineTextInput;
+    window.get_by_role_and_label(role, label).focus();
+    window.run_steps(2);
+    window
+        .get_by_role_and_label(role, label)
+        .type_text("Take MIT.");
+    window.run_steps(3);
+    picture(&mut window, "answer");
+    click(&mut window, "Retry this task");
+    wait_for_text(&mut window, "1 of 3 done");
+    let night = &saved(&fixture).runs["night"];
+    let directions = &night.task("choose").unwrap().directions;
+    assert_eq!(directions, &["The owner decided: Take MIT."]);
+
+    click(&mut window, "draw");
+    click(&mut window, "Accept as it is");
+    wait_for_text(&mut window, "3 of 3 done");
+
+    let gate = fixture.path("alpha", "gate");
+    let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let file = fixture.path("alpha", "handoff.toml");
+    let text = handoff("long", "alpha", &task("wait", "claude", "", &slow));
+    fs::write(&file, text).unwrap();
+    client(&fixture, &["submit", file.to_str().unwrap()]);
+    click(&mut window, "long");
+    click(&mut window, "Review and approve");
+    click(&mut window, "Approve and start");
+    wait_for_text(&mut window, "working on long/wait/1");
+    click(&mut window, "Cancel run");
+    click(&mut window, "Keep it");
+    assert_eq!(saved(&fixture).runs["long"].control, RunControl::Active);
+    click(&mut window, "Cancel run");
+    click(&mut window, "Cancel it for good");
+    wait_for_text(&mut window, "because the run was cancelled");
+    picture(&mut window, "cancelled");
     click(&mut window, "Stop after current work");
     server.join().unwrap();
 }

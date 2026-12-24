@@ -180,6 +180,9 @@ pub struct Task {
     pub not_before: Option<Timestamp>,
     /// What the next attempt should know about the previous one.
     pub resume_note: Option<String>,
+    /// What a person or a review decided after the brief was written. Every later attempt gets it.
+    #[serde(default)]
+    pub directions: Vec<String>,
     /// One sentence about the latest change, for people.
     pub outcome: String,
 }
@@ -192,6 +195,8 @@ pub enum RunControl {
     Active,
     /// Current attempts finish, but no new one starts.
     Paused,
+    /// Current attempts are ended and nothing starts again. This is final.
+    Cancelled,
 }
 
 /// One submitted handoff with a snapshot of its plan.
@@ -304,6 +309,8 @@ pub enum StopReason {
     PaidOverage,
     /// It ran longer than any task may.
     TimeLimit,
+    /// Its run was cancelled.
+    Cancelled,
 }
 
 /// One try at a task, in one fresh agent process.
@@ -464,6 +471,23 @@ pub struct WorkerResult {
     pub carry_forward: Vec<String>,
 }
 
+impl WorkerResult {
+    /// Returns the problems that must be fixed before the work can go on.
+    pub fn blocking_findings(&self) -> Vec<&Finding> {
+        let is_blocking = |finding: &&Finding| finding.severity == Severity::Blocking;
+        self.findings.iter().filter(is_blocking).collect()
+    }
+
+    /// Returns true if this is the result of a finished review that rejects the reviewed work.
+    ///
+    /// Agents often call such a review blocked, although the review itself was completed.
+    pub fn is_rejection(&self, spec: &TaskSpec) -> bool {
+        spec.reviews.is_some()
+            && matches!(self.failure, FailureKind::None | FailureKind::Technical)
+            && !self.blocking_findings().is_empty()
+    }
+}
+
 /// How an agent session ended, in terms every provider shares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -495,4 +519,6 @@ pub enum Ending {
         /// What is known about it.
         detail: String,
     },
+    /// The scheduler ended it, because its run was cancelled.
+    Cancelled,
 }

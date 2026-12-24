@@ -515,6 +515,7 @@ fn new_task(spec: TaskSpec, providers: &BTreeMap<String, Provider>) -> Task {
         review_cycles: 0,
         not_before: None,
         resume_note: None,
+        directions: Vec::new(),
         outcome: "Not started.".to_owned(),
     }
 }

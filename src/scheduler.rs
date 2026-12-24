@@ -270,8 +270,12 @@ impl Scheduler {
             return self.judge(&id);
         }
         let limit = attempt.reserved_at + minutes(self.settings.limits.attempt_minutes);
+        let run = self.state.runs.get(&attempt.run);
+        let cancelled = run.is_some_and(|run| run.control == RunControl::Cancelled);
         let reason = if stop.is_some() {
             stop
+        } else if cancelled {
+            Some(StopReason::Cancelled)
         } else if self.find_overage(attempt) {
             Some(StopReason::PaidOverage)
         } else if self.clock.now() >= limit {
@@ -335,6 +339,7 @@ impl Scheduler {
             (Some(StopReason::TimeLimit), _) => Ending::Crash {
                 detail: "The session was ended at the time limit.".to_owned(),
             },
+            (Some(StopReason::Cancelled), _) => Ending::Cancelled,
             (None, ending) => redact_ending(ending),
         };
         let gaps = match &ending {
@@ -606,10 +611,24 @@ impl Scheduler {
                     message,
                 )
             }
-            Request::Retry { run, task } => {
+            Request::Cancel { run } => {
+                let message = format!("Run '{run}' is cancelled.");
+                (self.commit(|state| engine::cancel(state, &run))?, message)
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::Accept { run, task } => {
+                let message = format!("Task '{task}' of run '{run}' is accepted as it is.");
+                (
+                    self.commit(|state| engine::accept(state, &run, &task))?,
+                    message,
+                )
+            }
+            Request::Retry { run, task, answer } => {
                 let message = format!("Task '{task}' of run '{run}' will be tried again.");
                 (
-                    self.commit(|state| engine::retry(state, &run, &task, &limits))?,
+                    self.commit(|state| {
+                        engine::retry(state, &run, &task, answer.as_deref(), &limits)
+                    })?,
                     message,
                 )
             }
@@ -930,7 +949,7 @@ fn redact_ending(ending: Ending) -> Ending {
         Ending::NeverStarted { detail } => Ending::NeverStarted {
             detail: shorten(&detail),
         },
-        Ending::Quota { .. } => ending,
+        Ending::Quota { .. } | Ending::Cancelled => ending,
     }
 }
 
@@ -948,6 +967,8 @@ fn refusal(error: &EngineError) -> Reply {
         EngineError::DifferentPlan(_)
         | EngineError::ApprovalMismatch(_)
         | EngineError::NotRetryable { .. }
+        | EngineError::NotAcceptable { .. }
+        | EngineError::Cancelled(_)
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
         EngineError::BadChoice(_) => ErrorCode::Refused,
     };

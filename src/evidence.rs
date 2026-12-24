@@ -3,7 +3,7 @@
 use crate::claim::{self, Claim};
 use crate::files;
 use crate::host::{self, Launch};
-use crate::model::{Access, ClaimedStatus, TaskSpec, WorkerResult};
+use crate::model::{Access, ClaimedStatus, TaskSpec, WorkerResult, Workspace};
 use crate::process;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,9 @@ pub struct CheckRecord {
     pub ended_at: Timestamp,
     /// The fingerprints of all workspaces of the task right before the command ran.
     pub inputs: BTreeMap<String, String>,
+    /// The same right after it ended. What changed in between is output of the check, not work.
+    #[serde(default)]
+    pub outputs: BTreeMap<String, String>,
 }
 
 /// Returns the folder with the check records of the attempt in `folder`.
@@ -122,10 +125,7 @@ fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
         .iter()
         .find(|workspace| workspace.name == command.workspace);
     let workspace = workspace.ok_or_else(unknown)?;
-    let mut inputs = BTreeMap::new();
-    for workspace in &launch.workspaces {
-        inputs.insert(workspace.name.clone(), files::fingerprint(workspace)?);
-    }
+    let inputs = fingerprints(&launch.workspaces)?;
     let records = checks_folder(folder);
     fs::create_dir_all(&records)?;
     let started_at = Timestamp::now();
@@ -151,15 +151,42 @@ fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
         started_at,
         ended_at: Timestamp::now(),
         inputs,
+        outputs: fingerprints(&launch.workspaces)?,
     };
     files::write_json(&records.join(format!("{prefix}.json")), &record)?;
     Ok((record, output))
 }
 
+/// Returns the fingerprint of each workspace by its name.
+fn fingerprints(workspaces: &[Workspace]) -> io::Result<BTreeMap<String, String>> {
+    let entry =
+        |workspace: &Workspace| Ok((workspace.name.clone(), files::fingerprint(workspace)?));
+    workspaces.iter().map(entry).collect()
+}
+
+/// Returns true if only the checks in `later` changed the workspace `name` between `start` and `end`.
+///
+/// The checks run one after the other, so whatever changed outside of them was the agent.
+fn is_untouched(
+    name: &str,
+    start: &BTreeMap<String, String>,
+    later: &[CheckRecord],
+    end: &BTreeMap<String, String>,
+) -> bool {
+    let mut known = start.get(name);
+    for record in later {
+        if record.inputs.get(name) != known {
+            return false;
+        }
+        known = record.outputs.get(name);
+    }
+    known == end.get(name)
+}
+
 /// Returns the reasons why `result` can't be accepted for the attempt in `folder`.
 ///
-/// Read-only workspaces always have to be untouched. Criteria and checks only matter when the agent
-/// claims to be done.
+/// Read-only workspaces always have to be untouched, except by checks. Criteria and checks only
+/// matter when the agent claims to be done, and not when it rejects the work of another task.
 ///
 /// # Errors
 ///
@@ -171,18 +198,19 @@ pub fn gaps(
     result: &WorkerResult,
 ) -> io::Result<Vec<String>> {
     let mut gaps = Vec::new();
-    let mut current = BTreeMap::new();
+    let current = fingerprints(&spec.workspaces)?;
+    let records = records(folder)?;
     for workspace in &spec.workspaces {
-        let now = files::fingerprint(workspace)?;
-        if workspace.access == Access::Read && launch.baseline.get(&workspace.name) != Some(&now) {
+        let name = &workspace.name;
+        if workspace.access == Access::Read
+            && !is_untouched(name, &launch.baseline, &records, &current)
+        {
             gaps.push(format!(
-                "The read-only workspace '{}' changed during the task.",
-                workspace.name
+                "The read-only workspace '{name}' changed during the task."
             ));
         }
-        current.insert(workspace.name.clone(), now);
     }
-    if result.status != ClaimedStatus::Done {
+    if result.status != ClaimedStatus::Done || result.is_rejection(spec) {
         return Ok(gaps);
     }
     for criterion in &spec.criteria {
@@ -197,29 +225,21 @@ pub fn gaps(
             ));
         }
     }
-    let latest = latest_records(folder)?;
     for name in spec.checks.keys() {
-        match latest.get(name) {
-            None => gaps.push(format!("The check '{name}' was not run.")),
-            Some(record) if !record.success => {
-                gaps.push(format!("The last check '{name}' failed."))
-            }
-            Some(record) if record.inputs != current => {
-                gaps.push(format!("Files changed after the last check '{name}'."));
-            }
-            Some(_) => {}
+        let Some(index) = records.iter().rposition(|record| record.check == *name) else {
+            gaps.push(format!("The check '{name}' was not run."));
+            continue;
+        };
+        let (record, later) = (&records[index], &records[index + 1..]);
+        let is_fresh =
+            |workspace: &Workspace| is_untouched(&workspace.name, &record.outputs, later, &current);
+        if !record.success {
+            gaps.push(format!("The last check '{name}' failed."));
+        } else if !spec.workspaces.iter().all(is_fresh) {
+            gaps.push(format!("Files changed after the last check '{name}'."));
         }
     }
     Ok(gaps)
-}
-
-/// Returns the latest record of every check in the attempt folder.
-fn latest_records(folder: &Path) -> io::Result<BTreeMap<String, CheckRecord>> {
-    let mut latest: BTreeMap<String, CheckRecord> = BTreeMap::new();
-    for record in records(folder)? {
-        latest.insert(record.check.clone(), record);
-    }
-    Ok(latest)
 }
 
 /// Returns all check records of the attempt in `folder`, oldest first.

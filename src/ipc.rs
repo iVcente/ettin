@@ -77,6 +77,14 @@ pub enum Request {
         run: String,
         /// The task.
         task: String,
+        /// What the agent should know, such as the decision it asked for.
+        #[serde(default)]
+        answer: Option<String>,
+    },
+    /// End a run for good, together with its current attempts.
+    Cancel {
+        /// The run.
+        run: String,
     },
     /// Use a halted or paused provider again.
     ResumeProvider {
@@ -97,6 +105,13 @@ pub enum Request {
         #[serde(default)]
         choices: BTreeMap<String, ModelChoice>,
     },
+    /// Take the work of a partial or blocked task as it is. Refused like an approval.
+    Accept {
+        /// The run.
+        run: String,
+        /// The task.
+        task: String,
+    },
     /// Decide whether new runs of a project start by themselves. Refused like an approval.
     SetAutomatic {
         /// The project.
@@ -109,7 +124,10 @@ pub enum Request {
 impl Request {
     /// Returns true if only a person may ask for this, which means the dashboard.
     fn needs_person(&self) -> bool {
-        matches!(self, Self::Approve { .. } | Self::SetAutomatic { .. })
+        matches!(
+            self,
+            Self::Approve { .. } | Self::Accept { .. } | Self::SetAutomatic { .. }
+        )
     }
 }
 
@@ -265,7 +283,7 @@ fn serve(stream: Stream, calls: &Sender<Call>, dashboard: &Path) -> io::Result<(
     let reply = match serde_json::from_str::<Request>(&line) {
         Ok(request) if request.needs_person() && !trusted => Reply::error(
             ErrorCode::Forbidden,
-            "only a person can decide which runs may start, in the dashboard",
+            "only a person can decide this, in the ettin window",
         ),
         Ok(request) => {
             let (sender, receiver) = mpsc::channel();

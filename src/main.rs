@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use ettin::clock::Clock;
 use ettin::config::Home;
 use ettin::ipc::{self, ErrorCode, Reply, Request};
-use ettin::model::{RunControl, State};
+use ettin::model::State;
 use ettin::report::{self, RunView};
 use ettin::scheduler::Scheduler;
 use ettin::store::Store;
@@ -105,6 +105,14 @@ enum Action {
         run: String,
         /// The task.
         task: String,
+        /// What the agent should know, such as the decision it asked for.
+        #[arg(long)]
+        answer: Option<String>,
+    },
+    /// End a run for good. Agents that work on it are stopped.
+    Cancel {
+        /// The run.
+        run: String,
     },
     /// Use a halted or paused provider again.
     ResumeProvider {
@@ -188,7 +196,8 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         Action::Attempt { id } => Request::Attempt { id },
         Action::Pause { run } => Request::Pause { run },
         Action::Resume { run } => Request::Resume { run },
-        Action::Retry { run, task } => Request::Retry { run, task },
+        Action::Retry { run, task, answer } => Request::Retry { run, task, answer },
+        Action::Cancel { run } => Request::Cancel { run },
         Action::ResumeProvider { provider } => Request::ResumeProvider { provider },
         Action::Drain => Request::Drain,
         Action::Host { .. } | Action::Tools { .. } => unreachable!("handled above"),
@@ -198,9 +207,14 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         eprintln!("error: the scheduler is not running, start it with 'ettin start'");
         return Ok(EXIT_NOT_RUNNING);
     };
-    print_reply(&reply, cli.json)?;
-    if only_check && !cli.json && matches!(reply, Reply::Batch { .. }) {
-        println!("No mistakes found. Nothing was submitted.");
+    match &reply {
+        Reply::Batch { runs, .. } if only_check && !cli.json => {
+            for run in runs {
+                println!("Fine: {} with {} tasks.", run.id, run.tasks.len());
+            }
+            println!("No mistakes found. Nothing was submitted.");
+        }
+        _ => print_reply(&reply, cli.json)?,
     }
     Ok(match reply {
         Reply::Error {
@@ -338,7 +352,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Box<dyn Error>> {
         Reply::Runs { runs } if runs.is_empty() => println!("There are no runs."),
         Reply::Runs { runs } => runs
             .iter()
-            .for_each(|run| println!("{}  {}  {}", run.id, stage(run), run.title)),
+            .for_each(|run| println!("{}  {}  {}", run.id, run.stage, run.title)),
         Reply::Run { run } => print_run(run),
         Reply::Report { text } => print!("{text}"),
         Reply::Attempt { attempt } => println!("{}", serde_json::to_string_pretty(attempt)?),
@@ -349,18 +363,9 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Returns one word for where `run` stands.
-fn stage(run: &RunView) -> &'static str {
-    match (run.approved_at, run.control) {
-        (None, _) => "unapproved",
-        (Some(_), RunControl::Paused) => "paused",
-        (Some(_), RunControl::Active) => "approved",
-    }
-}
-
 /// Prints the tasks of `run`.
 fn print_run(run: &RunView) {
-    println!("{} ({}, {})", run.title, run.project, stage(run));
+    println!("{} ({}, {})", run.title, run.project, run.stage);
     for task in &run.tasks {
         let news = task.waiting.as_ref().unwrap_or(&task.outcome);
         println!(
