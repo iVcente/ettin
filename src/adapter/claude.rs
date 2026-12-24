@@ -1,6 +1,6 @@
 //! The adapter of Claude Code in its non-interactive mode.
 
-use super::{Adapter, CHECK_TIMEOUT, Job, SCHEMA, Session, early_end, parse_result, talk};
+use super::{Adapter, CHECK_TIMEOUT, Job, Session, early_end, parse_result, schema, talk};
 use crate::host::Exit;
 use crate::model::{Access, Ending};
 use jiff::Timestamp;
@@ -32,7 +32,6 @@ impl Adapter for Claude {
                 "timeout": CHECK_TIMEOUT.as_millis(),
             }});
         }
-        let schema: Value = serde_json::from_str(SCHEMA).expect("the built-in schema is valid");
         // There is no shell. Its permission rules can't keep an agent out of other folders.
         let mut arguments: Vec<String> = [
             "--print",
@@ -53,7 +52,7 @@ impl Adapter for Claude {
             "--mcp-config",
             &json!({ "mcpServers": servers }).to_string(),
             "--json-schema",
-            &schema.to_string(),
+            &schema(job.spec).to_string(),
         ]
         .map(str::to_owned)
         .into();

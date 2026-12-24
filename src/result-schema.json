@@ -1,9 +1,8 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["task", "status", "failure", "summary", "acceptance", "findings", "decisions_needed", "carry_forward"],
+  "required": ["status", "failure", "summary", "acceptance", "findings", "decisions_needed", "carry_forward"],
   "properties": {
-    "task": { "type": "string", "description": "The task ID from the title of the instructions." },
     "status": { "type": "string", "enum": ["done", "partial", "blocked"] },
     "failure": { "type": "string", "enum": ["none", "technical", "permission", "decision"], "description": "What kept you from finishing. Use none when the status is done." },
     "summary": { "type": "string", "description": "What was done and what was not, in at most three sentences." },

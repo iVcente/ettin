@@ -143,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("the attempt has no task")?
         .to_owned();
     let criteria = criteria(&prompt);
-    print_result(dialect, result(&step, task, &criteria))
+    print_result(dialect, result(&step, &task, &criteria))
 }
 
 /// Behaves like a new version of ettin or its dashboard, for the tests of the updates.
@@ -323,7 +323,7 @@ fn criteria(prompt: &str) -> Vec<String> {
 }
 
 /// Returns the result that `step` describes.
-fn result(step: &Step, task: String, criteria: &[String]) -> WorkerResult {
+fn result(step: &Step, task: &str, criteria: &[String]) -> WorkerResult {
     let answer = |id: &String| Acceptance {
         id: id.clone(),
         met: !step.unmet,
@@ -340,7 +340,6 @@ fn result(step: &Step, task: String, criteria: &[String]) -> WorkerResult {
         findings: step.findings.clone(),
         decisions_needed: Vec::new(),
         carry_forward: vec![format!("fact from {task}")],
-        task,
     }
 }
 

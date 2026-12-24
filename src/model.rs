@@ -443,8 +443,6 @@ pub struct Finding {
 /// The structured result every agent has to return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerResult {
-    /// The task it worked on.
-    pub task: String,
     /// How it describes the end of the work.
     pub status: ClaimedStatus,
     /// What kept it from finishing.

@@ -20,8 +20,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The JSON schema of [`crate::model::WorkerResult`], which every agent has to follow.
-pub const SCHEMA: &str = include_str!("../result-schema.json");
+/// The JSON schema of [`crate::model::WorkerResult`] for a task without criteria.
+const SCHEMA: &str = include_str!("../result-schema.json");
 
 /// How long an agent may wait for one check. The time limit of the attempt ends it earlier.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
@@ -80,6 +80,23 @@ pub trait Adapter {
 
     /// Returns what a finished session did, given its output, its error output and its exit.
     fn read_session(&self, stream: &str, stderr: &str, exit: &Exit) -> Session;
+}
+
+/// Returns the JSON schema that the result of `spec` has to follow.
+///
+/// It only allows the criteria of the task, so an agent can't report under a name of its own.
+///
+/// # Panics
+///
+/// Panics if the built-in schema is not valid JSON.
+pub fn schema(spec: &TaskSpec) -> Value {
+    let mut schema: Value = serde_json::from_str(SCHEMA).expect("the built-in schema is valid");
+    // An empty list of choices is not a valid schema.
+    if !spec.criteria.is_empty() {
+        let id = &mut schema["properties"]["acceptance"]["items"]["properties"]["id"];
+        id["enum"] = Value::from(spec.criteria.clone());
+    }
+    schema
 }
 
 /// Returns the adapter of the given kind.
@@ -228,7 +245,6 @@ mod tests {
     /// Returns a result that uses every field.
     pub(super) fn result() -> WorkerResult {
         WorkerResult {
-            task: "a".to_owned(),
             status: ClaimedStatus::Done,
             failure: FailureKind::None,
             summary: "Fine.".to_owned(),
@@ -321,6 +337,27 @@ mod tests {
         }
         let schema = serde_json::from_str(SCHEMA).unwrap();
         compare(&schema, &serde_json::to_value(result()).unwrap());
+    }
+
+    /// Checks that a result can only name the criteria of its task.
+    #[test]
+    fn schema_lists_the_criteria() {
+        let mut spec = job(&["C:\\Code"], &[], false, |job| job.spec.clone());
+        let id = |spec: &TaskSpec| {
+            schema(spec)["properties"]["acceptance"]["items"]["properties"]["id"].clone()
+        };
+        assert_eq!(id(&spec), serde_json::json!({ "type": "string" }));
+        spec.criteria = vec!["builds".to_owned(), "reads-well".to_owned()];
+        let expected = serde_json::json!({ "type": "string", "enum": ["builds", "reads-well"] });
+        assert_eq!(id(&spec), expected);
+    }
+
+    /// Checks that a result with an extra name for the task is as good as one without.
+    #[test]
+    fn extra_task_name_is_ignored() {
+        let mut value = serde_json::to_value(result()).unwrap();
+        value["task"] = Value::from("another name");
+        assert_eq!(parse_result(&value), Ending::Report(Box::new(result())));
     }
 
     /// Checks that no variable can move a session to another account.

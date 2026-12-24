@@ -182,9 +182,6 @@ pub fn gaps(
         }
         current.insert(workspace.name.clone(), now);
     }
-    if result.task != spec.id {
-        gaps.push(format!("The result is for the task '{}'.", result.task));
-    }
     if result.status != ClaimedStatus::Done {
         return Ok(gaps);
     }

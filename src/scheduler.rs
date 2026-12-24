@@ -530,7 +530,8 @@ impl Scheduler {
             baseline,
             stall_seconds: u64::from(self.settings.limits.stall_minutes) * 60,
         };
-        files::write_atomic(&host::schema_file(&folder), adapter::SCHEMA)?;
+        let schema = adapter::schema(&task.spec).to_string();
+        files::write_atomic(&host::schema_file(&folder), schema)?;
         files::write_atomic(
             &host::prompt_file(&folder),
             report::prompt(&self.state, run, task),
