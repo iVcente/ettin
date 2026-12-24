@@ -167,6 +167,9 @@ impl Dashboard {
                     self.need = (self.need + 1) % needs.len();
                 }
             }
+            if let Some(project) = &self.project {
+                self.note_stopped(ui, project);
+            }
             theme::from_right(ui, |ui| {
                 if theme::link(ui, "Project settings").clicked() {
                     self.page = Page::Options;

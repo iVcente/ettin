@@ -94,6 +94,8 @@ pub enum Request {
     },
     /// Finish the current attempts and end the scheduler.
     Drain,
+    /// End the current attempts and the scheduler. The work goes on later. Refused like an approval.
+    Shutdown,
     /// Ask how the scheduler itself is doing.
     Status,
     /// Allow a run to start. Refused unless the dashboard sends it.
@@ -180,6 +182,7 @@ impl Request {
                 | Self::SetStopped { .. }
                 | Self::SetGroup { .. }
                 | Self::RemoveProject { .. }
+                | Self::Shutdown
         )
     }
 }

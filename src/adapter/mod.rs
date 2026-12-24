@@ -63,6 +63,37 @@ pub struct Session {
     pub overage: Option<Option<Timestamp>>,
 }
 
+/// Something that an agent said or did during a session, for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// It wrote this text, which is Markdown.
+    Said(String),
+    /// It used a tool.
+    Did {
+        /// What it did, such as `Read`.
+        action: String,
+        /// With what, such as a file or a command.
+        target: String,
+    },
+    /// This came back.
+    Got {
+        /// The text.
+        text: String,
+        /// Whether the tool failed.
+        failed: bool,
+    },
+}
+
+impl Step {
+    /// Returns the use of a tool.
+    fn did(action: &str, target: impl Into<String>) -> Self {
+        Self::Did {
+            action: action.to_owned(),
+            target: target.into(),
+        }
+    }
+}
+
 /// Translates between the scheduler and one kind of agent.
 pub trait Adapter {
     /// Returns the arguments that start a fresh session, which reads its prompt from standard input.
@@ -80,6 +111,9 @@ pub trait Adapter {
 
     /// Returns what a finished session did, given its output, its error output and its exit.
     fn read_session(&self, stream: &str, stderr: &str, exit: &Exit) -> Session;
+
+    /// Returns what this line of the output says for people. Most lines say nothing.
+    fn read_steps(&self, line: &str) -> Vec<Step>;
 }
 
 /// Returns the JSON schema that the result of `spec` has to follow.
@@ -97,6 +131,12 @@ pub fn schema(spec: &TaskSpec) -> Value {
         id["enum"] = Value::from(spec.criteria.clone());
     }
     schema
+}
+
+/// Returns the last two parts of `path`, which are enough to recognize a file.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
 }
 
 /// Returns the adapter of the given kind.

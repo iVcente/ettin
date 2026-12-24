@@ -1,6 +1,7 @@
 //! The settings of one project: how its handoffs start, its group, and how to remove it.
 
-use super::{Dashboard, theme};
+use super::{Dashboard, Page, theme};
+use crate::engine;
 use crate::ipc::Request;
 use egui::{Id, Modal, TextEdit, Ui};
 use theme::Tone;
@@ -36,8 +37,8 @@ impl Dashboard {
             theme::title(ui, "Remove this project", 24.0);
             theme::note(
                 ui,
-                "ettin forgets the project, its handoffs and their history. The folder with your \
-                files stays as it is.",
+                "ettin forgets the project, its handoffs and their history, and stops its agents. The \
+                folder with your files is not deleted.",
             );
             ui.add_space(4.0);
             if theme::outline(ui, &format!("Remove {project}")).clicked() {
@@ -109,6 +110,12 @@ impl Dashboard {
             1 => "Its handoff goes with it.".to_owned(),
             count => format!("Its {count} handoffs go with it, also those that still wait."),
         };
+        let busy = engine::is_busy(&self.state, &project);
+        let agents = if busy {
+            " An agent is working in it right now and stops at once. What it already changed stays."
+        } else {
+            ""
+        };
         let mut decided = None;
         let dialog = Modal::new(Id::unique("removing")).frame(theme::dialog());
         let dialog = dialog.show(context, |ui| {
@@ -117,7 +124,7 @@ impl Dashboard {
             theme::title(ui, format!("Remove {project} from ettin?"), 28.0);
             theme::note(
                 ui,
-                format!("{handoffs} The folder with your files stays as it is."),
+                format!("{handoffs}{agents} The folder with your files is not deleted."),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -136,6 +143,9 @@ impl Dashboard {
             self.removing = None;
             if confirmed {
                 // The backend must not hold files that are about to move.
+                if matches!(self.page, Page::Handoff(_)) {
+                    self.page = Page::Project;
+                }
                 self.watch_selection();
                 self.send(Request::RemoveProject { project });
             }

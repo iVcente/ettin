@@ -1,6 +1,6 @@
 //! The adapter of the simulated agent.
 
-use super::{Adapter, Job, Session, early_end};
+use super::{Adapter, Job, Session, Step, early_end};
 use crate::host::Exit;
 use crate::model::{Ending, WorkerResult};
 use jiff::Timestamp;
@@ -25,6 +25,11 @@ pub enum FakeEvent {
     SignedOut,
     /// The service had a temporary problem.
     Unavailable,
+    /// Something it said on the way.
+    Message {
+        /// The text.
+        text: String,
+    },
     /// The final result.
     Result {
         /// The result.
@@ -84,9 +89,16 @@ impl Adapter for Fake {
                 FakeEvent::Result { result } if *exit == Exit::Code(Some(0)) => {
                     session.ending = Ending::Report(result);
                 }
-                FakeEvent::Result { .. } => {}
+                FakeEvent::Result { .. } | FakeEvent::Message { .. } => {}
             }
         }
         session
+    }
+
+    fn read_steps(&self, line: &str) -> Vec<Step> {
+        match serde_json::from_str(line) {
+            Ok(FakeEvent::Message { text }) => vec![Step::Said(text)],
+            _ => Vec::new(),
+        }
     }
 }

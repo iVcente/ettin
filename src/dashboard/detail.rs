@@ -1,16 +1,33 @@
 //! The page about one run: its steps, every attempt and what proves the work.
 
-use super::{Dashboard, Mood, duration, moment, name_of, plan, theme};
-use crate::clock::local;
+use super::project::color_of;
+use super::{Dashboard, Mood, duration, markdown, moment, name_of, plan, sentence, theme};
+use crate::adapter::Step;
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, Severity, Task, TaskStatus, WorkerResult};
 use crate::report;
-use egui::{Label, RichText, ScrollArea, Sense, Ui};
+use egui::{Color32, Label, RichText, Sense, Ui, vec2};
 use jiff::Timestamp;
+
+/// How many steps of an agent are shown at first.
+const RECENT: usize = 8;
+
+/// How many lines are shown of something that came back to an agent.
+const SHORT: usize = 15;
+
+/// How many lines are shown of the messages of its program.
+const LONG: usize = 60;
+
+/// The room for the word in front of an entry.
+const WORDS: f32 = 84.0;
+
+/// The widest that a page with text gets, because longer lines are hard to read.
+const WIDTH: f32 = 1000.0;
 
 impl Dashboard {
     /// Draws the page of `run`.
     pub(super) fn show_handoff(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
+        ui.set_max_width(WIDTH.min(ui.available_width()));
         if theme::link(ui, &format!("Back to {}", run.project)).clicked() {
             self.go_back();
         }
@@ -63,39 +80,51 @@ impl Dashboard {
     fn show_step(&mut self, ui: &mut Ui, run: &Run, task: &Task, now: Timestamp) {
         let id = &task.spec.id;
         let agent = name_of(&task.spec.provider);
-        let (mood, state) = match task.status {
-            TaskStatus::Pending => (Mood::Asleep, self.why(run, task, now)),
-            TaskStatus::Active => (Mood::Busy, "Working".to_owned()),
-            TaskStatus::Done => (Mood::Awake, "Done".to_owned()),
-            TaskStatus::Partial => (Mood::Asking, "Not finished".to_owned()),
-            TaskStatus::Blocked => (Mood::Asking, "Stopped".to_owned()),
+        let own = color_of(&task.spec.provider);
+        let (mood, state, fill, color) = match task.status {
+            TaskStatus::Pending => {
+                let why = self.why(run, task, now);
+                (Mood::Asleep, why, theme::WASH, theme::INK)
+            }
+            TaskStatus::Active => (Mood::Busy, "Working".to_owned(), own, theme::INK),
+            TaskStatus::Done => (Mood::Awake, "Done".to_owned(), theme::VIOLET, theme::PAPER),
+            TaskStatus::Partial => {
+                let text = "Not finished".to_owned();
+                (Mood::Asking, text, theme::YELLOW, theme::INK)
+            }
+            TaskStatus::Blocked => {
+                let text = "Stopped".to_owned();
+                (Mood::Asking, text, theme::YELLOW, theme::INK)
+            }
         };
         let open = self.task.as_ref() == Some(id);
         ui.horizontal(|ui| {
-            self.art.head(ui, &task.spec.provider, mood, 48.0);
-            ui.vertical(|ui| {
-                let name = if run.tasks.len() > 1 {
-                    format!("{agent}: {id}")
+            ui.set_min_height(56.0);
+            self.art.head(ui, &task.spec.provider, mood, 52.0);
+            let name = if run.tasks.len() > 1 {
+                format!("{agent}: {id}")
+            } else {
+                agent.clone()
+            };
+            ui.label(theme::strong(name, 22.0));
+            theme::chip(ui, &state, fill, color);
+            if run.tasks.len() > 1 {
+                let text = if open {
+                    "Hide the details"
                 } else {
-                    agent.clone()
+                    "Show the details"
                 };
-                ui.label(theme::strong(name, 20.0));
-                theme::note(ui, state);
-            });
+                theme::from_right(ui, |ui| {
+                    if theme::link(ui, text).clicked() {
+                        self.task = (!open).then(|| id.clone());
+                        self.attempt = None;
+                        self.all_steps = false;
+                    }
+                });
+            }
         });
         if task.status != TaskStatus::Pending || task.attempts > 0 {
-            ui.add(Label::new(&task.outcome).wrap());
-        }
-        if run.tasks.len() > 1 {
-            let text = if open {
-                "Hide the details"
-            } else {
-                "Show the details"
-            };
-            if theme::link(ui, text).clicked() {
-                self.task = (!open).then(|| id.clone());
-                self.attempt = None;
-            }
+            markdown::show(ui, &task.outcome);
         }
         if !open {
             return;
@@ -105,11 +134,11 @@ impl Dashboard {
         if let Some(latest) = attempts.last() {
             let number = self.attempt.unwrap_or(latest.number);
             if attempts.len() > 1 {
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for attempt in &attempts {
                         let text = format!("Attempt {}", attempt.number);
-                        let chosen = attempt.number == number;
-                        if ui.selectable_label(chosen, text).clicked() {
+                        if theme::choice(ui, &text, attempt.number == number) {
                             // The latest one stays selected when a newer one appears.
                             self.attempt =
                                 (attempt.number != latest.number).then_some(attempt.number);
@@ -118,25 +147,31 @@ impl Dashboard {
                 });
             }
             if let Some(attempt) = attempts.iter().find(|attempt| attempt.number == number) {
-                self.show_attempt(ui, attempt, now);
+                let known = (number == latest.number).then_some(task.outcome.as_str());
+                self.show_attempt(ui, attempt, known, now);
             }
         }
         title(ui, "The plan");
         plan::show_task(ui, task, None);
     }
 
-    /// Draws one attempt with its evidence and output.
-    fn show_attempt(&self, ui: &mut Ui, attempt: &Attempt, now: Timestamp) {
+    /// Draws one attempt with its evidence and what the agent did. The text `known` is on the page
+    /// already.
+    fn show_attempt(
+        &mut self,
+        ui: &mut Ui,
+        attempt: &Attempt,
+        known: Option<&str>,
+        now: Timestamp,
+    ) {
         let time = duration(attempt, now);
         let about = match &attempt.phase {
-            Phase::Reserved => "Starting.".to_owned(),
+            Phase::Reserved => "It is starting.".to_owned(),
             Phase::Running { host, .. } => format!("Running for {time}, process {}.", host.pid),
-            Phase::Finished { .. } => format!("Took {time}."),
+            Phase::Finished { .. } => format!("It took {time}."),
         };
-        theme::note(
-            ui,
-            format!("Started {}. {about}", local(attempt.reserved_at)),
-        );
+        let start = moment(attempt.reserved_at, now);
+        theme::note(ui, format!("Started: {start}. {about}"));
         if let Phase::Finished {
             verdict,
             result,
@@ -144,9 +179,16 @@ impl Dashboard {
             ..
         } = &attempt.phase
         {
-            ui.add(Label::new(verdict).wrap());
-            for gap in gaps {
-                bullet(ui, gap, theme::YELLOW);
+            // The verdict begins with the status, which only matters for the latest attempt.
+            let verdict = verdict
+                .split_once(": ")
+                .map_or(&**verdict, |(_, text)| text);
+            let shown = known.unwrap_or(verdict);
+            if known.is_none() {
+                markdown::show(ui, verdict);
+            }
+            for gap in gaps.iter().filter(|gap| !shown.contains(*gap)) {
+                entry(ui, "Problem", theme::YELLOW, theme::INK, None, gap);
             }
             if let Some(result) = result {
                 show_result(ui, result);
@@ -159,89 +201,144 @@ impl Dashboard {
         if !self.files.checks.is_empty() {
             title(ui, "Checks");
             for check in &self.files.checks {
-                let (color, word) = if check.success {
-                    (theme::VIOLET, "passed")
+                let (word, fill) = if check.success {
+                    ("Passed", theme::VIOLET)
                 } else {
-                    (theme::RED, "failed")
+                    ("Failed", theme::RED)
                 };
-                bullet(
-                    ui,
-                    &format!("{} {word} at {}", check.check, local(check.ended_at)),
-                    color,
-                );
+                let at = moment(check.ended_at, now);
+                entry(ui, word, fill, theme::PAPER, Some(&check.check), &at);
             }
         }
-        if !self.files.output.is_empty() {
-            title(ui, "End of the output");
-            let field = egui::Frame::new().fill(theme::INK).corner_radius(8);
-            field.inner_margin(12).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let area = ScrollArea::vertical()
-                    .id_salt("output")
-                    .max_height(220.0)
-                    .stick_to_bottom(true);
-                area.show(ui, |ui| {
-                    let text = RichText::new(self.files.output.trim_end())
-                        .monospace()
-                        .color(theme::PAPER);
-                    ui.add(Label::new(text).wrap().selectable(true));
-                });
-            });
+        self.show_steps(ui, name_of(&attempt.provider));
+        if !self.files.errors.is_empty() {
+            title(ui, "Messages of the program");
+            markdown::show_code(ui, &shortened(&self.files.errors, LONG));
+        }
+    }
+
+    /// Draws what the `agent` said and did, at first only the end of it.
+    fn show_steps(&mut self, ui: &mut Ui, agent: String) {
+        let all = self.all_steps;
+        // What came back is long and rarely matters, unless it is an error.
+        let is_shown = |step: &&Step| match step {
+            Step::Said(text) => !text.trim().is_empty(),
+            Step::Did { .. } => true,
+            Step::Got { text, failed } => (all || *failed) && !text.trim().is_empty(),
+        };
+        let steps: Vec<&Step> = self.files.steps.iter().filter(is_shown).collect();
+        if steps.is_empty() {
+            return;
+        }
+        title(ui, &format!("What {agent} did"));
+        let hidden = if all {
+            0
+        } else {
+            steps.len().saturating_sub(RECENT)
+        };
+        let has_more = hidden > 0 || self.files.steps.len() > steps.len();
+        let mut switched = false;
+        if all || has_more {
+            let text = if all {
+                "Show only the end"
+            } else {
+                "Show everything"
+            };
+            switched = theme::link(ui, text).clicked();
+        }
+        for step in &steps[hidden..] {
+            match step {
+                Step::Said(text) => markdown::show(ui, text),
+                Step::Did { action, target } => {
+                    let line = target.lines().next().unwrap_or_default();
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let dot = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover()).0;
+                        ui.painter().circle_filled(dot.center(), 3.0, theme::GRAY);
+                        ui.label(theme::strong(action, 15.0));
+                        let text = RichText::new(line).monospace().color(theme::GRAY);
+                        ui.add(Label::new(text).truncate());
+                    });
+                }
+                Step::Got { text, failed } => {
+                    if *failed {
+                        ui.label(theme::strong("That didn't work:", 15.0).color(theme::RED));
+                    }
+                    markdown::show_code(ui, &shortened(text.trim(), SHORT));
+                }
+            }
+        }
+        if switched {
+            self.all_steps = !all;
         }
     }
 }
 
+/// Returns the first `most` lines of `text`, and says how many follow.
+fn shortened(text: &str, most: usize) -> String {
+    let count = text.lines().count();
+    if count <= most {
+        return text.to_owned();
+    }
+    let start: Vec<&str> = text.lines().take(most).collect();
+    format!("{}\n... {} more lines", start.join("\n"), count - most)
+}
+
 /// Draws what the agent reported.
 fn show_result(ui: &mut Ui, result: &WorkerResult) {
-    if !result.acceptance.is_empty() {
-        title(ui, "Criteria");
-        for entry in &result.acceptance {
-            let (color, word) = if entry.met {
-                (theme::VIOLET, "met")
-            } else {
-                (theme::RED, "not met")
-            };
-            bullet(
-                ui,
-                &format!("{} {word}: {}", entry.id, entry.evidence),
-                color,
-            );
-        }
-    }
     if !result.findings.is_empty() {
         title(ui, "Findings");
         for finding in &result.findings {
-            let (color, word) = match finding.severity {
-                Severity::Blocking => (theme::RED, "Blocking"),
-                Severity::Minor => (theme::YELLOW, "Minor"),
+            let (word, fill, color) = match finding.severity {
+                Severity::Blocking => ("Blocking", theme::RED, theme::PAPER),
+                Severity::Minor => ("Minor", theme::YELLOW, theme::INK),
             };
-            bullet(ui, &format!("{word}: {}", finding.description), color);
+            entry(ui, word, fill, color, None, &finding.description);
         }
     }
     if !result.decisions_needed.is_empty() {
         title(ui, "Decisions needed");
         for decision in &result.decisions_needed {
-            bullet(ui, decision, theme::YELLOW);
+            entry(ui, "Question", theme::YELLOW, theme::INK, None, decision);
+        }
+    }
+    if !result.acceptance.is_empty() {
+        title(ui, "Done when");
+        for own in &result.acceptance {
+            let (word, fill) = if own.met {
+                ("Met", theme::VIOLET)
+            } else {
+                ("Not met", theme::RED)
+            };
+            let name = sentence(&own.id);
+            entry(ui, word, fill, theme::PAPER, Some(&name), &own.evidence);
         }
     }
 }
 
-/// Draws the title of a section.
+/// Draws the title of a section with a line above it.
 fn title(ui: &mut Ui, text: &str) {
+    ui.add_space(12.0);
+    theme::rule(ui);
     ui.add_space(8.0);
-    ui.label(theme::strong(text, 17.0));
+    ui.label(theme::strong(text, 19.0));
 }
 
-/// Draws one line of a list with a colored dot.
-fn bullet(ui: &mut Ui, text: &str, color: egui::Color32) {
+/// Draws an entry of a list: a short `word` in color, a `name` if there is one, and the `text`.
+fn entry(ui: &mut Ui, word: &str, fill: Color32, color: Color32, name: Option<&str>, text: &str) {
     ui.horizontal_top(|ui| {
-        dot(ui, color);
-        ui.add(Label::new(text).wrap());
+        ui.scope(|ui| {
+            ui.set_width(WORDS);
+            theme::chip(ui, word, fill, color);
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if let Some(name) = name {
+                ui.label(theme::strong(name, 16.5));
+            }
+            markdown::show(ui, text);
+        });
     });
-}
-
-/// Draws the colored dot in front of a line.
-fn dot(ui: &mut Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 22.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 5.0, color);
+    ui.add_space(4.0);
 }

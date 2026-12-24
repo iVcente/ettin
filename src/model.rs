@@ -334,6 +334,8 @@ pub enum StopReason {
     TimeLimit,
     /// Its run was cancelled.
     Cancelled,
+    /// A person ended all agents together with ettin.
+    Shutdown,
 }
 
 /// One try at a task, in one fresh agent process.
@@ -391,6 +393,9 @@ pub struct ProjectState {
     /// The group that the window shows it in.
     #[serde(default)]
     pub group: Option<String>,
+    /// Whether a person removed it, which happens once its agents have ended.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 /// Everything the scheduler has to remember.
@@ -550,4 +555,6 @@ pub enum Ending {
     },
     /// The scheduler ended it, because its run was cancelled.
     Cancelled,
+    /// The scheduler ended it, because a person ended all agents. The work goes on later.
+    Shutdown,
 }

@@ -3,6 +3,7 @@
 //! It runs on its own thread, so the window never freezes. It only reads the database. Every change
 //! to a run is a request to the scheduler, like that of any other client.
 
+use crate::adapter::{self, Step};
 use crate::config::{Home, Preferences};
 use crate::desktop::Desktop;
 use crate::evidence::{self, CheckRecord};
@@ -25,8 +26,8 @@ use std::time::Duration;
 /// How often the database and the scheduler are looked at.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The most output that is shown of an attempt.
-const OUTPUT_LIMIT: u64 = 32 * 1024;
+/// The most output of an attempt that is read.
+const OUTPUT_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// What the window can ask for.
 #[derive(Debug)]
@@ -43,6 +44,8 @@ pub enum Command {
     Practice,
     /// Start the scheduler in the background.
     StartScheduler,
+    /// End all agents and the scheduler.
+    Shutdown,
     /// Look for agents on this computer.
     FindAgents,
     /// Write the first settings with these agents and start the scheduler.
@@ -59,7 +62,7 @@ pub enum Command {
     /// Look for a new version and install it.
     CheckForUpdate,
     /// Save what a person chose in the settings.
-    SavePreferences(Preferences),
+    SavePreference(Preference),
     /// Decide whether ettin starts with Windows.
     StartWithWindows(bool),
     /// Remember whether the window is hidden, so that an update doesn't open one.
@@ -75,6 +78,21 @@ pub struct Watched {
     pub project: String,
     /// Its ID.
     pub attempt: String,
+    /// The provider that runs it.
+    pub provider: String,
+}
+
+/// One preference with its new value.
+///
+/// Only one at a time is sent, because the window may not know yet what it changed a moment ago.
+#[derive(Debug, Clone, Copy)]
+pub enum Preference {
+    /// See [`Preferences::keep_in_tray`].
+    KeepInTray(bool),
+    /// See [`Preferences::keep_awake`].
+    KeepAwake(bool),
+    /// See [`Preferences::introduce_to_agents`].
+    IntroduceToAgents(bool),
 }
 
 /// Whether a scheduler answers.
@@ -118,8 +136,10 @@ pub struct AttemptFiles {
     pub attempt: String,
     /// Its checks, oldest first.
     pub checks: Vec<CheckRecord>,
-    /// The end of its output, without secrets.
-    pub output: String,
+    /// What the agent said and did, without secrets.
+    pub steps: Vec<Step>,
+    /// What the program of the agent complained about.
+    pub errors: String,
 }
 
 /// What the settings dialog shows, apart from the saved state.
@@ -154,6 +174,8 @@ pub enum Update {
     Files(AttemptFiles),
     /// A command was carried out.
     Success(String),
+    /// All agents are ending, and so is the scheduler.
+    Ended,
     /// What a person filled in is saved, so its page can close.
     Saved,
     /// Handoffs were added to this project.
@@ -209,6 +231,7 @@ impl Backend {
             connection: Connection::Unknown,
             watched: None,
             shown: AttemptFiles::default(),
+            read: Default::default(),
             problem: None,
             updates: sender,
             wake: Arc::new(wake),
@@ -254,6 +277,8 @@ struct Worker {
     watched: Option<Watched>,
     /// The files that were sent last.
     shown: AttemptFiles,
+    /// The attempt whose output was read last, with the sizes of its files.
+    read: (String, [u64; 2]),
     /// The refresh problem that was sent last, so it isn't repeated twice a second.
     problem: Option<String>,
     /// Where news goes.
@@ -348,9 +373,15 @@ impl Worker {
         Ok(())
     }
 
-    /// Saves the `preferences` and applies those that concern other programs.
-    fn save_preferences(&mut self, preferences: &Preferences) -> io::Result<()> {
-        let text = toml::to_string(preferences).map_err(io::Error::other)?;
+    /// Saves the `changed` preference and applies those that concern other programs.
+    fn save_preference(&mut self, changed: Preference) -> io::Result<()> {
+        let mut preferences = self.home.preferences().map_err(io::Error::other)?;
+        match changed {
+            Preference::KeepInTray(value) => preferences.keep_in_tray = value,
+            Preference::KeepAwake(value) => preferences.keep_awake = value,
+            Preference::IntroduceToAgents(value) => preferences.introduce_to_agents = value,
+        }
+        let text = toml::to_string(&preferences).map_err(io::Error::other)?;
         files::write_atomic(&self.home.preferences_file(), text)?;
         self.introduced = false;
         match &self.desktop {
@@ -483,16 +514,28 @@ impl Worker {
             return Ok(());
         };
         let folder = self.home.attempt(&watched.project, &watched.attempt);
-        let mut output = files::tail(&host::stream_file(&folder), OUTPUT_LIMIT)?;
-        let errors = files::tail(&host::stderr_file(&folder), OUTPUT_LIMIT)?;
-        if !errors.is_empty() {
-            output = format!("{output}\n--- error output ---\n{errors}");
-        }
-        let current = AttemptFiles {
+        let (stream, errors) = (host::stream_file(&folder), host::stderr_file(&folder));
+        let mut current = AttemptFiles {
             attempt: watched.attempt.clone(),
             checks: evidence::records(&folder)?,
-            output,
+            ..self.shown.clone()
         };
+        // Long output takes a moment to read, so that only happens when there is more of it.
+        let size = |path: &PathBuf| path.metadata().map_or(0, |data| data.len());
+        let read = (watched.attempt.clone(), [size(&stream), size(&errors)]);
+        if read != self.read {
+            let settings = self.home.settings().map_err(io::Error::other)?;
+            let output = files::tail(&stream, OUTPUT_LIMIT)?;
+            let provider = settings.providers.get(&watched.provider);
+            let steps = provider.map(|provider| {
+                let adapter = adapter::adapter(provider.adapter);
+                let lines = output.lines();
+                lines.flat_map(|line| adapter.read_steps(line)).collect()
+            });
+            current.steps = steps.unwrap_or_default();
+            current.errors = files::tail(&errors, OUTPUT_LIMIT)?;
+            self.read = read;
+        }
         if current != self.shown {
             self.shown = current.clone();
             self.send(Update::Files(current));
@@ -638,7 +681,7 @@ impl Worker {
                 self.hidden = hidden;
                 return;
             }
-            Command::SavePreferences(preferences) => match self.save_preferences(&preferences) {
+            Command::SavePreference(changed) => match self.save_preference(changed) {
                 Ok(()) => return,
                 Err(error) => Update::Failure(error.to_string()),
             },
@@ -668,6 +711,12 @@ impl Worker {
                     Err(error) => Update::Failure(error.to_string()),
                 }
             }
+            Command::Shutdown => match ipc::call(&self.home, &Request::Shutdown) {
+                Ok(Some(Reply::Error { message, .. })) => Update::Failure(message),
+                // Without a scheduler there is nothing left to end.
+                Ok(_) => Update::Ended,
+                Err(error) => Update::Failure(error.to_string()),
+            },
             Command::Send(request) => match self.ask(&request) {
                 Ok(Reply::Done { message }) => Update::Success(message),
                 Ok(_) => return,

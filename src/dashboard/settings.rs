@@ -1,5 +1,6 @@
 //! The settings: what a person can switch on and off.
 
+use super::backend::Preference;
 use super::{Command, Connection, Dashboard, UpdateStage, theme};
 use crate::ipc::Request;
 use crate::update::Version;
@@ -37,22 +38,22 @@ impl Dashboard {
                 commands.push(Command::StartWithWindows(value));
             }
         });
-        let mut changed = preferences.clone();
-        let hint = "Closing the window leaves an icon next to the clock. Right-click it to quit.";
+        let hint = "Closing the window leaves an icon next to the clock. Right-click it to quit, with or \
+            without stopping the agents.";
         let title = "Keep in tray when closed";
-        let kept = theme::switch(ui, title, hint, changed.keep_in_tray);
-        changed.keep_in_tray = kept.unwrap_or(changed.keep_in_tray);
+        let kept = theme::switch(ui, title, hint, preferences.keep_in_tray);
         let hint = "Only while an agent works or waits for a time. The screen may turn off.";
         let title = "Keep the computer awake while there is work";
-        let awake = theme::switch(ui, title, hint, changed.keep_awake);
-        changed.keep_awake = awake.unwrap_or(changed.keep_awake);
+        let awake = theme::switch(ui, title, hint, preferences.keep_awake);
         let hint = "Adds a short skill to Claude Code and Codex, so they understand \"use ettin\".";
         let title = "Tell agents about ettin";
-        let told = theme::switch(ui, title, hint, changed.introduce_to_agents);
-        changed.introduce_to_agents = told.unwrap_or(changed.introduce_to_agents);
-        if changed != *preferences {
-            commands.push(Command::SavePreferences(changed));
-        }
+        let told = theme::switch(ui, title, hint, preferences.introduce_to_agents);
+        let changed = [
+            kept.map(Preference::KeepInTray),
+            awake.map(Preference::KeepAwake),
+            told.map(Preference::IntroduceToAgents),
+        ];
+        commands.extend(changed.into_iter().flatten().map(Command::SavePreference));
     }
 
     /// Draws the version, updates and the button that stops everything.

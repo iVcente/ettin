@@ -213,7 +213,7 @@ fn both_clients_share_a_run() {
     wait_for_text(&mut window, "1 working");
     picture(&mut window, "running");
     click(&mut window, "Simulated night");
-    wait_for_text(&mut window, "build passed");
+    wait_for_text(&mut window, "Passed");
     picture(&mut window, "handoff");
 
     // A pause from the command line shows up here, and this window can end it.
@@ -436,10 +436,7 @@ fn people_can_add_and_move_handoffs() {
     wait_for_text(&mut window, "What has to be done before");
     click(&mut window, "Write the usage guide");
     wait_for_text(&mut window, "It starts after");
-    click(
-        &mut window,
-        "This one checks the work of \u{201c}Write the usage guide\u{201d}",
-    );
+    click(&mut window, "Check that work");
     picture(&mut window, "picking");
     click(&mut window, "Add to the queue");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
@@ -530,10 +527,7 @@ fn people_can_add_and_move_handoffs() {
     click(&mut window, "Pick on the timeline");
     click(&mut window, "Write the usage guide");
     picture(&mut window, "picking-finished");
-    click(
-        &mut window,
-        "This one checks the work of \u{201c}Write the usage guide\u{201d}",
-    );
+    click(&mut window, "Check that work");
     click(&mut window, "Add to the queue");
     wait_for_state(&mut window, &fixture, |state| {
         let run = state.runs.get("look-again");
@@ -728,7 +722,7 @@ fn projects_start_and_stop_on_their_own() {
     let mut window = open(&fixture);
     click(&mut window, "alpha");
     click(&mut window, "Stop alpha");
-    wait_for_text(&mut window, "alpha is stopped.");
+    wait_for_text(&mut window, "Stopped, so nothing new starts here.");
     for project in ["alpha", "beta"] {
         let file = fixture.path(project, "handoff.toml");
         let text = handoff(project, project, &task("a", "claude", "", ""));
@@ -808,6 +802,112 @@ fn projects_can_be_grouped_and_removed() {
     stop(&mut window, server);
 }
 
+/// Checks that the menu of a project works, and that removing it ends its agents first.
+#[test]
+fn a_right_click_opens_the_menu_of_a_project() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let slow = task("a", "claude", "", "[[attempt]]\nseconds = 60");
+    fixture.start(&mut scheduler, "slow", &slow);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "1 working");
+    let menu = |window: &mut Harness<'_, Dashboard>, choice: &str| {
+        let row = window.get_by_role_and_label(Role::Button, "alpha");
+        row.click_secondary();
+        window.run_steps(3);
+        wait_for_text(window, choice);
+        picture(window, "menu");
+        click(window, choice);
+    };
+    click(&mut window, "beta");
+    menu(&mut window, "Open its settings");
+    wait_for_text(&mut window, "Settings of alpha");
+    menu(&mut window, "Stop the project");
+    wait_for_state(&mut window, &fixture, |state| {
+        let known = state.projects.get("alpha");
+        known.is_some_and(|project| project.stopped)
+    });
+    menu(&mut window, "Remove it from ettin");
+    wait_for_text(&mut window, "An agent is working in it right now");
+    picture(&mut window, "remove-busy");
+    click(&mut window, "Remove it");
+    wait_for_state(&mut window, &fixture, |state| state.runs.is_empty());
+    assert_eq!(fixture.home.projects(), ["beta"]);
+    stop(&mut window, server);
+}
+
+/// Checks that everything about a handoff can be read, with what its agent did.
+#[test]
+fn details_are_readable() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let say: Vec<String> = (1..=12)
+        .map(|number| format!("'Step **{number}** changes `file_{number}.rs`.'"))
+        .collect();
+    let findings = "findings = [{ severity = 'minor', kind = 'technical', description = \
+        'The function `load()` in **save.rs** ignores old files.' }]";
+    let script = format!(
+        "[[attempt]]\nsay = [{}]\nunmet = true\n[[attempt]]\nsay = [{}]\n{findings}\n\
+        summary = 'All old files load again. The change is in `save.rs`.'",
+        say[..2].join(", "),
+        say.join(", ")
+    );
+    let brief = "# Goal\nLoad files of **version 1** again.\n\n- Edit only `save.rs`.\n- Keep the \
+        format.\n\n1. Read the old file.\n2. Write a new one.\n";
+    let tasks = task(
+        "fix",
+        "claude",
+        "write = ['code']\ncriteria = ['old-files-load', 'format-kept']",
+        &script,
+    );
+    let tasks = tasks.replace("Do fix.\n", brief);
+    fixture.start(&mut scheduler, "load", &tasks);
+    fixture.finish(&mut scheduler);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    window.set_size(egui::vec2(1280.0, 1700.0));
+    click(&mut window, "See more");
+    wait_for_text(&mut window, "What Claude did");
+    wait_for_text(&mut window, "Old files load");
+    wait_for_text(&mut window, "Step 12 changes");
+    picture(&mut window, "details");
+    let first = |window: &Harness<'_, Dashboard>| {
+        let steps = window.query_all_by_label_contains("Step 1 changes");
+        steps.count()
+    };
+    assert_eq!(first(&window), 0);
+    click(&mut window, "Show everything");
+    assert_eq!(first(&window), 1);
+    click(&mut window, "Attempt 1");
+    wait_for_text(&mut window, "is not met or has no evidence");
+    stop(&mut window, server);
+}
+
+/// Checks that the icon next to the clock can end the agents together with the window.
+#[test]
+fn quitting_can_stop_all_agents() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let slow = task("a", "claude", "", "[[attempt]]\nseconds = 60");
+    fixture.start(&mut scheduler, "slow", &slow);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "1 working");
+    window.state().caller().call(WindowCall::StopAndQuit);
+    common::wait_for(|| {
+        window.step();
+        server.is_finished()
+    });
+    server.join().unwrap();
+    let state = saved(&fixture);
+    assert!(state.open_attempts().next().is_none());
+    assert_eq!(state.runs["slow"].tasks[0].status, TaskStatus::Pending);
+}
+
 /// Checks that no button changes its size or moves others while the pointer is on it.
 #[test]
 fn buttons_keep_their_size() {
@@ -864,7 +964,7 @@ fn old_databases_wait_for_the_scheduler() {
     assert_eq!(problems.count(), 0);
 
     let server = serve(&fixture);
-    wait_for_text(&mut window, "alpha is stopped.");
+    wait_for_text(&mut window, "Stopped, so nothing new starts here.");
     wait_for_text(&mut window, "Stopped, 1 waiting");
     stop(&mut window, server);
 }

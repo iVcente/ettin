@@ -1602,7 +1602,7 @@ fn upgrades_stop_projects_with_waiting_work() {
     assert!(!fixture.open().state().projects["alpha"].stopped);
 }
 
-/// Checks that a project stays while an agent works on it, and that others don't wait for it later.
+/// Checks that removing a project ends its agents first, and that others don't wait for it later.
 #[test]
 fn removing_a_project_is_safe() {
     let fixture = Fixture::new();
@@ -1611,17 +1611,46 @@ fn removing_a_project_is_safe() {
     fixture.start(&mut scheduler, "first", &tasks);
     let second = format!("after = ['first']\n{tasks}");
     submit(&mut scheduler, &handoff("second", "beta", &second));
-    let remove = || Request::RemoveProject {
-        project: "alpha".to_owned(),
-    };
-    scheduler.reserve().unwrap();
-    let refused = scheduler.handle(remove()).unwrap();
-    assert!(matches!(refused, Reply::Error { .. }), "{refused:?}");
+    fixture.finish(&mut scheduler);
+    let slow = task("a", "claude", "", "[[attempt]]\nseconds = 60");
+    fixture.start(&mut scheduler, "slow", &slow);
+    scheduler.tick().unwrap();
+    let project = "alpha".to_owned();
+    let reply = request(&mut scheduler, Request::RemoveProject { project });
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
     assert!(fixture.home.project_file("alpha").exists());
 
-    fixture.finish(&mut scheduler);
-    request(&mut scheduler, remove());
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        !scheduler.state().projects.contains_key("alpha")
+    });
     let state = scheduler.state();
-    assert!(!state.runs.contains_key("first") && state.runs["second"].after.is_empty());
+    assert!(state.open_attempts().next().is_none());
+    assert_eq!(state.runs.keys().collect::<Vec<_>>(), ["second"]);
+    assert!(state.runs["second"].after.is_empty());
     assert!(!fixture.home.project_file("alpha").exists());
+    assert!(fixture.path("alpha", "code").exists());
+}
+
+/// Checks that all agents can be ended at once, and that their work goes on after the next start.
+#[test]
+fn stopped_agents_go_on_later() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let slow = "[[attempt]]\nseconds = 60\n[[attempt]]";
+    fixture.start(&mut scheduler, "night", &task("a", "claude", "", slow));
+    scheduler.tick().unwrap();
+    request(&mut scheduler, Request::Shutdown);
+    fixture.settle(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Pending, 1));
+    let note = find(&scheduler, "night", "a").resume_note.clone().unwrap();
+    assert!(note.contains("together with ettin"), "{note}");
+    scheduler.tick().unwrap();
+    assert!(scheduler.state().open_attempts().next().is_none());
+    drop(scheduler);
+
+    let mut scheduler = fixture.open();
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(find(&scheduler, "night", "a").repairs, 0);
 }

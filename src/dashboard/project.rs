@@ -3,7 +3,6 @@
 use super::art::giant_height;
 use super::needs::{Need, giant_width};
 use super::{Dashboard, Mood, Page, View, art, current_task, duration, moment, name_of, theme};
-use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Run, RunControl, Task, TaskStatus};
 use egui::{Frame, Label, Margin, Ui, vec2};
@@ -118,18 +117,10 @@ impl Dashboard {
             });
         });
         ui.horizontal(|ui| {
-            let stopped = engine::is_stopped(&self.state, project);
-            if self.is_online() && !stopped {
-                let hint = "Finishes what is running and starts nothing new here.";
-                let stop = theme::link(ui, &format!("Stop {project}")).on_hover_text(hint);
-                if stop.clicked() {
-                    let (project, stopped) = (project.to_owned(), true);
-                    self.send(Request::SetStopped { project, stopped });
-                }
-            }
             if theme::link(ui, "Project settings").clicked() {
                 self.page = Page::Options;
             }
+            self.note_stopped(ui, project);
         });
         if !needs.is_empty() {
             let text = match needs.len() {
@@ -253,7 +244,7 @@ impl Dashboard {
                 });
             });
         });
-        if theme::clickable(ui, &shown.response, &run.title, false, (16, theme::INK)) {
+        if theme::clickable(ui, &shown.response, &run.title, false, (16, theme::INK)).clicked() {
             self.open_handoff(&run.id);
         }
     }
@@ -333,11 +324,11 @@ impl Dashboard {
                             let line = title.rect.bottom() - 2.0;
                             ui.painter().hline(title.rect.x_range(), line, edge);
                         }
-                        if title.on_hover_text(&run.title).clicked() {
+                        if title.clicked() {
                             self.open_handoff(&run.id);
                         }
                     });
-                    ui.add(Label::new(text).truncate()).on_hover_text(text);
+                    ui.add(Label::new(text).truncate());
                 });
                 clicked
             })

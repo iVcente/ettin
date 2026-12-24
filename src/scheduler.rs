@@ -84,6 +84,10 @@ pub struct Scheduler {
     searched: BTreeMap<String, u64>,
     /// Whether current work finishes but nothing new starts.
     draining: bool,
+    /// Whether current work is ended too.
+    ending: bool,
+    /// The removed projects whose files couldn't be moved yet.
+    kept: BTreeSet<String>,
     /// Whether the computer is being kept awake.
     awake: bool,
     /// Held for the lifetime of the scheduler. Windows releases it after a crash.
@@ -121,6 +125,8 @@ impl Scheduler {
             launched: BTreeMap::new(),
             searched: BTreeMap::new(),
             draining: false,
+            ending: false,
+            kept: BTreeSet::new(),
             awake: false,
             _lock: lock,
         })
@@ -177,6 +183,7 @@ impl Scheduler {
     /// Returns an error if a change can't be saved. The scheduler has to stop then.
     pub fn tick(&mut self) -> Result<(), StoreError> {
         self.observe()?;
+        self.remove_closed()?;
         if !self.draining {
             self.look_outside()?;
             for id in self.reserve()? {
@@ -276,6 +283,8 @@ impl Scheduler {
             stop
         } else if cancelled {
             Some(StopReason::Cancelled)
+        } else if self.ending {
+            Some(StopReason::Shutdown)
         } else if self.find_overage(attempt) {
             Some(StopReason::PaidOverage)
         } else if self.clock.now() >= limit {
@@ -340,6 +349,7 @@ impl Scheduler {
                 detail: "The session was ended at the time limit.".to_owned(),
             },
             (Some(StopReason::Cancelled), _) => Ending::Cancelled,
+            (Some(StopReason::Shutdown), _) => Ending::Shutdown,
             (None, ending) => redact_ending(ending),
         };
         let gaps = match &ending {
@@ -601,7 +611,7 @@ impl Scheduler {
             Request::SetStopped { project, stopped } => {
                 self.commit(|state| engine::set_stopped(state, &project, stopped))?;
                 let message = if stopped {
-                    format!("'{project}' is stopped. Current attempts finish first.")
+                    format!("'{project}' is stopped. What already runs finishes first.")
                 } else {
                     format!("'{project}' is started.")
                 };
@@ -720,6 +730,12 @@ impl Scheduler {
                     "The scheduler ends after the current attempts.".to_owned(),
                 )
             }
+            // The pipe only lets the dashboard through with this one.
+            Request::Shutdown => {
+                self.draining = true;
+                self.ending = true;
+                (Ok(()), "All agents are stopped.".to_owned())
+            }
             Request::List
             | Request::Show { .. }
             | Request::Report { .. }
@@ -738,20 +754,42 @@ impl Scheduler {
         if let Some(problem) = handoff::id_problem(project) {
             return Ok(Reply::error(ErrorCode::Refused, problem));
         }
-        // The rules decide on a copy first, so a refusal moves no files.
-        let mut after = self.state.clone();
-        if let Err(error) = engine::remove_project(&mut after, project) {
-            return Ok(refusal(&error));
+        if engine::is_busy(&self.state, project) {
+            self.commit(|state| engine::close_project(state, project))?;
+            return Ok(Reply::Done {
+                message: format!("'{project}' is removed as soon as its agents have stopped."),
+            });
         }
         if let Err(error) = self.home.set_aside(project) {
             tracing::warn!(project, %error, "Could not set the files of a project aside.");
             let problem = format!("the files of '{project}' can't be moved: {error}");
             return Ok(Reply::error(ErrorCode::Refused, problem));
         }
-        self.commit(|state| state.clone_from(&after))?;
+        self.commit(|state| engine::remove_project(state, project))?;
         Ok(Reply::Done {
             message: format!("'{project}' is removed. Its own folder is untouched."),
         })
+    }
+
+    /// Removes the projects that only waited for their agents to end.
+    fn remove_closed(&mut self) -> Result<(), StoreError> {
+        let projects = self.state.projects.iter();
+        let closed: Vec<String> = projects
+            .filter(|(name, project)| project.leaving && !engine::is_busy(&self.state, name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for project in closed {
+            match self.home.set_aside(&project) {
+                Ok(()) => self.commit(|state| engine::remove_project(state, &project))?,
+                // Another program may still use a file, so it is tried again.
+                Err(error) => {
+                    if self.kept.insert(project.clone()) {
+                        tracing::warn!(project, %error, "Could not set the files of a project aside.");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adds the handoffs in `texts`, submitted by `by`, or none of them if one is refused.
@@ -1026,7 +1064,7 @@ fn redact_ending(ending: Ending) -> Ending {
         Ending::NeverStarted { detail } => Ending::NeverStarted {
             detail: shorten(&detail),
         },
-        Ending::Quota { .. } | Ending::Cancelled => ending,
+        Ending::Quota { .. } | Ending::Cancelled | Ending::Shutdown => ending,
     }
 }
 
@@ -1047,7 +1085,6 @@ fn refusal(error: &EngineError) -> Reply {
         | EngineError::NotAcceptable { .. }
         | EngineError::Cancelled(_)
         | EngineError::Started(_)
-        | EngineError::ProjectBusy(_)
         | EngineError::SeveralTasks(_)
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
         EngineError::BadChoice(_) | EngineError::Circle(_) => ErrorCode::Refused,

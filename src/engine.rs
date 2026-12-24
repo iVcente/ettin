@@ -77,9 +77,6 @@ pub enum EngineError {
     /// Instructions can only be changed for a run with one task.
     #[error("handoff '{0}' has several tasks, submit a new handoff instead")]
     SeveralTasks(String),
-    /// A project can't go while an agent works on it.
-    #[error("an agent is still working on '{0}', stop the project and wait until it is done")]
-    ProjectBusy(String),
     /// Runs that wait for each other would never start.
     #[error("handoff '{0}' would wait for itself")]
     Circle(String),
@@ -249,22 +246,28 @@ pub fn set_group(state: &mut State, project: &str, group: Option<String>) {
     known.group = group;
 }
 
-/// Forgets `project` with all its runs and attempts.
-///
-/// # Errors
-///
-/// Returns an error if an agent works on one of its runs.
-pub fn remove_project(state: &mut State, project: &str) -> Result<(), EngineError> {
-    let of_project = |run: &str| {
-        let run = state.runs.get(run);
+/// Returns true if an agent works on a run of `project`.
+pub fn is_busy(state: &State, project: &str) -> bool {
+    let mut open = state.open_attempts();
+    open.any(|attempt| {
+        let run = state.runs.get(&attempt.run);
         run.is_some_and(|run| run.project == project)
-    };
-    if state
-        .open_attempts()
-        .any(|attempt| of_project(&attempt.run))
-    {
-        return Err(EngineError::ProjectBusy(project.to_owned()));
+    })
+}
+
+/// Ends everything that is left to do in `project`, so that it can be removed.
+pub fn close_project(state: &mut State, project: &str) {
+    let known = state.projects.entry(project.to_owned()).or_default();
+    known.stopped = true;
+    known.leaving = true;
+    let runs = state.runs.values_mut();
+    for run in runs.filter(|run| run.project == project && !run.is_over()) {
+        run.control = RunControl::Cancelled;
     }
+}
+
+/// Forgets `project` with all its runs and attempts, which must have ended.
+pub fn remove_project(state: &mut State, project: &str) {
     let (gone, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut state.runs)
         .into_iter()
         .partition(|(_, run)| run.project == project);
@@ -278,7 +281,6 @@ pub fn remove_project(state: &mut State, project: &str) -> Result<(), EngineErro
         .attempts
         .retain(|_, attempt| !gone.contains_key(&attempt.run));
     state.projects.remove(project);
-    Ok(())
 }
 
 /// Records that a person approved the plan with `digest`. Approving again opens a new time window.
@@ -1014,6 +1016,15 @@ fn apply_to_task(
             task.status = TaskStatus::Partial;
             task.outcome =
                 "Ended in the middle of the work, because the run was cancelled.".to_owned();
+        }
+        Ending::Shutdown => {
+            task.status = TaskStatus::Pending;
+            task.resume_note = Some(
+                "The user ended the previous session in the middle of the work, together with ettin."
+                    .to_owned(),
+            );
+            task.outcome =
+                "You stopped all agents, so it goes on when ettin runs again.".to_owned();
         }
     }
 }

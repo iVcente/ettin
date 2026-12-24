@@ -1,6 +1,8 @@
 //! The adapter of Claude Code in its non-interactive mode.
 
-use super::{Adapter, CHECK_TIMEOUT, Job, Session, early_end, parse_result, schema, talk};
+use super::{
+    Adapter, CHECK_TIMEOUT, Job, Session, Step, early_end, parse_result, schema, short_path, talk,
+};
 use crate::host::Exit;
 use crate::model::{Access, Ending};
 use jiff::Timestamp;
@@ -119,6 +121,48 @@ impl Adapter for Claude {
             judge_failure(&error, &last["api_error_status"], &limit, text.trim())
         });
         Session { ending, overage }
+    }
+
+    fn read_steps(&self, line: &str) -> Vec<Step> {
+        let event: Value = serde_json::from_str(line).unwrap_or_default();
+        let parts = event["message"]["content"].as_array();
+        parts.into_iter().flatten().filter_map(read_part).collect()
+    }
+}
+
+/// Returns what one part of a message says, or nothing for thoughts and the final result.
+fn read_part(part: &Value) -> Option<Step> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    match part["type"].as_str()? {
+        "text" => Some(Step::Said(text(&part["text"]))),
+        "tool_use" => {
+            let input = &part["input"];
+            let file = short_path(&text(&input["file_path"]));
+            Some(match part["name"].as_str()? {
+                "StructuredOutput" => return None,
+                "Read" => Step::did("Read", file),
+                "Edit" => Step::did("Changed", file),
+                "Write" => Step::did("Wrote", file),
+                "Glob" | "Grep" => Step::did("Looked for", text(&input["pattern"])),
+                "mcp__ettin__run_check" => Step::did("Ran the check", text(&input["name"])),
+                other => Step::did("Used", other),
+            })
+        }
+        "tool_result" => {
+            let content = &part["content"];
+            let parts = content.as_array().into_iter().flatten();
+            let parts: Vec<String> = parts.map(|part| text(&part["text"])).collect();
+            let answer = text(content) + &parts.join("\n");
+            // This only confirms the result, which has its own place.
+            if answer.starts_with("Structured output provided") {
+                return None;
+            }
+            Some(Step::Got {
+                text: answer,
+                failed: part["is_error"] == true,
+            })
+        }
+        _ => None,
     }
 }
 

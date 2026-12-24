@@ -84,6 +84,8 @@ struct Step {
     findings: Vec<Finding>,
     /// The summary to report.
     summary: Option<String>,
+    /// What to say on the way.
+    say: Vec<String>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -216,6 +218,9 @@ fn print_result(dialect: Dialect, result: WorkerResult) -> Result<(), Box<dyn Er
 
 /// Edits files, runs checks and waits, as `step` says.
 fn act(step: &Step) -> Result<(), Box<dyn Error>> {
+    for text in &step.say {
+        print_event(&FakeEvent::Message { text: text.clone() })?;
+    }
     write_files(&step.edit)?;
     let program = std::env::var_os(PROGRAM_VARIABLE).ok_or("no program to call checks with")?;
     let folder = PathBuf::from(std::env::var_os(ATTEMPT_VARIABLE).ok_or("not inside an attempt")?);

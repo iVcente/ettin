@@ -73,16 +73,19 @@ impl eframe::App for Program {
 
 /// Puts the icon with its menu next to the clock.
 fn add_to_tray(picture: &Icon, caller: &Caller) -> Result<TrayIcon, Box<dyn Error>> {
-    let (open, quit) = (
+    let (open, quit, end) = (
         MenuItem::new("Open ettin", true, None),
         MenuItem::new("Quit (agents keep working)", true, None),
+        MenuItem::new("Quit and stop all agents", true, None),
     );
-    let menu = Menu::with_items(&[&open, &quit])?;
-    let quit = quit.id().clone();
+    let menu = Menu::with_items(&[&open, &quit, &end])?;
+    let (quit, end) = (quit.id().clone(), end.id().clone());
     let menu_caller = caller.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         menu_caller.call(if event.id == quit {
             WindowCall::Quit
+        } else if event.id == end {
+            WindowCall::StopAndQuit
         } else {
             WindowCall::Show
         });

@@ -1,6 +1,8 @@
 //! The adapter of the Codex command line in its non-interactive mode.
 
-use super::{Adapter, CHECK_TIMEOUT, Job, Session, early_end, parse_result, talk};
+use super::{
+    Adapter, CHECK_TIMEOUT, Job, Session, Step, early_end, parse_result, short_path, talk,
+};
 use crate::host::{self, Exit};
 use crate::model::{Access, Ending};
 use crate::process;
@@ -142,6 +144,54 @@ impl Adapter for Codex {
         Session {
             ending,
             overage: None,
+        }
+    }
+
+    fn read_steps(&self, line: &str) -> Vec<Step> {
+        let event: Value = serde_json::from_str(line).unwrap_or_default();
+        let item = &event["item"];
+        if event["type"] != "item.completed" {
+            return Vec::new();
+        }
+        match item["type"].as_str() {
+            Some("agent_message") => {
+                let message = text(&item["text"]);
+                // The last message is the result, which has its own place.
+                let is_result =
+                    serde_json::from_str::<Value>(&message).is_ok_and(|result| result.is_object());
+                if is_result {
+                    Vec::new()
+                } else {
+                    vec![Step::Said(message)]
+                }
+            }
+            Some("command_execution") => {
+                let command = text(&item["command"]);
+                // Every command goes through the same shell, which tells nothing.
+                let inner = command.split_once(" -Command ").map(|(_, inner)| inner);
+                vec![
+                    Step::did("Ran", inner.unwrap_or(&command).trim_matches('"')),
+                    Step::Got {
+                        text: text(&item["aggregated_output"]),
+                        failed: item["exit_code"].as_i64().is_some_and(|code| code != 0),
+                    },
+                ]
+            }
+            Some("file_change") => {
+                let changes = item["changes"].as_array().into_iter().flatten();
+                changes
+                    .map(|change| Step::did("Changed", short_path(&text(&change["path"]))))
+                    .collect()
+            }
+            Some("mcp_tool_call") if item["tool"] == "run_check" => {
+                vec![Step::did("Ran the check", text(&item["arguments"]["name"]))]
+            }
+            Some("mcp_tool_call") => vec![Step::did("Used", text(&item["tool"]))],
+            Some("error") => vec![Step::Got {
+                text: text(&item["message"]),
+                failed: true,
+            }],
+            _ => Vec::new(),
         }
     }
 }

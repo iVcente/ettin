@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Fixture, find, progress, submit, task, wait_for};
+use ettin::adapter::{self, Step};
 use ettin::config::AdapterKind;
 use ettin::host::{self, Exit, Launch};
 use ettin::ipc::{ErrorCode, Reply, Request};
@@ -316,4 +317,69 @@ fn models_are_chosen_in_order() {
 fn scheduler_digest(fixture: &Fixture) -> String {
     let store = ettin::store::Store::open_read_only(&fixture.home.database()).unwrap();
     store.load().unwrap().runs["night"].digest.clone()
+}
+
+/// Checks that people can read what an agent said and did, but not its result a second time.
+#[test]
+fn output_becomes_steps() {
+    let did = |action: &str, target: &str| Step::Did {
+        action: action.to_owned(),
+        target: target.to_owned(),
+    };
+    let got = |text: &str, failed| Step::Got {
+        text: text.to_owned(),
+        failed,
+    };
+    let message = |content: Value| json!({"type": "assistant", "message": {"content": content}});
+    let item = |item: Value| json!({"type": "item.completed", "item": item});
+    let claude = [
+        json!({"type": "system", "subtype": "init"}),
+        message(json!([
+            {"type": "thinking", "thinking": "hm"},
+            {"type": "text", "text": "I **read** it."},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": r"C:\Work\code\src\save.rs"}},
+        ])),
+        message(json!([
+            {"type": "tool_result", "content": "1\tlet a;"},
+            {"type": "tool_result", "content": [{"type": "text", "text": "no"}], "is_error": true},
+        ])),
+        message(json!([
+            {"type": "tool_use", "name": "mcp__ettin__run_check", "input": {"name": "build"}},
+            {"type": "tool_use", "name": "StructuredOutput", "input": {}},
+        ])),
+    ];
+    let codex = [
+        json!({"type": "item.started", "item": {"type": "command_execution", "command": "ls"}}),
+        item(json!({"type": "agent_message", "text": "I look."})),
+        item(
+            json!({"type": "command_execution", "aggregated_output": "gone\n", "exit_code": 1,
+            "command": r#""C:\shell.exe" -Command "Get-Item a""#}),
+        ),
+        item(json!({"type": "file_change", "changes": [{"path": r"C:\Work\a.md"}]})),
+        item(json!({"type": "agent_message", "text": "{\"status\": \"done\"}"})),
+    ];
+    let steps = |kind, lines: &[Value]| -> Vec<Step> {
+        let adapter = adapter::adapter(kind);
+        let lines = lines.iter().map(Value::to_string);
+        lines.flat_map(|line| adapter.read_steps(&line)).collect()
+    };
+    assert_eq!(
+        steps(AdapterKind::Claude, &claude),
+        [
+            Step::Said("I **read** it.".to_owned()),
+            did("Read", "src/save.rs"),
+            got("1\tlet a;", false),
+            got("no", true),
+            did("Ran the check", "build"),
+        ]
+    );
+    assert_eq!(
+        steps(AdapterKind::Codex, &codex),
+        [
+            Step::Said("I look.".to_owned()),
+            did("Ran", "Get-Item a"),
+            got("gone\n", true),
+            did("Changed", "Work/a.md"),
+        ]
+    );
 }

@@ -8,7 +8,7 @@ use crate::handoff;
 use crate::ipc::Request;
 use crate::model::Run;
 use crate::setup::Wish;
-use egui::{CentralPanel, Frame, Margin, ScrollArea, Stroke, TextEdit, Ui, vec2};
+use egui::{Align2, CentralPanel, Frame, Margin, ScrollArea, Stroke, TextEdit, Ui, vec2};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -19,6 +19,9 @@ use theme::Tone;
 
 /// How many days ahead a handoff can start.
 const DAYS: usize = 14;
+
+/// The height of the row with the day and the time.
+const ROW: f32 = 44.0;
 
 /// When a handoff starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +327,9 @@ impl Dashboard {
         }
         if form.when == When::At {
             ui.horizontal(|ui| {
+                // The list and the field next to it have the same height.
+                ui.set_min_height(ROW);
+                ui.spacing_mut().interact_size.y = ROW;
                 let name = |days: usize| match days {
                     0 => "Today".to_owned(),
                     1 => "Tomorrow".to_owned(),
@@ -332,12 +338,14 @@ impl Dashboard {
                 let shown = name(form.day);
                 let list = theme::list("day", &shown).width(150.0);
                 list.show_ui(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 34.0;
                     for day in 0..DAYS {
                         ui.selectable_value(&mut form.day, day, name(day));
                     }
                 });
                 let label = ui.label("at");
                 let field = theme::field(TextEdit::singleline(&mut form.time));
+                let field = field.min_size(vec2(0.0, ROW)).align(Align2::LEFT_CENTER);
                 ui.add(field.desired_width(80.0)).labelled_by(label.id);
             });
         }
@@ -364,7 +372,7 @@ impl Dashboard {
             });
         });
         let name = name_of(provider);
-        theme::clickable(ui, &shown.response, &name, chosen, (14, color))
+        theme::clickable(ui, &shown.response, &name, chosen, (14, color)).clicked()
     }
 
     /// Draws the timeline that picks what comes first. Returns false if the form was given up.
@@ -421,13 +429,22 @@ impl Dashboard {
             "Click a handoff to add it or take it away. Yellow ones come first.",
         );
         ui.add_space(8.0);
-        if let ([name], 1) = (names.as_slice(), form.tasks) {
-            let title = format!("This one checks the work of {name}");
-            let hint = "If it finds a problem, that work goes back once to be fixed. It changes nothing \
-                itself.";
-            if let Some(checks) = theme::switch(ui, &title, hint, form.checks) {
-                form.checks = checks;
-            }
+        if names.len() == 1 && form.tasks == 1 {
+            ui.label(theme::strong("What should it do then?", 19.0));
+            ui.columns(
+                if ui.available_width() > 640.0 { 2 } else { 1 },
+                |columns| {
+                    let build = "Starts once that work is done, and may change files.";
+                    if theme::option(&mut columns[0], "Go on from there", build, !form.checks) {
+                        form.checks = false;
+                    }
+                    let check = "Only reads. A problem sends that work back once.";
+                    let last = columns.last_mut().expect("there is at least one column");
+                    if theme::option(last, "Check that work", check, form.checks) {
+                        form.checks = true;
+                    }
+                },
+            );
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {

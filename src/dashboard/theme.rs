@@ -42,8 +42,8 @@ pub const GRAY: Color32 = Color32::from_rgb(0x55, 0x52, 0x4A);
 /// Failures on [`PAPER`].
 pub const RED: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
 
-/// Fields and lists below the pointer.
-const HOVERED: Color32 = Color32::from_rgb(0xEB, 0xE7, 0xF0);
+/// Sunken surfaces on [`PAPER`], and fields and lists below the pointer.
+pub const WASH: Color32 = Color32::from_rgb(0xF0, 0xED, 0xF6);
 
 /// The name of the font for titles and buttons.
 const STRONG: &str = "strong";
@@ -143,8 +143,8 @@ impl Tone {
         visuals.interact_cursor = Some(CursorIcon::PointingHand);
         for (state, fill) in [
             (&mut widgets.inactive, PAPER),
-            (&mut widgets.hovered, HOVERED),
-            (&mut widgets.active, HOVERED),
+            (&mut widgets.hovered, WASH),
+            (&mut widgets.active, WASH),
             (&mut widgets.open, PAPER),
         ] {
             state.bg_fill = fill;
@@ -259,6 +259,19 @@ pub fn note(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add(Label::new(text).wrap())
 }
 
+/// Draws a short `text` on a small area of color.
+pub fn chip(ui: &mut Ui, text: &str, fill: Color32, color: Color32) {
+    let room = ui.available_width() - 16.0;
+    let text = egui::WidgetText::from(strong(text, 14.5).color(color));
+    let cut = Some(egui::TextWrapMode::Truncate);
+    let text = text.into_galley(ui, cut, room, TextStyle::Body);
+    let size = text.size() + vec2(16.0, 2.0);
+    let (area, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.text()));
+    ui.painter().rect_filled(area, 6, fill);
+    ui.painter().galley(area.min + vec2(8.0, 1.0), text, color);
+}
+
 /// Draws the button of the main action.
 pub fn action(ui: &mut Ui, text: &str) -> Response {
     let looks = Tone::of(ui).action();
@@ -348,13 +361,19 @@ pub fn option(ui: &mut Ui, title: &str, hint: &str, chosen: bool) -> bool {
         ui.label(strong(title, 18.0).color(text));
         ui.add(Label::new(RichText::new(hint).size(15.0).color(text)).wrap());
     });
-    clickable(ui, &shown.response, title, chosen, (12, text))
+    clickable(ui, &shown.response, title, chosen, (12, text)).clicked()
 }
 
-/// Makes a drawn `area` a button called `name`, and returns true if it was clicked.
+/// Makes a drawn `area` a button called `name`.
 ///
 /// The `look` is how round its corners are and the color of the text on it.
-pub fn clickable(ui: &Ui, area: &Response, name: &str, chosen: bool, look: (u8, Color32)) -> bool {
+pub fn clickable(
+    ui: &Ui,
+    area: &Response,
+    name: &str,
+    chosen: bool,
+    look: (u8, Color32),
+) -> Response {
     let (round, color) = look;
     let response = ui
         .interact(area.rect, area.id.with("click"), egui::Sense::click())
@@ -371,7 +390,7 @@ pub fn clickable(ui: &Ui, area: &Response, name: &str, chosen: bool, look: (u8, 
     if response.hovered() {
         tint(ui, area.rect, round, color);
     }
-    response.clicked()
+    response
 }
 
 /// Returns `field` with the look of all text fields.
@@ -402,6 +421,36 @@ pub fn switch(ui: &mut Ui, title: &str, hint: &str, value: bool) -> Option<bool>
 pub fn checkbox(ui: &mut Ui, value: &mut bool, title: RichText) -> Response {
     let response = ui.checkbox(value, title);
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Draws an entry of a menu, and returns true if it was clicked.
+pub fn entry(ui: &mut Ui, text: &str) -> bool {
+    let looks = [Look::filled(PAPER, INK), Look::filled(WASH, INK)];
+    button(ui, text, 16.0, vec2(190.0, 38.0), looks).clicked()
+}
+
+/// Draws the round button that starts or stops something, around `center`.
+///
+/// It shows a triangle while that is `stopped`, and a square otherwise.
+pub fn switch_button(ui: &Ui, center: Pos2, name: &str, stopped: bool, color: Color32) -> Response {
+    let area = Rect::from_center_size(center, vec2(30.0, 30.0));
+    let id = ui.scope_id().with(("switch", name));
+    let response = ui.interact(area, id, egui::Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        painter.circle_filled(center, 15.0, color.gamma_multiply(0.18));
+    }
+    painter.circle_stroke(center, 14.0, Stroke::new(1.5, color));
+    if stopped {
+        let points = [vec2(-3.5, -5.5), vec2(6.0, 0.0), vec2(-3.5, 5.5)];
+        let points = points.map(|point| center + point).to_vec();
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    } else {
+        painter.rect_filled(Rect::from_center_size(center, vec2(9.0, 9.0)), 1, color);
+    }
+    response
 }
 
 /// Paints a small arrow around `center` that points down if `open`, and to the right otherwise.
@@ -449,7 +498,7 @@ fn install_fonts(context: &egui::Context) {
     let inside = fonts.families[&FontFamily::Proportional].clone();
     let folder = std::env::var_os("WINDIR").map_or_else(PathBuf::new, PathBuf::from);
     for (family, weight, file) in [
-        (FontFamily::Proportional, 400.0, "segoeui.ttf"),
+        (FontFamily::Proportional, 450.0, "segoeui.ttf"),
         (FontFamily::Name(STRONG.into()), 600.0, "seguisb.ttf"),
     ] {
         let name = format!("Instrument Sans {weight}");
@@ -491,6 +540,10 @@ pub fn install(context: &egui::Context) {
         .into();
         // Selectable text would swallow the clicks on rows.
         style.interaction.selectable_labels = false;
+        // Every hint takes the same time to appear, also right after another one.
+        style.interaction.tooltip_delay = 0.4;
+        style.interaction.tooltip_grace_time = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
         style.spacing.item_spacing = vec2(12.0, 8.0);
         style.spacing.button_padding = vec2(16.0, 7.0);
         style.spacing.icon_width = 22.0;

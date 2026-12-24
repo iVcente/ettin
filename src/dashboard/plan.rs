@@ -1,9 +1,12 @@
 //! The plan of a task: everything that an approval allows.
 
 use super::setup::{choose_effort, choose_model};
-use super::{name_of, theme};
+use super::{markdown, name_of, sentence, theme};
 use crate::model::{Access, Machine, ModelChoice, Task, TaskSpec};
-use egui::{Label, Ui};
+use egui::{Frame, Label, Margin, Ui};
+
+/// The room for the name of a fact on the left.
+const NAMES: f32 = 120.0;
 
 /// Draws what `task` is allowed to do, and lets a person change the `choice` that is still open.
 pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<&mut ModelChoice>) {
@@ -15,20 +18,22 @@ pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<&mut ModelChoic
         Machine::Quiet => ", needs the machine for itself",
     };
     let name = name_of(&spec.provider);
-    ui.label(theme::strong(
-        format!("{} with {name}{machine}", spec.id),
-        18.0,
-    ));
     match choice {
-        Some(choice) => show_choice(ui, spec, choice),
-        None => {
-            theme::note(ui, "Model");
-            ui.label(task.choice.to_string());
+        Some(choice) => {
+            ui.label(theme::strong(
+                format!("{} with {name}{machine}", spec.id),
+                18.0,
+            ));
+            show_choice(ui, spec, choice);
         }
+        None => fact(ui, "Model", |ui| {
+            ui.add(Label::new(format!("{}{machine}", task.choice)).wrap());
+        }),
     }
     let mut line = |label: &str, text: String| {
-        theme::note(ui, label);
-        ui.add(Label::new(text).wrap());
+        fact(ui, label, |ui| {
+            ui.add(Label::new(text).wrap().selectable(true));
+        });
     };
     if !spec.depends_on.is_empty() {
         line("Starts after", spec.depends_on.join(", "));
@@ -45,12 +50,32 @@ pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<&mut ModelChoic
     }
     for (name, check) in &spec.checks {
         let command = format!("{} {}", check.program.display(), check.args.join(" "));
-        line(&format!("Check '{name}' runs"), command);
+        line(&format!("Check {name}"), command);
     }
     if !spec.criteria.is_empty() {
-        line("Done when", spec.criteria.join(", "));
+        let criteria = spec.criteria.iter().map(|id| sentence(id));
+        line("Done when", criteria.collect::<Vec<_>>().join("\n"));
     }
-    line("Instructions", spec.brief.trim().to_owned());
+    fact(ui, "Instructions", |_| {});
+    let frame = Frame::new()
+        .fill(theme::WASH)
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(18, 14));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        markdown::show(ui, spec.brief.trim());
+    });
+}
+
+/// Draws a fact with its `name` on the left.
+fn fact(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.scope(|ui| {
+            ui.set_width(NAMES);
+            theme::note(ui, name);
+        });
+        ui.vertical(contents);
+    });
 }
 
 /// Draws the model and the effort of `spec`. What the handoff says is shown, but can't be changed.
