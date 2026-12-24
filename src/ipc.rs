@@ -8,6 +8,7 @@ use crate::model::{Attempt, ModelChoice};
 use crate::process;
 use crate::report::RunView;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -112,6 +113,24 @@ pub enum Request {
         /// The task.
         task: String,
     },
+    /// Change what a run waits for. Refused like an approval.
+    Arrange {
+        /// The run.
+        run: String,
+        /// The runs that have to succeed first.
+        after: Vec<String>,
+        /// The time before which nothing starts.
+        start_at: Option<Timestamp>,
+    },
+    /// Give a task that isn't done to another provider. Refused like an approval.
+    HandOver {
+        /// The run.
+        run: String,
+        /// The task.
+        task: String,
+        /// The provider.
+        provider: String,
+    },
     /// Decide whether new runs of a project start by themselves. Refused like an approval.
     SetAutomatic {
         /// The project.
@@ -126,7 +145,11 @@ impl Request {
     fn needs_person(&self) -> bool {
         matches!(
             self,
-            Self::Approve { .. } | Self::Accept { .. } | Self::SetAutomatic { .. }
+            Self::Approve { .. }
+                | Self::Accept { .. }
+                | Self::Arrange { .. }
+                | Self::HandOver { .. }
+                | Self::SetAutomatic { .. }
         )
     }
 }

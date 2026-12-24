@@ -150,6 +150,7 @@ project = "example"
 title = "Fix the loader"
 window_hours = 10            # optional, counted from the start of the first task
 after = ["example-000"]      # optional, runs that have to succeed first
+start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
 snapshot = ["code"]          # optional, saves the uncommitted state right before the run for reviewers
 documents = ["planning/loader.md"] # optional, copied into the run and readable by every task
 

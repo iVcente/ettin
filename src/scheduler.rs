@@ -632,6 +632,37 @@ impl Scheduler {
                     message,
                 )
             }
+            // The pipe only lets the dashboard through with this one.
+            Request::Arrange {
+                run,
+                after,
+                start_at,
+            } => {
+                let message = format!("Run '{run}' has a new place.");
+                (
+                    self.commit(|state| engine::arrange(state, &run, after, start_at))?,
+                    message,
+                )
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::HandOver {
+                run,
+                task,
+                provider,
+            } => {
+                let Some(known) = self.settings.providers.get(&provider) else {
+                    let problem = format!("there is no provider '{provider}'");
+                    return Ok(Reply::error(ErrorCode::NotFound, problem));
+                };
+                let default = known.default_choice();
+                let message = format!("{provider} takes over task '{task}' of run '{run}'.");
+                (
+                    self.commit(|state| {
+                        engine::hand_over(state, &run, &task, &provider, default, &limits)
+                    })?,
+                    message,
+                )
+            }
             Request::ResumeProvider { provider } => {
                 let message = format!("Provider '{provider}' can be used again.");
                 (
@@ -969,8 +1000,9 @@ fn refusal(error: &EngineError) -> Reply {
         | EngineError::NotRetryable { .. }
         | EngineError::NotAcceptable { .. }
         | EngineError::Cancelled(_)
+        | EngineError::Started(_)
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
-        EngineError::BadChoice(_) => ErrorCode::Refused,
+        EngineError::BadChoice(_) | EngineError::Circle(_) => ErrorCode::Refused,
     };
     Reply::error(code, error.to_string())
 }

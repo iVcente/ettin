@@ -296,6 +296,9 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
     if !run.after.is_empty() {
         line(format!("Starts after {}.\n", run.after.join(", ")));
     }
+    if let Some(at) = run.start_at {
+        line(format!("Starts at {} or later.\n", local(at)));
+    }
     if run.automatic {
         line("Approved automatically, because the project is set up that way.\n".to_owned());
     }

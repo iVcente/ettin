@@ -55,7 +55,7 @@ pub struct CheckCommand {
     pub workspace: String,
 }
 
-/// The approved description of a task. It never changes after submission.
+/// The approved description of a task. Only a person can change it after submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSpec {
     /// The ID, unique within its run.
@@ -222,6 +222,9 @@ pub struct Run {
     /// The runs that have to succeed first.
     #[serde(default)]
     pub after: Vec<String>,
+    /// The time before which nothing starts.
+    #[serde(default)]
+    pub start_at: Option<Timestamp>,
     /// When the time window opened, which is the start of the first attempt or a later approval.
     #[serde(default)]
     pub window_from: Option<Timestamp>,

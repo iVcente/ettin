@@ -48,6 +48,9 @@ pub struct Handoff {
     /// Runs that have to succeed first. Without any, the run may work next to others.
     #[serde(default)]
     pub after: Vec<String>,
+    /// The time before which nothing starts, such as `2026-12-24T23:00`. Without an offset it is
+    /// the local time of this computer.
+    pub start_at: Option<String>,
     /// Workspaces whose state right before the run is saved for reviewers.
     #[serde(default)]
     pub snapshot: Vec<String>,
@@ -261,6 +264,15 @@ pub fn resolve(
             });
         }
     }
+    let start_at = handoff.start_at.as_deref().and_then(|text| {
+        let time = read_time(text);
+        if time.is_none() {
+            problems.push(format!(
+                "'{text}' is no time, write it like 2026-12-24T23:00"
+            ));
+        }
+        time
+    });
     if let Some(stuck) = find_cycle(&handoff.tasks, &known) {
         problems.push(format!(
             "these tasks wait for each other: {}",
@@ -280,6 +292,7 @@ pub fn resolve(
         approved_at: None,
         automatic: false,
         after: handoff.after,
+        start_at,
         window_from: None,
         snapshot,
         window_hours: handoff.window_hours,
@@ -289,6 +302,15 @@ pub fn resolve(
             .map(|spec| new_task(spec, providers))
             .collect(),
     })
+}
+
+/// Reads a time with an offset, or a local time without one.
+fn read_time(text: &str) -> Option<Timestamp> {
+    let local = || {
+        let time = text.parse().ok()?;
+        jiff::tz::TimeZone::system().to_timestamp(time).ok()
+    };
+    text.parse().ok().or_else(local)
 }
 
 /// Returns the existing folders of `project` by name and reports the others.
@@ -494,6 +516,7 @@ fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> Strin
         let order = serde_json::to_vec(&(&handoff.after, &handoff.snapshot));
         bytes.extend(order.expect("lists of names can be represented"));
     }
+    bytes.extend(handoff.start_at.iter().flat_map(|time| time.bytes()));
     crate::files::hex(&Sha256::digest(bytes))
 }
 

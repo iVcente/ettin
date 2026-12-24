@@ -30,6 +30,7 @@ id = "loader-fix"            # letters, digits, - and _, never used before
 project = "PROJECT"
 title = "Fix the loader"
 after = ["file-format"]      # optional, runs that have to succeed first
+start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
 window_hours = 10            # optional, no new work starts later than this after the run began
 documents = ["planning/loader.md"] # optional, every task can read a copy
 snapshot = ["code"]          # optional, saves the state before the run for reviewers

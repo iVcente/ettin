@@ -11,7 +11,7 @@ use crate::model::{
     Workspace,
 };
 use jiff::Timestamp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// The repairs a task gets without anyone asking.
@@ -47,7 +47,7 @@ pub enum EngineError {
     #[error("the approval doesn't match the stored plan of run '{0}'")]
     ApprovalMismatch(String),
     /// Only tasks that ended without success can be retried.
-    #[error("task '{task}' is {status}, only partial or blocked tasks can be retried")]
+    #[error("task '{task}' is {status}, so there is nothing to try again")]
     NotRetryable {
         /// The task.
         task: String,
@@ -68,6 +68,12 @@ pub enum EngineError {
     /// Nothing can be done with a cancelled run.
     #[error("run '{0}' was cancelled, submit the work under a new ID")]
     Cancelled(String),
+    /// What a run waits for only matters before it starts.
+    #[error("run '{0}' has already started, so its place can't change")]
+    Started(String),
+    /// Runs that wait for each other would never start.
+    #[error("run '{0}' would wait for itself")]
+    Circle(String),
 }
 
 /// What keeps a pending task from starting.
@@ -86,6 +92,8 @@ pub enum Wait {
         /// Where it stands, for people.
         stage: &'static str,
     },
+    /// The run starts later.
+    Start(Timestamp),
     /// The time window of the run is over.
     WindowClosed,
     /// Another task has to be done first.
@@ -141,6 +149,7 @@ impl fmt::Display for Wait {
             Self::Paused => write!(f, "the run is paused"),
             Self::Cancelled => write!(f, "the run was cancelled"),
             Self::Run { run, stage } => write!(f, "waiting for run '{run}', which {stage}"),
+            Self::Start(at) => write!(f, "starts at {}", local(*at)),
             Self::WindowClosed => {
                 write!(f, "the time window is over, a new approval opens it again")
             }
@@ -338,6 +347,81 @@ pub fn retry(
     Ok(())
 }
 
+/// Changes what `run` waits for, as long as nothing of it was started.
+///
+/// # Errors
+///
+/// Returns an error if a run doesn't exist, if `run` was started or cancelled, or if it would wait
+/// for itself in the end.
+pub fn arrange(
+    state: &mut State,
+    run: &str,
+    after: Vec<String>,
+    start_at: Option<Timestamp>,
+) -> Result<(), EngineError> {
+    let mut open: Vec<&String> = after.iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = open.pop() {
+        if id == run {
+            return Err(EngineError::Circle(run.to_owned()));
+        }
+        if seen.insert(id) {
+            let other = state.runs.get(id);
+            open.extend(
+                &other
+                    .ok_or_else(|| EngineError::UnknownRun(id.clone()))?
+                    .after,
+            );
+        }
+    }
+    let run = open_run_mut(state, run)?;
+    if run.tasks.iter().any(|task| task.attempts > 0) {
+        return Err(EngineError::Started(run.id.clone()));
+    }
+    run.after = after;
+    run.start_at = start_at;
+    Ok(())
+}
+
+/// Gives a task that isn't done to another provider, which goes on with the files as they are.
+///
+/// A model belongs to one provider, so the task gets the `default` of the new one.
+///
+/// # Errors
+///
+/// Returns an error if the task doesn't exist, is active or done, or used all its retries, or its
+/// run was cancelled.
+pub fn hand_over(
+    state: &mut State,
+    run: &str,
+    task: &str,
+    provider: &str,
+    default: ModelChoice,
+    limits: &Limits,
+) -> Result<(), EngineError> {
+    open_run_mut(state, run)?;
+    let status = task_mut(state, run, task)?.status;
+    match status {
+        TaskStatus::Partial | TaskStatus::Blocked => retry(state, run, task, None, limits)?,
+        TaskStatus::Pending => {}
+        TaskStatus::Active | TaskStatus::Done => {
+            return Err(EngineError::NotRetryable {
+                task: task.to_owned(),
+                status,
+            });
+        }
+    }
+    let task = task_mut(state, run, task)?;
+    task.spec.provider = provider.to_owned();
+    task.spec.wanted = ModelChoice::default();
+    task.choice = default;
+    task.not_before = None;
+    task.launch_failures = 0;
+    task.transient_failures = 0;
+    task.outcome = format!("Handed over to {provider}.");
+    Ok(())
+}
+
 /// Lets a halted or paused provider be used again.
 ///
 /// # Errors
@@ -374,6 +458,11 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
                 stage: other.map_or("is gone", unfinished_stage),
             });
         }
+    }
+    if let Some(at) = run.start_at
+        && at > now
+    {
+        return Some(Wait::Start(at));
     }
     if run.deadline().is_some_and(|deadline| now >= deadline) {
         return Some(Wait::WindowClosed);
@@ -437,7 +526,7 @@ pub fn has_work(state: &State, now: Timestamp) -> bool {
         task.status == TaskStatus::Pending
             && matches!(
                 waiting_reason(state, run, task, now),
-                None | Some(Wait::Backoff(_) | Wait::ProviderPaused { .. })
+                None | Some(Wait::Start(_) | Wait::Backoff(_) | Wait::ProviderPaused { .. })
             )
     };
     let mut runs = state.runs.values();
@@ -587,7 +676,9 @@ pub fn next_wake(state: &State, now: Timestamp) -> Option<Timestamp> {
     tasks
         .filter(|(_, task)| task.status == TaskStatus::Pending)
         .filter_map(|(run, task)| match waiting_reason(state, run, task, now)? {
-            Wait::Backoff(until) | Wait::ProviderPaused { until, .. } => Some(until),
+            Wait::Start(until) | Wait::Backoff(until) | Wait::ProviderPaused { until, .. } => {
+                Some(until)
+            }
             _ => None,
         })
         .min()

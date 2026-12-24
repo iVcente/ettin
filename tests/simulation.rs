@@ -315,6 +315,86 @@ fn quota_pauses_only_its_provider() {
     assert!(prompt.contains("This is attempt 2") && prompt.contains("cut off by the provider"));
 }
 
+/// Checks that another provider can finish the work when one is at its usage limit.
+#[test]
+fn work_can_be_handed_over() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let script = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T03:00:00Z'\n[[attempt]]";
+    let tasks = task("a", "claude", "write = ['code']\nmodel = 'opus'", script)
+        + &task("b", "claude", "depends_on = ['a']", "");
+    fixture.start(&mut scheduler, "night", &tasks);
+    fixture.settle(&mut scheduler);
+    let hand_over = |provider: &str| Request::HandOver {
+        run: "night".to_owned(),
+        task: "a".to_owned(),
+        provider: provider.to_owned(),
+    };
+    let reply = request(&mut scheduler, hand_over("nobody"));
+    assert!(matches!(reply, Reply::Error { .. }));
+    let reply = request(&mut scheduler, hand_over("codex"));
+    assert!(matches!(reply, Reply::Done { .. }));
+    fixture.settle(&mut scheduler);
+    // Only the task that was handed over goes on before the reset.
+    assert!(fixture.clock.now() < time("2026-12-24T03:00:00Z"));
+    assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
+    assert_eq!(progress(&scheduler, "night", "b"), (TaskStatus::Pending, 0));
+    let work = find(&scheduler, "night", "a");
+    assert_eq!(work.spec.provider, "codex");
+    assert_ne!(work.choice.model.as_deref(), Some("opus"));
+    let reply = request(&mut scheduler, hand_over("claude"));
+    assert!(matches!(reply, Reply::Error { .. }));
+}
+
+/// Checks that a run waits for its time, and that a person can change its place until it starts.
+#[test]
+fn runs_can_be_arranged() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let quick = task("a", "claude", "", "");
+    let late = format!("start_at = '2026-12-24T04:00:00Z'\n{quick}");
+    fixture.start(&mut scheduler, "late", &late);
+    fixture.start(&mut scheduler, "first", &quick);
+    fixture.start(&mut scheduler, "second", &quick);
+    let arrange = |run: &str, after: &[&str], start_at| Request::Arrange {
+        run: run.to_owned(),
+        after: after.iter().map(ToString::to_string).collect(),
+        start_at,
+    };
+    let reply = request(&mut scheduler, arrange("first", &["second"], None));
+    assert!(matches!(reply, Reply::Done { .. }));
+    for refused in [
+        arrange("second", &["first"], None),
+        arrange("second", &["second"], None),
+        arrange("second", &["nothing"], None),
+    ] {
+        let reply = request(&mut scheduler, refused);
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+    }
+    assert_eq!(scheduler.reserve().unwrap(), ["second/a/1"]);
+    fixture.settle(&mut scheduler);
+    assert_eq!(progress(&scheduler, "first", "a"), (TaskStatus::Done, 1));
+    assert_eq!(progress(&scheduler, "late", "a"), (TaskStatus::Pending, 0));
+    let reply = request(&mut scheduler, arrange("first", &[], None));
+    assert!(matches!(reply, Reply::Error { .. }));
+
+    let earlier = time("2026-12-24T03:30:00Z");
+    request(&mut scheduler, arrange("late", &[], Some(earlier)));
+    fixture.finish(&mut scheduler);
+    assert_eq!(fixture.clock.now(), earlier);
+    assert_eq!(progress(&scheduler, "late", "a"), (TaskStatus::Done, 1));
+
+    let wrong = handoff("wrong", "alpha", &format!("start_at = 'tonight'\n{quick}"));
+    let reply = request(
+        &mut scheduler,
+        Request::Submit {
+            text: wrong,
+            by: "test".to_owned(),
+        },
+    );
+    assert!(matches!(reply, Reply::Error { .. }));
+}
+
 /// Checks the growing waits without a reported reset, and that a person is needed in the end.
 #[test]
 fn unknown_resets_back_off_and_halt() {
