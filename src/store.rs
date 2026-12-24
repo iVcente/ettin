@@ -41,6 +41,13 @@ pub enum StoreError {
     Version(i64),
 }
 
+impl StoreError {
+    /// Returns true if the database only waits for the scheduler to upgrade it.
+    pub fn is_outdated(&self) -> bool {
+        matches!(self, Self::Version(found) if *found < SCHEMA_VERSION)
+    }
+}
+
 /// An open database.
 #[derive(Debug)]
 pub struct Store(Connection);

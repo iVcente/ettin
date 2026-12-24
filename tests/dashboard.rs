@@ -846,3 +846,25 @@ fn buttons_keep_their_size() {
     }
     stop(&mut window, server);
 }
+
+/// Checks that the window can be used after an update before the scheduler upgraded the database.
+#[test]
+fn old_databases_wait_for_the_scheduler() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(&mut scheduler, "waits", &task("a", "claude", "", ""));
+    drop(scheduler);
+    let old = rusqlite::Connection::open(fixture.home.database()).unwrap();
+    old.pragma_update(None, "user_version", 3).unwrap();
+    drop(old);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "ettin is turned off");
+    wait_for_text(&mut window, "alpha");
+    let problems = window.query_all_by_label_contains("the database has version");
+    assert_eq!(problems.count(), 0);
+
+    let server = serve(&fixture);
+    wait_for_text(&mut window, "alpha is stopped.");
+    wait_for_text(&mut window, "Stopped, 1 waiting");
+    stop(&mut window, server);
+}

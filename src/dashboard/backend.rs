@@ -300,9 +300,14 @@ impl Worker {
             self.needs_setup = needs_setup;
             self.send(Update::NeedsSetup(needs_setup));
         }
+        self.refresh_connection()?;
         self.refresh_state()?;
         self.refresh_files()?;
-        self.refresh_options()?;
+        self.refresh_options()
+    }
+
+    /// Sends whether the scheduler works, if that changed.
+    fn refresh_connection(&mut self) -> io::Result<()> {
         let reply = self.ask_status()?;
         let connection = match reply {
             Some(Reply::Status { draining: true, .. }) => Connection::Draining,
@@ -376,7 +381,12 @@ impl Worker {
     /// Sends the state if the database changed.
     fn refresh_state(&mut self) -> Result<(), StoreError> {
         if self.store.is_none() && self.home.database().exists() {
-            self.store = Some(Store::open_read_only(&self.home.database())?);
+            match Store::open_read_only(&self.home.database()) {
+                Ok(store) => self.store = Some(store),
+                // After an update the scheduler upgrades it. The window says if that one is off.
+                Err(error) if error.is_outdated() => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
         let Some(store) = &self.store else {
             return Ok(());
