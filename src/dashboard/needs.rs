@@ -168,6 +168,9 @@ impl Dashboard {
                 }
             }
             theme::from_right(ui, |ui| {
+                if theme::link(ui, "Project settings").clicked() {
+                    self.page = Page::Options;
+                }
                 if theme::link(ui, "Timeline").clicked() {
                     self.view = Some(View::Timeline);
                 }

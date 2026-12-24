@@ -349,7 +349,7 @@ impl Dashboard {
             let own = color_of(provider);
             (own, own, theme::INK, Mood::Awake)
         } else {
-            (theme::BLUE, theme::LINE, theme::PAPER, Mood::Asleep)
+            (theme::GREEN, theme::LINE, theme::PAPER, Mood::Asleep)
         };
         let frame = Frame::new()
             .fill(fill)
@@ -363,7 +363,8 @@ impl Dashboard {
                 ui.label(theme::strong(name_of(provider), 21.0).color(color));
             });
         });
-        theme::clickable(ui, &shown.response, &name_of(provider), chosen)
+        let name = name_of(provider);
+        theme::clickable(ui, &shown.response, &name, chosen, (14, color))
     }
 
     /// Draws the timeline that picks what comes first. Returns false if the form was given up.
@@ -381,7 +382,7 @@ impl Dashboard {
             provider: form.provider.clone(),
             after: form.after.clone(),
         };
-        let frame = Frame::new().fill(theme::BLUE);
+        let frame = Frame::new().fill(theme::GREEN);
         CentralPanel::default().frame(frame).show(ui, |ui| {
             Tone::Calm.apply(ui);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

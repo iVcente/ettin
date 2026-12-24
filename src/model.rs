@@ -385,6 +385,12 @@ pub struct ProviderState {
 pub struct ProjectState {
     /// Whether new runs start without a person who approves them.
     pub automatic: bool,
+    /// Whether a person stopped it, so that nothing new of it starts.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The group that the window shows it in.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// Everything the scheduler has to remember.

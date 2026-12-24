@@ -1,11 +1,13 @@
-//! The look of the window: big type on yellow when a project needs a person, on blue when it doesn't.
+//! The look of the window: big type on yellow when a project needs a person, on green when it doesn't.
 //!
+//! Orange and blue belong to the agents. Pages about ettin itself are on sand.
 //! Every color has a named role here. No other module spells one out.
 
 use egui::epaint::text::{FontTweak, VariationCoords};
 use egui::{
-    Align, Button, Color32, ComboBox, CornerRadius, FontData, FontFamily, FontId, Frame, Label,
-    Layout, Margin, Response, RichText, Stroke, TextEdit, TextStyle, Ui, Visuals, vec2,
+    Align, Button, Color32, ComboBox, CornerRadius, CursorIcon, FontData, FontFamily, FontId,
+    Frame, Label, Layout, Margin, Pos2, Rect, Response, RichText, Stroke, TextEdit, TextStyle, Ui,
+    Vec2, Visuals, vec2,
 };
 use std::path::PathBuf;
 
@@ -19,11 +21,15 @@ pub const PAPER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// The background when something needs a person, and the main action everywhere else.
 pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x1F);
 /// The background when nothing needs a person.
-pub const BLUE: Color32 = Color32::from_rgb(0x17, 0x47, 0xC9);
-/// Sunken surfaces on [`BLUE`], such as the timeline.
-pub const DEEP: Color32 = Color32::from_rgb(0x0F, 0x34, 0x99);
-/// Lines and outlines on [`BLUE`].
-pub const LINE: Color32 = Color32::from_rgb(0x7F, 0x9B, 0xE6);
+pub const GREEN: Color32 = Color32::from_rgb(0x0F, 0x5C, 0x46);
+/// Sunken surfaces on [`GREEN`], such as the timeline.
+pub const DEEP: Color32 = Color32::from_rgb(0x0A, 0x43, 0x33);
+/// Lines and outlines on [`GREEN`].
+pub const LINE: Color32 = Color32::from_rgb(0x74, 0xAC, 0x99);
+/// Times on the timeline.
+pub const MINT: Color32 = Color32::from_rgb(0xBF, 0xE8, 0xD6);
+/// The background of pages about ettin itself.
+pub const SAND: Color32 = Color32::from_rgb(0xEF, 0xEA, 0xDE);
 /// Everything that belongs to Claude.
 pub const ORANGE: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x4E);
 /// Everything that belongs to Codex.
@@ -35,6 +41,9 @@ pub const GRAY: Color32 = Color32::from_rgb(0x55, 0x52, 0x4A);
 /// Failures on [`PAPER`].
 pub const RED: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
 
+/// Fields and lists below the pointer.
+const HOVERED: Color32 = Color32::from_rgb(0xE6, 0xE1, 0xD2);
+
 /// The name of the font for titles and buttons.
 const STRONG: &str = "strong";
 
@@ -45,7 +54,9 @@ pub enum Tone {
     Loud,
     /// Everything goes on by itself.
     Calm,
-    /// A card or a dialog on top of either.
+    /// It is about ettin itself, not about any work.
+    Quiet,
+    /// A card or a dialog on top of any other.
     Paper,
 }
 
@@ -54,6 +65,7 @@ impl Tone {
     pub fn of(ui: &Ui) -> Self {
         match ui.visuals().panel_fill {
             YELLOW => Self::Loud,
+            SAND => Self::Quiet,
             PAPER => Self::Paper,
             _ => Self::Calm,
         }
@@ -63,7 +75,8 @@ impl Tone {
     pub fn fill(self) -> Color32 {
         match self {
             Self::Loud => YELLOW,
-            Self::Calm => BLUE,
+            Self::Calm => GREEN,
+            Self::Quiet => SAND,
             Self::Paper => PAPER,
         }
     }
@@ -72,16 +85,16 @@ impl Tone {
     pub fn text(self) -> Color32 {
         match self {
             Self::Calm => PAPER,
-            Self::Loud | Self::Paper => INK,
+            Self::Loud | Self::Quiet | Self::Paper => INK,
         }
     }
 
     /// Returns the color of secondary text.
     pub fn weak(self) -> Color32 {
         match self {
-            Self::Calm => Color32::from_rgb(0xDA, 0xE3, 0xFB),
+            Self::Calm => Color32::from_rgb(0xD3, 0xE9, 0xDF),
             Self::Loud => Color32::from_rgb(0x46, 0x3C, 0x10),
-            Self::Paper => GRAY,
+            Self::Quiet | Self::Paper => GRAY,
         }
     }
 
@@ -90,15 +103,19 @@ impl Tone {
         match self {
             Self::Calm => LINE,
             Self::Loud => Color32::from_rgb(0xB0, 0x8E, 0x0A),
+            Self::Quiet => Color32::from_rgb(0xBD, 0xB6, 0xA4),
             Self::Paper => Color32::from_rgb(0xD5, 0xD2, 0xC8),
         }
     }
 
-    /// Returns the fill and the text color of the main action.
-    fn action(self) -> (Color32, Color32) {
+    /// Returns the look of the main action, at rest and below the pointer.
+    fn action(self) -> [Look; 2] {
         match self {
-            Self::Calm => (YELLOW, INK),
-            Self::Loud | Self::Paper => (INK, PAPER),
+            Self::Calm => [Look::filled(YELLOW, INK), Look::filled(PAPER, INK)],
+            Self::Loud | Self::Quiet | Self::Paper => {
+                let lighter = Color32::from_rgb(0x4A, 0x46, 0x38);
+                [Look::filled(INK, PAPER), Look::filled(lighter, PAPER)]
+            }
         }
     }
 
@@ -116,25 +133,49 @@ impl Tone {
         visuals.extreme_bg_color = PAPER;
         visuals.window_fill = DEEP;
         visuals.window_stroke = Stroke::new(1.0, LINE);
-        visuals.selection.bg_fill = Color32::from_rgb(0x5B, 0x7D, 0xE0);
+        visuals.selection.bg_fill = Color32::from_rgb(0x3E, 0x8F, 0x74);
         visuals.selection.stroke = Stroke::new(2.0, self.text());
         let widgets = &mut visuals.widgets;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.line());
         widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text());
-        for (state, outline) in [
-            (&mut widgets.inactive, 1.0),
-            (&mut widgets.hovered, 2.0),
-            (&mut widgets.active, 2.0),
-            (&mut widgets.open, 2.0),
+        visuals.interact_cursor = Some(CursorIcon::PointingHand);
+        for (state, fill) in [
+            (&mut widgets.inactive, PAPER),
+            (&mut widgets.hovered, HOVERED),
+            (&mut widgets.active, HOVERED),
+            (&mut widgets.open, PAPER),
         ] {
-            state.bg_fill = PAPER;
-            state.weak_bg_fill = PAPER;
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
             state.fg_stroke = Stroke::new(2.0, INK);
             // Fields on paper would have no edge without it.
             let color = if self == Self::Calm { PAPER } else { INK };
-            state.bg_stroke = Stroke::new(outline, color);
+            // Buttons count the outline into their size, so it is as wide in every state.
+            state.bg_stroke = Stroke::new(1.0, color);
             state.corner_radius = CornerRadius::same(8);
             state.expansion = 0.0;
+        }
+    }
+}
+
+/// How a button looks in one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    /// The background.
+    pub fill: Color32,
+    /// The text.
+    pub text: Color32,
+    /// The outline, which is always there so that all states have the same size.
+    pub edge: Color32,
+}
+
+impl Look {
+    /// Returns the look of a button that is one area of color.
+    pub fn filled(fill: Color32, text: Color32) -> Self {
+        Self {
+            fill,
+            text,
+            edge: fill,
         }
     }
 }
@@ -218,32 +259,71 @@ pub fn note(ui: &mut Ui, text: impl Into<String>) -> Response {
 
 /// Draws the button of the main action.
 pub fn action(ui: &mut Ui, text: &str) -> Response {
-    let (fill, color) = Tone::of(ui).action();
-    let text = strong(text, 18.0).color(color);
-    ui.add(big(Button::new(text)).fill(fill).stroke(Stroke::NONE))
+    let looks = Tone::of(ui).action();
+    button(ui, text, 18.0, vec2(90.0, 50.0), looks)
 }
 
 /// Draws the button of another action.
 pub fn outline(ui: &mut Ui, text: &str) -> Response {
-    let color = Tone::of(ui).text();
-    let button = big(Button::new(strong(text, 18.0).color(color)));
-    ui.add(
-        button
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(2.0, color)),
-    )
+    let tone = Tone::of(ui);
+    let color = tone.text();
+    let rest = Look {
+        fill: Color32::TRANSPARENT,
+        text: color,
+        edge: color,
+    };
+    let looks = [rest, Look::filled(color, tone.fill())];
+    button(ui, text, 18.0, vec2(90.0, 50.0), looks)
 }
 
-/// Returns `button` in the size of the main actions.
-fn big(button: Button<'_>) -> Button<'_> {
-    button.min_size(vec2(90.0, 50.0)).corner_radius(10)
+/// Draws a button that has the first of the `looks` at rest and the second one below the pointer.
+pub fn button(ui: &mut Ui, text: &str, size: f32, room: Vec2, looks: [Look; 2]) -> Response {
+    let look = looks[usize::from(is_next_hovered(ui))];
+    let button = Button::new(strong(text, size).color(look.text))
+        .fill(look.fill)
+        .stroke(Stroke::new(2.0, look.edge));
+    ui.add(button.min_size(room).corner_radius(10))
+}
+
+/// Draws a small button for one of several choices, and returns true if it was clicked.
+pub fn choice(ui: &mut Ui, text: &str, chosen: bool) -> bool {
+    let color = Tone::of(ui).text();
+    let on = Look::filled(INK, PAPER);
+    let off = Look {
+        fill: Color32::TRANSPARENT,
+        text: color,
+        edge: Tone::of(ui).line(),
+    };
+    let below = Look {
+        fill: color.gamma_multiply(0.1),
+        ..off
+    };
+    let looks = if chosen { [on, on] } else { [off, below] };
+    button(ui, text, 16.0, vec2(0.0, 40.0), looks).clicked()
+}
+
+/// Returns true if the pointer is on the widget that `ui` draws next.
+fn is_next_hovered(ui: &Ui) -> bool {
+    let known = ui.ctx().read_response(ui.next_auto_id());
+    known.is_some_and(|response| response.hovered() && response.enabled())
+}
+
+/// Tints `area` while the pointer is on it. The color is that of the text on it.
+fn tint(ui: &Ui, area: Rect, round: u8, color: Color32) {
+    let color = color.gamma_multiply(0.1);
+    ui.painter().rect_filled(area, round, color);
 }
 
 /// Draws an action that looks like an underlined word.
 pub fn link(ui: &mut Ui, text: &str) -> Response {
     let color = Tone::of(ui).text();
+    let hovered = is_next_hovered(ui);
     let text = strong(text, 16.0).color(color).underline();
-    ui.add(Button::new(text).frame(false))
+    let link = ui.add(Button::new(text).frame(false));
+    if hovered {
+        tint(ui, link.rect.expand2(vec2(5.0, 3.0)), 6, color);
+    }
+    link
 }
 
 /// Draws one of several choices next to each other or below each other, and returns true if it was
@@ -266,11 +346,14 @@ pub fn option(ui: &mut Ui, title: &str, hint: &str, chosen: bool) -> bool {
         ui.label(strong(title, 18.0).color(text));
         ui.add(Label::new(RichText::new(hint).size(15.0).color(text)).wrap());
     });
-    clickable(ui, &shown.response, title, chosen)
+    clickable(ui, &shown.response, title, chosen, (12, text))
 }
 
 /// Makes a drawn `area` a button called `name`, and returns true if it was clicked.
-pub fn clickable(ui: &Ui, area: &Response, name: &str, chosen: bool) -> bool {
+///
+/// The `look` is how round its corners are and the color of the text on it.
+pub fn clickable(ui: &Ui, area: &Response, name: &str, chosen: bool, look: (u8, Color32)) -> bool {
+    let (round, color) = look;
     let response = ui
         .interact(area.rect, area.id.with("click"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -281,7 +364,10 @@ pub fn clickable(ui: &Ui, area: &Response, name: &str, chosen: bool) -> bool {
     if response.has_focus() {
         let edge = Stroke::new(3.0, Tone::of(ui).text());
         let outside = egui::StrokeKind::Outside;
-        ui.painter().rect_stroke(area.rect, 12.0, edge, outside);
+        ui.painter().rect_stroke(area.rect, round, edge, outside);
+    }
+    if response.hovered() {
+        tint(ui, area.rect, round, color);
     }
     response.clicked()
 }
@@ -302,12 +388,30 @@ pub fn list(id: impl egui::AsIdSalt, selected: &str) -> ComboBox<'static> {
 /// Draws a checkbox called `title` with a `hint` below. Returns the new value if it was clicked.
 pub fn switch(ui: &mut Ui, title: &str, hint: &str, value: bool) -> Option<bool> {
     let mut value = value;
-    let changed = ui.checkbox(&mut value, strong(title, 17.0)).changed();
+    let changed = checkbox(ui, &mut value, strong(title, 17.0)).changed();
     if !hint.is_empty() {
         note(ui, hint);
     }
     ui.add_space(8.0);
     changed.then_some(value)
+}
+
+/// Draws a checkbox without anything else.
+pub fn checkbox(ui: &mut Ui, value: &mut bool, title: RichText) -> Response {
+    let response = ui.checkbox(value, title);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Paints a small arrow around `center` that points down if `open`, and to the right otherwise.
+pub fn arrow(ui: &Ui, center: Pos2, open: bool) {
+    let points = if open {
+        [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)]
+    } else {
+        [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)]
+    };
+    let points = points.map(|point| center + point).to_vec();
+    let shape = egui::Shape::convex_polygon(points, FAINT, Stroke::NONE);
+    ui.painter().add(shape);
 }
 
 /// Draws a line between rows.
@@ -319,6 +423,22 @@ pub fn rule(ui: &mut Ui) {
 pub fn from_right<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::right_to_left(Align::Center), contents)
         .inner
+}
+
+/// Returns the font in a form that gets aligned to the pixels of the screen.
+///
+/// It has no instructions for that, only a table `prep` that says so. As long as it is there, egui
+/// follows it and doesn't align anything itself, which blurs small letters.
+fn alignable_font() -> Vec<u8> {
+    let mut font = FONT.to_vec();
+    // The list of tables starts after 12 bytes and has 16 for each, which begin with the name.
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    for table in font[12..].chunks_exact_mut(16).take(count) {
+        if table.starts_with(b"prep") {
+            table[..4].copy_from_slice(b"xrep");
+        }
+    }
+    font
 }
 
 /// Adds the font of the window, with the ones of Windows for letters that it lacks.
@@ -335,7 +455,7 @@ fn install_fonts(context: &egui::Context) {
             coords: VariationCoords::new([(b"wght", weight)]),
             ..FontTweak::default()
         };
-        let data = FontData::from_static(FONT).tweak(tweak);
+        let data = FontData::from_owned(alignable_font()).tweak(tweak);
         fonts.font_data.insert(name.clone(), data.into());
         let mut names = vec![name];
         match std::fs::read(folder.join("Fonts").join(file)) {

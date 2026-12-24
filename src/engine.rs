@@ -77,6 +77,9 @@ pub enum EngineError {
     /// Instructions can only be changed for a run with one task.
     #[error("handoff '{0}' has several tasks, submit a new handoff instead")]
     SeveralTasks(String),
+    /// A project can't go while an agent works on it.
+    #[error("an agent is still working on '{0}', stop the project and wait until it is done")]
+    ProjectBusy(String),
     /// Runs that wait for each other would never start.
     #[error("handoff '{0}' would wait for itself")]
     Circle(String),
@@ -91,6 +94,8 @@ pub enum Wait {
     Paused,
     /// The run was cancelled.
     Cancelled,
+    /// A person stopped the project of the run.
+    ProjectStopped(String),
     /// Another run has to succeed first.
     Run {
         /// That run.
@@ -154,6 +159,9 @@ impl fmt::Display for Wait {
             Self::Approval => write!(f, "waiting for approval"),
             Self::Paused => write!(f, "the run is paused"),
             Self::Cancelled => write!(f, "the run was cancelled"),
+            Self::ProjectStopped(project) => {
+                write!(f, "the user stopped the project '{project}'")
+            }
             Self::Run { run, stage } => write!(f, "waiting for handoff '{run}', which {stage}"),
             Self::Start(at) => write!(f, "starts at {}", local(*at)),
             Self::WindowClosed => {
@@ -227,6 +235,50 @@ pub fn submit_and_start(state: &mut State, run: Run, now: Timestamp) -> Result<b
 pub fn set_automatic(state: &mut State, project: &str, automatic: bool) {
     let known = state.projects.entry(project.to_owned()).or_default();
     known.automatic = automatic;
+}
+
+/// Starts or stops `project`. Current attempts always finish.
+pub fn set_stopped(state: &mut State, project: &str, stopped: bool) {
+    let known = state.projects.entry(project.to_owned()).or_default();
+    known.stopped = stopped;
+}
+
+/// Puts `project` into `group`, or into none.
+pub fn set_group(state: &mut State, project: &str, group: Option<String>) {
+    let known = state.projects.entry(project.to_owned()).or_default();
+    known.group = group;
+}
+
+/// Forgets `project` with all its runs and attempts.
+///
+/// # Errors
+///
+/// Returns an error if an agent works on one of its runs.
+pub fn remove_project(state: &mut State, project: &str) -> Result<(), EngineError> {
+    let of_project = |run: &str| {
+        let run = state.runs.get(run);
+        run.is_some_and(|run| run.project == project)
+    };
+    if state
+        .open_attempts()
+        .any(|attempt| of_project(&attempt.run))
+    {
+        return Err(EngineError::ProjectBusy(project.to_owned()));
+    }
+    let (gone, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut state.runs)
+        .into_iter()
+        .partition(|(_, run)| run.project == project);
+    state.runs = kept;
+    for run in state.runs.values_mut() {
+        // What was done already must not hold back other projects once nobody knows it any more.
+        run.after
+            .retain(|id| !gone.get(id).is_some_and(Run::is_done));
+    }
+    state
+        .attempts
+        .retain(|_, attempt| !gone.contains_key(&attempt.run));
+    state.projects.remove(project);
+    Ok(())
 }
 
 /// Records that a person approved the plan with `digest`. Approving again opens a new time window.
@@ -525,6 +577,9 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     if run.control == RunControl::Paused {
         return Some(Wait::Paused);
     }
+    if is_stopped(state, &run.project) {
+        return Some(Wait::ProjectStopped(run.project.clone()));
+    }
     let earlier = run.after.iter().map(|id| (id, state.runs.get(id)));
     for (id, other) in earlier {
         if !other.is_some_and(Run::is_done) {
@@ -579,6 +634,12 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     conflict.or_else(outside)
 }
 
+/// Returns true if a person stopped `project`.
+pub fn is_stopped(state: &State, project: &str) -> bool {
+    let known = state.projects.get(project);
+    known.is_some_and(|project| project.stopped)
+}
+
 /// Returns where a `run` stands that isn't done yet, as the end of a sentence.
 fn unfinished_stage(run: &Run) -> &'static str {
     let stuck = |task: &Task| matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked);
@@ -617,6 +678,7 @@ pub fn needs_free_machine(state: &State) -> bool {
         let mut tasks = run.tasks.iter();
         run.approved_at.is_some()
             && run.control != RunControl::Cancelled
+            && !is_stopped(state, &run.project)
             && tasks.any(|task| {
                 task.status == TaskStatus::Pending && task.spec.machine != Machine::Light
             })

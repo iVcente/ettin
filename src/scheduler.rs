@@ -597,6 +597,27 @@ impl Scheduler {
                     format!("New handoffs of '{project}' {how} from now on."),
                 )
             }
+            // The pipe only lets the dashboard through with this one.
+            Request::SetStopped { project, stopped } => {
+                self.commit(|state| engine::set_stopped(state, &project, stopped))?;
+                let message = if stopped {
+                    format!("'{project}' is stopped. Current attempts finish first.")
+                } else {
+                    format!("'{project}' is started.")
+                };
+                (Ok(()), message)
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::SetGroup { project, group } => {
+                let message = match &group {
+                    Some(group) => format!("'{project}' is in the group '{group}' now."),
+                    None => format!("'{project}' is in no group now."),
+                };
+                self.commit(|state| engine::set_group(state, &project, group))?;
+                (Ok(()), message)
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::RemoveProject { project } => return self.remove_project(&project),
             Request::Pause { run } => {
                 let message = format!("Handoff '{run}' is paused. Current attempts finish first.");
                 (
@@ -709,6 +730,27 @@ impl Scheduler {
         Ok(match result {
             Ok(()) => Reply::Done { message },
             Err(error) => refusal(&error),
+        })
+    }
+
+    /// Forgets `project`. Its files in the home folder are set aside, and its real folder stays.
+    fn remove_project(&mut self, project: &str) -> Result<Reply, StoreError> {
+        if let Some(problem) = handoff::id_problem(project) {
+            return Ok(Reply::error(ErrorCode::Refused, problem));
+        }
+        // The rules decide on a copy first, so a refusal moves no files.
+        let mut after = self.state.clone();
+        if let Err(error) = engine::remove_project(&mut after, project) {
+            return Ok(refusal(&error));
+        }
+        if let Err(error) = self.home.set_aside(project) {
+            tracing::warn!(project, %error, "Could not set the files of a project aside.");
+            let problem = format!("the files of '{project}' can't be moved: {error}");
+            return Ok(Reply::error(ErrorCode::Refused, problem));
+        }
+        self.commit(|state| state.clone_from(&after))?;
+        Ok(Reply::Done {
+            message: format!("'{project}' is removed. Its own folder is untouched."),
         })
     }
 
@@ -1005,6 +1047,7 @@ fn refusal(error: &EngineError) -> Reply {
         | EngineError::NotAcceptable { .. }
         | EngineError::Cancelled(_)
         | EngineError::Started(_)
+        | EngineError::ProjectBusy(_)
         | EngineError::SeveralTasks(_)
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
         EngineError::BadChoice(_) | EngineError::Circle(_) => ErrorCode::Refused,

@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The build failed. If the demo is still open, s
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $demo) {
 	& $ettin --home "$demo\home" status | Out-Null
-	if ($LASTEXITCODE -eq 0) { throw 'The demo scheduler is still running. Press "Stop after current work" in the dashboard first.' }
+	if ($LASTEXITCODE -eq 0) { throw 'The demo scheduler is still running. Press "Turn ettin off" in the settings of the dashboard first.' }
 	Remove-Item -LiteralPath $demo -Recurse -Force
 }
 

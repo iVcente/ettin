@@ -203,7 +203,7 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
     ui.set_width(ui.available_width());
     let found = row.agent.program.is_some();
     ui.add_enabled_ui(found, |ui| {
-        ui.checkbox(&mut row.wanted, theme::strong(row.agent.title, 20.0));
+        theme::checkbox(ui, &mut row.wanted, theme::strong(row.agent.title, 20.0));
     });
     let state = row.agent.problem.as_deref();
     ui.add(Label::new(state.unwrap_or("Ready, signed in with a subscription")).wrap());
@@ -265,5 +265,6 @@ fn choose(
                 ui.selectable_value(value, Some((*option).to_owned()), *option);
             }
         });
-    list.response.labelled_by(label.id);
+    let list = list.response.labelled_by(label.id);
+    list.on_hover_cursor(egui::CursorIcon::PointingHand);
 }

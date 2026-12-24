@@ -3,11 +3,12 @@
 use super::art::giant_height;
 use super::needs::{Need, giant_width};
 use super::{Dashboard, Mood, Page, View, art, current_task, duration, moment, name_of, theme};
+use crate::engine;
 use crate::ipc::Request;
 use crate::model::{Run, RunControl, Task, TaskStatus};
 use egui::{Frame, Label, Margin, Ui, vec2};
 use jiff::Timestamp;
-use theme::Tone;
+use theme::{Look, Tone};
 
 /// How many finished handoffs the list shows at first.
 const RECENT: usize = 20;
@@ -98,18 +99,15 @@ impl Dashboard {
                 frame.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (name, other) in [("Timeline", View::Timeline), ("List", View::List)] {
-                        let (fill, color) = if other == view {
-                            (theme::PAPER, theme::INK)
+                        let on = Look::filled(theme::PAPER, theme::INK);
+                        let off = Look::filled(theme::DEEP, theme::PAPER);
+                        let below = Look::filled(theme::GREEN, theme::PAPER);
+                        let looks = if other == view {
+                            [on, on]
                         } else {
-                            (theme::DEEP, theme::PAPER)
+                            [off, below]
                         };
-                        let text = theme::strong(name, 16.0).color(color);
-                        let button = egui::Button::new(text)
-                            .fill(fill)
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(8)
-                            .min_size(vec2(84.0, 42.0));
-                        if ui.add(button).clicked() {
+                        if theme::button(ui, name, 16.0, vec2(84.0, 42.0), looks).clicked() {
                             self.view = Some(other);
                         }
                     }
@@ -118,6 +116,20 @@ impl Dashboard {
                     ui.add(Label::new(theme::strong(project, 46.0)).truncate());
                 });
             });
+        });
+        ui.horizontal(|ui| {
+            let stopped = engine::is_stopped(&self.state, project);
+            if self.is_online() && !stopped {
+                let hint = "Finishes what is running and starts nothing new here.";
+                let stop = theme::link(ui, &format!("Stop {project}")).on_hover_text(hint);
+                if stop.clicked() {
+                    let (project, stopped) = (project.to_owned(), true);
+                    self.send(Request::SetStopped { project, stopped });
+                }
+            }
+            if theme::link(ui, "Project settings").clicked() {
+                self.page = Page::Options;
+            }
         });
         if !needs.is_empty() {
             let text = match needs.len() {
@@ -241,7 +253,7 @@ impl Dashboard {
                 });
             });
         });
-        if theme::clickable(ui, &shown.response, &run.title, false) {
+        if theme::clickable(ui, &shown.response, &run.title, false, (16, theme::INK)) {
             self.open_handoff(&run.id);
         }
     }
@@ -315,6 +327,12 @@ impl Dashboard {
                         ui.set_width(room * 0.46);
                         let title = Label::new(theme::strong(&run.title, 19.0)).truncate();
                         let title = ui.add(title.sense(egui::Sense::click()));
+                        let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if title.hovered() {
+                            let edge = egui::Stroke::new(1.0, Tone::of(ui).text());
+                            let line = title.rect.bottom() - 2.0;
+                            ui.painter().hline(title.rect.x_range(), line, edge);
+                        }
                         if title.on_hover_text(&run.title).clicked() {
                             self.open_handoff(&run.id);
                         }

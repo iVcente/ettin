@@ -3,6 +3,7 @@
 use crate::model::ModelChoice;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// A problem with a settings file.
@@ -267,6 +268,26 @@ impl Home {
     /// Returns the folder with everything about the project called `project`.
     fn project_folder(&self, project: &str) -> PathBuf {
         self.0.join("projects").join(project)
+    }
+
+    /// Moves everything about `project` to the folder `removed`, next to earlier ones of that name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the files can't be moved. It is fine if there are none.
+    pub fn set_aside(&self, project: &str) -> io::Result<()> {
+        let removed = self.0.join("removed");
+        std::fs::create_dir_all(&removed)?;
+        let mut target = removed.join(project);
+        let mut number = 1;
+        while target.exists() {
+            number += 1;
+            target = removed.join(format!("{project}-{number}"));
+        }
+        match std::fs::rename(self.project_folder(project), target) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Returns the folder with everything about a run of `project`.

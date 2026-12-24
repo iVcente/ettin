@@ -70,18 +70,15 @@ fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
     harness.run_steps(3);
 }
 
-/// Clicks the checkbox of the second project, `beta`, in the settings.
+/// Clicks the checkbox in the settings of the open project.
 fn choose_automatic(harness: &mut Harness<'_, Dashboard>) {
-    wait_for_text(harness, "Start new handoffs without asking");
-    let checkbox = harness.get_by_role_and_label(Role::CheckBox, "beta");
-    checkbox.click();
-    harness.run_steps(3);
+    click(harness, "Start new handoffs without asking");
 }
 
-/// Draws the window until it no longer says that ettin is not running.
+/// Draws the window until it no longer says that ettin is turned off.
 fn wait_until_online(harness: &mut Harness<'_, Dashboard>) {
     let started = Instant::now();
-    let text = "ettin is not running";
+    let text = "ettin is turned off";
     while harness.query_all_by_label_contains(text).next().is_some() {
         assert!(started.elapsed() < PATIENCE, "the scheduler never answered");
         thread::sleep(Duration::from_millis(20));
@@ -153,7 +150,7 @@ fn drag(harness: &mut Harness<'_, Dashboard>, title: &str, x: f32, y: f32) {
 /// Lets the scheduler end, so that its thread can be joined.
 fn stop(harness: &mut Harness<'_, Dashboard>, server: JoinHandle<()>) {
     click(harness, "Settings");
-    click(harness, "Stop after current work");
+    click(harness, "Turn ettin off");
     common::wait_for(|| server.is_finished());
     server.join().unwrap();
 }
@@ -237,7 +234,7 @@ fn both_clients_share_a_run() {
     wait_for_text(&mut window, "Nothing to do");
     picture(&mut window, "finished");
     stop(&mut window, server);
-    wait_for_text(&mut window, "ettin is not running");
+    wait_for_text(&mut window, "ettin is turned off");
 }
 
 /// Checks that failures explain themselves and can be retried, and that providers can be resumed.
@@ -267,7 +264,7 @@ fn problems_are_visible() {
 
     // Everything can be read while no scheduler is running, but not changed.
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "ettin is not running");
+    wait_for_text(&mut window, "ettin is turned off");
     wait_for_text(&mut window, "Files changed after the last check 'build'.");
     wait_for_text(&mut window, "1 of 2");
     picture(&mut window, "problem");
@@ -585,7 +582,7 @@ fn empty_installation() {
     let fixture = Fixture::new();
     fs::remove_dir_all(fixture.home.path().join("projects")).unwrap();
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "ettin is not running");
+    wait_for_text(&mut window, "ettin is turned off");
     wait_for_text(&mut window, "Which folder should we work in?");
     picture(&mut window, "empty");
 }
@@ -667,6 +664,8 @@ fn settings_can_be_switched() {
         let projects = saved(&fixture).projects;
         projects.get(name).is_some_and(|project| project.automatic)
     };
+    click(&mut window, "beta");
+    click(&mut window, "Project settings");
     choose_automatic(&mut window);
     common::wait_for(|| automatic("beta"));
     assert!(!automatic("alpha"));
@@ -699,8 +698,8 @@ fn automatic_start_can_be_taken_back() {
     let fixture = Fixture::new();
     let server = serve(&fixture);
     let mut window = open(&fixture);
-    click(&mut window, "Settings");
-    wait_for_text(&mut window, "Stop after current work");
+    click(&mut window, "beta");
+    click(&mut window, "Project settings");
     for wanted in [true, false, true, false] {
         choose_automatic(&mut window);
         common::wait_for(|| {
@@ -717,6 +716,133 @@ fn automatic_start_can_be_taken_back() {
             "wait for your OK from now on"
         };
         wait_for_text(&mut window, news);
+    }
+    stop(&mut window, server);
+}
+
+/// Checks that a stopped project starts nothing while others go on, and that both can be seen.
+#[test]
+fn projects_start_and_stop_on_their_own() {
+    let fixture = Fixture::new();
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    click(&mut window, "alpha");
+    click(&mut window, "Stop alpha");
+    wait_for_text(&mut window, "alpha is stopped.");
+    for project in ["alpha", "beta"] {
+        let file = fixture.path(project, "handoff.toml");
+        let text = handoff(project, project, &task("a", "claude", "", ""));
+        fs::write(&file, text).unwrap();
+        assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
+        click(&mut window, project);
+        click(&mut window, "Start it");
+    }
+    wait_for_state(&mut window, &fixture, |state| state.runs["beta"].is_done());
+    let state = saved(&fixture);
+    assert!(state.runs["alpha"].approved_at.is_some() && !state.runs["alpha"].has_started());
+    wait_for_text(&mut window, "Stopped, 1 waiting");
+    click(&mut window, "alpha");
+    wait_for_text(&mut window, "When you start alpha");
+    let shown = client(&fixture, &["show", "alpha"]).1;
+    assert!(shown.contains("the user stopped the project"), "{shown}");
+    picture(&mut window, "stopped");
+    click(&mut window, "Start alpha");
+    wait_for_state(&mut window, &fixture, |state| state.runs["alpha"].is_done());
+    stop(&mut window, server);
+}
+
+/// Checks that projects can be put into a group, and removed without losing the real folder.
+#[test]
+fn projects_can_be_grouped_and_removed() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(&mut scheduler, "old", &task("a", "claude", "", ""));
+    fixture.finish(&mut scheduler);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    let group = |name: &str| saved(&fixture).projects.get(name)?.group.clone();
+    click(&mut window, "beta");
+    click(&mut window, "Project settings");
+    type_into(&mut window, Role::TextInput, "New group", "Games");
+    click(&mut window, "Create");
+    common::wait_for(|| group("beta").as_deref() == Some("Games"));
+    wait_for_text(&mut window, "Group Games");
+    picture(&mut window, "options");
+    click(&mut window, "Group Games");
+    assert!(
+        window
+            .query_by_role_and_label(Role::Button, "beta")
+            .is_none()
+    );
+    click(&mut window, "Group Games");
+    window.get_by_role_and_label(Role::Button, "beta");
+
+    click(&mut window, "alpha");
+    click(&mut window, "Project settings");
+    // The side bar has the same word as a heading.
+    let choice = window.get_by_role_and_label(Role::Button, "Games");
+    choice.click();
+    window.run_steps(3);
+    common::wait_for(|| group("alpha").as_deref() == Some("Games"));
+    click(&mut window, "Remove alpha");
+    wait_for_text(&mut window, "Remove alpha from ettin?");
+    picture(&mut window, "remove");
+    click(&mut window, "Keep it");
+    assert!(saved(&fixture).runs.contains_key("old"));
+    click(&mut window, "Remove alpha");
+    click(&mut window, "Remove it");
+    wait_for_state(&mut window, &fixture, |state| state.runs.is_empty());
+    let state = saved(&fixture);
+    assert!(state.attempts.is_empty() && !state.projects.contains_key("alpha"));
+    assert_eq!(fixture.home.projects(), ["beta"]);
+    assert!(
+        fixture
+            .home
+            .path()
+            .join("removed/alpha/project.toml")
+            .exists()
+    );
+    assert!(fixture.path("alpha", "code").exists());
+    wait_for_text(&mut window, "Its own folder is untouched.");
+    stop(&mut window, server);
+}
+
+/// Checks that no button changes its size or moves others while the pointer is on it.
+#[test]
+fn buttons_keep_their_size() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task("a", "claude", "", "");
+    submit(&mut scheduler, &named("one", "First", &tasks));
+    submit(&mut scheduler, &named("two", "Second", &tasks));
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Can these 2 handoffs start?");
+    let places = |window: &Harness<'_, Dashboard>| {
+        let buttons = window.query_all_by_role(Role::Button);
+        buttons.map(|button| button.rect()).collect::<Vec<_>>()
+    };
+    for page in [
+        "alpha",
+        "All handoffs",
+        "Timeline",
+        "Settings",
+        "How ettin works",
+    ] {
+        click(&mut window, page);
+        window.hover_at(egui::pos2(1270.0, 5.0));
+        window.run_steps(3);
+        let before = places(&window);
+        assert!(before.len() > 4, "{page} has too few buttons");
+        for button in &before {
+            window.hover_at(button.center());
+            window.run_steps(3);
+            let cursor = window.output().platform_output.cursor_icon;
+            assert_ne!(cursor, egui::CursorIcon::Default, "{page}: {button}");
+            assert_eq!(places(&window), before, "{page}: {button}");
+        }
     }
     stop(&mut window, server);
 }

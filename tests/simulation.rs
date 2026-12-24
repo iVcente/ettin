@@ -1573,3 +1573,55 @@ fn snapshot_is_taken_at_the_start() {
     let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("night/a/1"))).unwrap();
     assert!(prompt.contains("# State before this run"), "{prompt}");
 }
+
+/// Checks that an upgrade from a version without stopped projects doesn't start waiting work.
+#[test]
+fn upgrades_stop_projects_with_waiting_work() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task("a", "claude", "", "");
+    fixture.start(&mut scheduler, "waits", &tasks);
+    submit(&mut scheduler, &handoff("new", "beta", &tasks));
+    drop(scheduler);
+    let old = rusqlite::Connection::open(fixture.home.database()).unwrap();
+    old.pragma_update(None, "user_version", 3).unwrap();
+    drop(old);
+
+    let mut scheduler = fixture.open();
+    let state = scheduler.state();
+    assert!(state.projects["alpha"].stopped && !state.projects.contains_key("beta"));
+    assert!(scheduler.reserve().unwrap().is_empty());
+    let (project, stopped) = ("alpha".to_owned(), false);
+    request(&mut scheduler, Request::SetStopped { project, stopped });
+    fixture.finish(&mut scheduler);
+    assert!(scheduler.state().runs["waits"].is_done());
+
+    // Only the upgrade does that, not every start.
+    fixture.start(&mut scheduler, "later", &tasks);
+    drop(scheduler);
+    assert!(!fixture.open().state().projects["alpha"].stopped);
+}
+
+/// Checks that a project stays while an agent works on it, and that others don't wait for it later.
+#[test]
+fn removing_a_project_is_safe() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let tasks = task("a", "claude", "", "");
+    fixture.start(&mut scheduler, "first", &tasks);
+    let second = format!("after = ['first']\n{tasks}");
+    submit(&mut scheduler, &handoff("second", "beta", &second));
+    let remove = || Request::RemoveProject {
+        project: "alpha".to_owned(),
+    };
+    scheduler.reserve().unwrap();
+    let refused = scheduler.handle(remove()).unwrap();
+    assert!(matches!(refused, Reply::Error { .. }), "{refused:?}");
+    assert!(fixture.home.project_file("alpha").exists());
+
+    fixture.finish(&mut scheduler);
+    request(&mut scheduler, remove());
+    let state = scheduler.state();
+    assert!(!state.runs.contains_key("first") && state.runs["second"].after.is_empty());
+    assert!(!fixture.home.project_file("alpha").exists());
+}

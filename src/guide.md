@@ -77,10 +77,11 @@ Review the fix. Compare with before/code.diff in the workspace "documents".
 
 ## Approval
 
-The settings of the ettin window have a checkbox for each project below "Start new handoffs without asking". Either the user approves every run in the window, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
+Each project has a checkbox "Start new handoffs without asking" in its settings in the ettin window. Either the user approves every run in the window, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
 
 ## When something goes wrong
 
+- The user stopped the project: its runs wait until the user starts it again in the window. You can't.
 - Usage limits: ettin waits and goes on by itself. Do nothing.
 - `ettin show <run>` says what each task waits for. `ettin report <run>` lists findings and decisions.
 - A task that is partial or blocked needs a decision. Solve the cause, then `ettin retry <run> <task> --answer "<the decision>"`. The agent gets the answer. Ask the user first, because it uses their subscription again.

@@ -31,7 +31,7 @@ const STEPS: [(&str, Mood, &str, &str); 4] = [
         "claude",
         Mood::Asleep,
         "The page turns yellow when it needs you",
-        "An agent has a question, ran out of credit, or something wants to start. When the page is blue, \
+        "An agent has a question, ran out of credit, or something wants to start. When the page is green, \
         you can leave it alone.",
     ),
 ];
@@ -68,7 +68,7 @@ impl Dashboard {
                 }
             });
             if !online {
-                theme::note(ui, "Start ettin first.");
+                theme::note(ui, "Turn ettin on first.");
             }
         });
     }

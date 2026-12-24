@@ -24,7 +24,7 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 powershell -ExecutionPolicy RemoteSigned -File scripts/demo.ps1
 ```
 
-This opens the dashboard with two simulated handoffs that wait for your OK. Everything stays in `target/demo`. Press "Stop after current work" in the settings before you close the window, or the demo scheduler keeps running.
+This opens the dashboard with two simulated handoffs that wait for your OK. Everything stays in `target/demo`. Press "Turn ettin off" in the settings before you close the window, or the demo scheduler keeps running.
 
 ## Let an agent use it
 
@@ -32,7 +32,7 @@ Tell Claude Code or Codex to "use ettin". ettin adds a short skill to both, whic
 
 A night without you looks like this:
 
-1. In the settings, tick the project below "Start new handoffs without asking", and tick "Start with Windows", once.
+1. Tick "Start new handoffs without asking" in the settings of the project, and "Start with Windows" in those of ettin, once.
 2. An agent writes a folder of handoffs. `after` in a handoff names the runs that have to succeed first. Runs without it may work at the same time.
 3. `ettin check <folder>` finds mistakes, `ettin submit <folder>` adds all of them or none.
 4. If a run fails, those that build on it wait, and the others go on.
@@ -42,11 +42,11 @@ A night without you looks like this:
 `ettin-ui.exe` shows one project at a time. The programs call a handoff that was added a run.
 
 - **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
-- **A blue page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, output and a report for each handoff.
+- **A green page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, output and a report for each handoff.
 - **"Add a handoff"** asks for a name, a description, who does it and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too. One that comes after another can check its work and send it back once.
 - **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
 
-Closing the window changes nothing for the scheduler.
+**Projects start and stop on their own.** "Stop" on the page of a project lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. "Turn ettin off" in the settings ends everything once the current work is done.
 
 **Settings:**
 
@@ -57,9 +57,13 @@ Closing the window changes nothing for the scheduler.
 | Keep the computer awake while there is work | On |
 | Tell agents about ettin | On |
 
-**Each project has a checkbox below "Start new handoffs without asking"** in the settings. It is off at first, so every handoff waits for you. A handoff that you add in the window starts without another question.
+**"Project settings" on the page of each project** has these:
 
-**Only the dashboard can approve a run or switch on the automatic start.** The scheduler checks which program asks for it and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
+- **"Start new handoffs without asking"** is off at first, so every handoff waits for you. A handoff that you add in the window starts without another question.
+- **A group** puts projects together in the side bar. A click on its name hides or shows them.
+- **"Remove"** makes ettin forget the project, its handoffs and their history. The real folder stays, and what ettin saved about the project moves to `removed`.
+
+**Only the dashboard can approve a run, switch on the automatic start, or start, stop, group and remove projects.** The scheduler checks which program asks for it and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
 
 ## Commands
 
@@ -107,6 +111,7 @@ Everything is in the home folder:
   projects\<project>\
     project.toml          what handoffs may use
     runs\<run>\           the handoff, its documents, the report and every attempt
+  removed\<project>\      the same for projects that you removed
 ```
 
 You choose the name of each project folder. It doesn't come from the location, so two projects that are both called `Game` need two names here, such as `game` and `game-remake`. Run IDs are unique across all projects.

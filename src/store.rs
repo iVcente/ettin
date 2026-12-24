@@ -14,18 +14,18 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The version of the table layout.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The row of the table `machine` that holds [`State::outside_program`].
 const OUTSIDE_PROGRAM: &str = "outside-program";
 
 /// The statement that creates the table `machine`, which version 1 didn't have.
 const CREATE_MACHINE: &str =
-    "CREATE TABLE machine (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
+    "CREATE TABLE IF NOT EXISTS machine (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
 
 /// The statement that creates the table `projects`, which came with version 3.
 const CREATE_PROJECTS: &str =
-    "CREATE TABLE projects (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
+    "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;";
 
 /// A problem with the database.
 #[derive(Debug, thiserror::Error)]
@@ -57,7 +57,8 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // The launch reservation has to be on the disk before a process starts.
         connection.pragma_update(None, "synchronous", "FULL")?;
-        match version(&connection)? {
+        let found = version(&connection)?;
+        match found {
             0 => connection.execute_batch(&format!(
                 "BEGIN;
                 CREATE TABLE runs (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
@@ -69,15 +70,34 @@ impl Store {
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
             ))?,
-            1 => connection.execute_batch(&format!(
-                "BEGIN; {CREATE_MACHINE} {CREATE_PROJECTS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?,
-            2 => connection.execute_batch(&format!(
-                "BEGIN; {CREATE_PROJECTS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?,
+            1..SCHEMA_VERSION => {
+                connection
+                    .execute_batch(&format!("BEGIN; {CREATE_MACHINE} {CREATE_PROJECTS} COMMIT;"))?;
+                let mut store = Self(connection);
+                store.stop_waiting_projects()?;
+                store
+                    .0
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                return Ok(store);
+            }
             _ => {}
         }
         Self::checked(connection)
+    }
+
+    /// Stops every project whose approved work isn't finished.
+    ///
+    /// Before version 4 the scheduler only ran when a person started it. Now it always does, and
+    /// nobody should be surprised by work that begins on its own.
+    fn stop_waiting_projects(&mut self) -> Result<(), StoreError> {
+        let before = self.load()?;
+        let mut after = before.clone();
+        let runs = before.runs.values();
+        for run in runs.filter(|run| run.approved_at.is_some() && !run.is_over()) {
+            let project = after.projects.entry(run.project.clone()).or_default();
+            project.stopped = true;
+        }
+        self.save(&before, &after, &[], Timestamp::now())
     }
 
     /// Opens the database at `path` without the ability to change it.
@@ -206,7 +226,7 @@ fn version(connection: &Connection) -> Result<i64, StoreError> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-/// Writes the records of `after` that are new or different. Records are never deleted.
+/// Writes the records of `after` that are new or different, and deletes those that are gone.
 fn save_table<T: Serialize + PartialEq>(
     transaction: &Transaction<'_>,
     table: &str,
@@ -221,6 +241,10 @@ fn save_table<T: Serialize + PartialEq>(
         if before.get(id) != Some(record) {
             statement.execute(params![id, serde_json::to_string(record)?])?;
         }
+    }
+    let mut statement = transaction.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
+    for id in before.keys().filter(|id| !after.contains_key(*id)) {
+        statement.execute(params![id])?;
     }
     Ok(())
 }

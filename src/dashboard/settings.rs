@@ -11,8 +11,6 @@ impl Dashboard {
         theme::title(ui, "Settings", 46.0);
         ui.add_space(12.0);
         ui.set_max_width(760.0);
-        self.show_projects(ui);
-        ui.add_space(16.0);
         theme::title(ui, "This computer", 24.0);
         let mut commands = Vec::new();
         self.show_computer_settings(ui, &mut commands);
@@ -22,29 +20,6 @@ impl Dashboard {
         ui.add_space(16.0);
         theme::title(ui, "The program", 24.0);
         self.show_program(ui);
-    }
-
-    /// Draws which projects start new handoffs by themselves.
-    fn show_projects(&mut self, ui: &mut Ui) {
-        if self.options.projects.is_empty() {
-            return;
-        }
-        theme::title(ui, "Start new handoffs without asking", 24.0);
-        theme::note(
-            ui,
-            "Whatever an agent adds to such a project starts right away, within the folders of that \
-            project. Handoffs that already wait still need your OK.",
-        );
-        let online = self.is_online();
-        for project in self.options.projects.clone() {
-            let known = self.state.projects.get(&project);
-            let automatic = known.is_some_and(|project| project.automatic);
-            ui.add_enabled_ui(online, |ui| {
-                if let Some(automatic) = theme::switch(ui, &project, "", automatic) {
-                    self.send(Request::SetAutomatic { project, automatic });
-                }
-            });
-        }
     }
 
     /// Draws what concerns the whole computer and adds what was changed to `commands`.
@@ -105,8 +80,8 @@ impl Dashboard {
                 self.command(Command::OpenFolder);
             }
             if self.connection == Connection::Running {
-                let hint = "Finishes what is running and starts nothing new.";
-                let stop = theme::outline(ui, "Stop after current work").on_hover_text(hint);
+                let hint = "Finishes what is running and starts nothing new in any project.";
+                let stop = theme::outline(ui, "Turn ettin off").on_hover_text(hint);
                 if stop.clicked() {
                     self.send(Request::Drain);
                 }

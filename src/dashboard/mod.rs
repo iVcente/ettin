@@ -1,7 +1,7 @@
 //! The window for people: what runs, what waits and why, and the approval of new handoffs.
 //!
-//! Everything belongs to one project. Its page is yellow when it needs a person and blue when it goes
-//! on by itself. The window holds no decisions of its own, but it writes the first settings and new
+//! Everything belongs to one project. Its page is yellow when it needs a person and green when it
+//! goes on by itself. The window holds no decisions of its own, but it writes the first settings and new
 //! projects. Closing it changes nothing for the scheduler.
 
 mod art;
@@ -10,6 +10,7 @@ mod detail;
 mod form;
 mod guide;
 mod needs;
+mod options;
 mod plan;
 mod project;
 mod settings;
@@ -26,12 +27,12 @@ use crate::ipc::Request;
 use crate::model::{Attempt, ModelChoice, Phase, Run, State, Task, TaskStatus};
 use art::{Art, Mood};
 use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
-use egui::{Id, Modal, Panel, ScrollArea, Ui, ViewportCommand};
+use egui::{Id, Modal, Panel, ScrollArea, Sense, Ui, ViewportCommand};
 use form::Form;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use setup::{ProjectDialog, SetupPage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::Tone;
@@ -52,6 +53,8 @@ enum Page {
     Guide,
     /// The settings.
     Settings,
+    /// The settings of the selected project.
+    Options,
 }
 
 /// How a project is shown.
@@ -157,6 +160,12 @@ pub struct Dashboard {
     form: Option<Form>,
     /// The run that is about to be cancelled, while the dialog asks about it.
     cancelling: Option<String>,
+    /// The project that is about to be removed, while the dialog asks about it.
+    removing: Option<String>,
+    /// The name of a new group while a person types it.
+    new_group: String,
+    /// The groups whose projects are hidden in the side bar.
+    folded: BTreeSet<String>,
     /// Whether there are no settings yet.
     needs_setup: bool,
     /// The page of the first start.
@@ -190,7 +199,7 @@ impl Dashboard {
         Self {
             backend: Backend::start(home, programs, move || waker.request_repaint()),
             clock,
-            art: Art::new(context),
+            art: Art::new(),
             state: State::default(),
             connection: Connection::Unknown,
             stage: UpdateStage::default(),
@@ -208,6 +217,9 @@ impl Dashboard {
             answers: BTreeMap::new(),
             form: None,
             cancelling: None,
+            removing: None,
+            new_group: String::new(),
+            folded: BTreeSet::new(),
             needs_setup: false,
             setup: SetupPage::default(),
             adding: None,
@@ -324,6 +336,9 @@ impl Dashboard {
                 .iter()
                 .find(|name| !self.needs(name, now).is_empty());
             self.project = urgent.or(projects.first()).cloned();
+            if self.page == Page::Options {
+                self.page = Page::Project;
+            }
         }
         if self
             .notice
@@ -446,6 +461,7 @@ impl Dashboard {
             )
             .show(ui, |ui| self.show_side(ui, now));
         self.show_connection(ui);
+        self.show_stopped(ui);
         match self.page.clone() {
             Page::Project => self.show_project(ui, now),
             Page::Handoff(id) => match self.state.runs.get(&id).cloned() {
@@ -455,10 +471,17 @@ impl Dashboard {
                 None => self.page = Page::Project,
             },
             Page::Form => self.show_form(ui, now),
-            Page::Guide => self.paper_page(ui, Tone::Calm, Self::show_guide),
-            Page::Settings => self.paper_page(ui, Tone::Calm, Self::show_settings),
+            Page::Guide => self.paper_page(ui, Tone::Quiet, Self::show_guide),
+            Page::Settings => self.paper_page(ui, Tone::Quiet, Self::show_settings),
+            Page::Options => match self.project.clone() {
+                Some(project) => self.paper_page(ui, Tone::Quiet, |own, ui| {
+                    own.show_options(ui, &project);
+                }),
+                None => self.page = Page::Project,
+            },
         }
         self.show_cancelling(ui.ctx());
+        self.show_removing(ui.ctx());
         self.show_project_dialog(ui.ctx());
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
@@ -518,25 +541,29 @@ impl Dashboard {
     fn show_connection(&mut self, ui: &mut Ui) {
         let text = match self.connection {
             Connection::Unknown | Connection::Running => return,
-            Connection::Off => "ettin is not running, so nothing starts.",
-            Connection::Draining => "ettin stops once the current work is done.",
+            Connection::Off => "ettin is turned off, so no project can start anything.",
+            Connection::Draining => "ettin turns off once the current work is done.",
         };
-        let frame = egui::Frame::new()
-            .fill(theme::PAPER)
-            .inner_margin(egui::Margin::symmetric(44, 12));
-        let bar = Panel::top("connection").frame(frame);
-        let start = bar.show(ui, |ui| {
-            Tone::Paper.apply(ui);
-            ui.horizontal(|ui| {
-                // The row gets its height first, so that the text stands in its middle.
-                ui.set_min_height(50.0);
-                ui.label(theme::strong(text, 18.0));
-                self.connection == Connection::Off && theme::action(ui, "Start ettin").clicked()
-            })
-            .inner
-        });
-        if start.inner {
+        let action = (self.connection == Connection::Off).then_some("Turn it on");
+        if show_bar(ui, "connection", text, action) {
             self.command(Command::StartScheduler);
+        }
+    }
+
+    /// Says that the selected project is stopped, with the button that starts it.
+    fn show_stopped(&mut self, ui: &mut Ui) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let elsewhere = matches!(self.page, Page::Guide | Page::Settings | Page::Options);
+        if elsewhere || !self.is_online() || !engine::is_stopped(&self.state, &project) {
+            return;
+        }
+        let text = format!("{project} is stopped. Its handoffs wait until you start it.");
+        let action = format!("Start {project}");
+        if show_bar(ui, "stopped", &text, Some(&action)) {
+            let stopped = false;
+            self.send(Request::SetStopped { project, stopped });
         }
     }
 
@@ -581,7 +608,19 @@ impl Dashboard {
             self.page = page;
         }
         ScrollArea::vertical().show(ui, |ui| {
-            for project in self.projects() {
+            let mut projects = self.projects();
+            // Those without a group come first.
+            projects.sort_by_cached_key(|project| self.group_of(project));
+            let mut group = None;
+            for project in projects {
+                let own = self.group_of(&project);
+                if own != group {
+                    group.clone_from(&own);
+                    self.show_group(ui, own.as_deref().unwrap_or_default(), now);
+                }
+                if own.is_some_and(|own| self.folded.contains(&own)) {
+                    continue;
+                }
                 let own = self.project.as_ref() == Some(&project);
                 let chosen = own && !matches!(self.page, Page::Guide | Page::Settings);
                 let (state, urgent) = self.summary(&project, now);
@@ -593,6 +632,40 @@ impl Dashboard {
                 self.adding = Some(ProjectDialog::default());
             }
         });
+    }
+
+    /// Draws the name of `group` in the side bar, which hides or shows its projects.
+    fn show_group(&mut self, ui: &mut Ui, group: &str, now: Timestamp) {
+        let folded = self.folded.contains(group);
+        ui.add_space(8.0);
+        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6));
+        let shown = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (arrow, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), Sense::hover());
+                theme::arrow(ui, arrow.center(), !folded);
+                let name = theme::strong(group, 14.5).color(theme::FAINT);
+                ui.add(egui::Label::new(name).truncate());
+                let mut projects = self.projects().into_iter();
+                let waits = projects.any(|project| {
+                    self.group_of(&project).as_deref() == Some(group)
+                        && self.summary(&project, now).1
+                });
+                if folded && waits {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, theme::YELLOW);
+                }
+            });
+        });
+        let name = format!("Group {group}");
+        if theme::clickable(ui, &shown.response, &name, !folded, (8, theme::PAPER)) {
+            if folded {
+                self.folded.remove(group);
+            } else {
+                self.folded.insert(group.to_owned());
+            }
+        }
     }
 
     /// Returns in a few words how `project` is doing, and whether it needs a person.
@@ -609,6 +682,9 @@ impl Dashboard {
         };
         let text = match (count(TaskStatus::Active), count(TaskStatus::Pending)) {
             (0, 0) => "Nothing to do".to_owned(),
+            (0, waiting) if engine::is_stopped(&self.state, project) => {
+                format!("Stopped, {waiting} waiting")
+            }
             (0, waiting) => format!("{waiting} waiting"),
             (working, _) => format!("{working} working"),
         };
@@ -670,6 +746,7 @@ impl Dashboard {
             Some(Wait::Approval) => "Waits for your OK".to_owned(),
             Some(Wait::Paused) => "On hold".to_owned(),
             Some(Wait::Cancelled) => "Cancelled".to_owned(),
+            Some(Wait::ProjectStopped(project)) => format!("When you start {project}"),
             Some(Wait::Run { run, .. }) => format!("After {}", quoted(&run)),
             Some(Wait::Start(at)) => moment(at, now),
             Some(Wait::WindowClosed) => "Its time is over".to_owned(),
@@ -703,17 +780,51 @@ impl eframe::App for Dashboard {
     }
 }
 
+/// Draws a white bar called `id` at the top. Returns true if its `action` was clicked.
+fn show_bar(ui: &mut Ui, id: &'static str, text: &str, action: Option<&str>) -> bool {
+    let frame = egui::Frame::new()
+        .fill(theme::PAPER)
+        .inner_margin(egui::Margin::symmetric(44, 12));
+    let bar = Panel::top(id).show_separator_line(false).frame(frame);
+    let shown = bar.show(ui, |ui| {
+        Tone::Paper.apply(ui);
+        ui.horizontal(|ui| {
+            // The row gets its height first, so that the text stands in its middle.
+            ui.set_min_height(50.0);
+            ui.label(theme::strong(text, 18.0));
+            action.is_some_and(|action| theme::action(ui, action).clicked())
+        })
+        .inner
+    });
+    shown.inner
+}
+
 /// Draws a line of the side bar and returns true if it was clicked.
 fn side_button(ui: &mut Ui, name: &str, chosen: bool) -> bool {
-    let color = if chosen { theme::YELLOW } else { theme::PAPER };
-    let text = theme::strong(name, 16.0).color(color);
-    let button = egui::Button::new(text).frame(false);
-    ui.add(button.min_size(egui::vec2(0.0, 40.0))).clicked()
+    let (fill, color) = side_colors(chosen);
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(14, 10));
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::strong(name, 16.0).color(color));
+    });
+    theme::clickable(ui, &shown.response, name, chosen, (10, color))
+}
+
+/// Returns the fill and the text color of an entry in the side bar.
+fn side_colors(chosen: bool) -> (egui::Color32, egui::Color32) {
+    if chosen {
+        (theme::PAPER, theme::INK)
+    } else {
+        (theme::INK, theme::PAPER)
+    }
 }
 
 /// Draws a project in the side bar and returns true if it was clicked.
 fn side_project(ui: &mut Ui, name: &str, state: &str, urgent: bool, chosen: bool) -> bool {
-    let fill = if chosen { theme::PAPER } else { theme::INK };
+    let (fill, color) = side_colors(chosen);
     let frame = egui::Frame::new()
         .fill(fill)
         .corner_radius(10)
@@ -721,7 +832,6 @@ fn side_project(ui: &mut Ui, name: &str, state: &str, urgent: bool, chosen: bool
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
-        let color = if chosen { theme::INK } else { theme::PAPER };
         ui.add(egui::Label::new(theme::strong(name, 19.0).color(color)).truncate());
         if urgent {
             let badge = egui::Frame::new()
@@ -736,7 +846,7 @@ fn side_project(ui: &mut Ui, name: &str, state: &str, urgent: bool, chosen: bool
             ui.add(egui::Label::new(theme::strong(state, 14.5).color(color)).truncate());
         }
     });
-    theme::clickable(ui, &shown.response, name, chosen)
+    theme::clickable(ui, &shown.response, name, chosen, (10, color))
 }
 
 /// Returns the name of `provider` for people.

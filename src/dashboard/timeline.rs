@@ -204,7 +204,7 @@ impl Dashboard {
         needs: &[Need],
         now: Timestamp,
     ) {
-        let panel = CentralPanel::default().frame(Frame::new().fill(theme::BLUE));
+        let panel = CentralPanel::default().frame(Frame::new().fill(theme::GREEN));
         panel.show(ui, |ui| {
             Tone::Calm.apply(ui);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -528,6 +528,7 @@ impl Dashboard {
                 own,
                 picked,
                 chosen: chosen || response.has_focus(),
+                hovered: !own && response.hovered(),
             };
             if response.clicked() {
                 click = Some(Click::Clip(item.run.clone()));
@@ -550,8 +551,13 @@ impl Dashboard {
                     lifted = Some((item, shifted, look));
                 }
                 None => {
-                    if !fixed {
-                        response.on_hover_cursor(CursorIcon::Grab);
+                    let cursor = if fixed {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Grab
+                    };
+                    if !own {
+                        response.on_hover_cursor(cursor);
                     }
                     paint_clip(ui, item, *rect, &look);
                 }
@@ -596,6 +602,8 @@ struct Look {
     picked: bool,
     /// Whether it stands out.
     chosen: bool,
+    /// Whether the pointer is on it.
+    hovered: bool,
 }
 
 /// Paints one clip into `rect`.
@@ -619,6 +627,9 @@ fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
     if look.chosen && !look.picked {
         let ring = Stroke::new(4.0, theme::YELLOW);
         painter.rect_stroke(rect.expand(3.0), 15.0, ring, StrokeKind::Outside);
+    }
+    if look.hovered {
+        painter.rect_filled(rect, round, color.gamma_multiply(0.1));
     }
     let room = rect.shrink2(vec2(14.0, 11.0));
     let text = |text: &str, font, rows| {
@@ -656,7 +667,7 @@ fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) {
     };
     line(places.now, "Now".to_owned(), theme::PAPER);
     for (column, time) in &places.times {
-        line(*column, moment(*time, now), theme::SKY);
+        line(*column, moment(*time, now), theme::MINT);
     }
 }
 

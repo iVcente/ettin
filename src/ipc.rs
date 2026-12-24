@@ -145,6 +145,25 @@ pub enum Request {
         /// Whether they do.
         automatic: bool,
     },
+    /// Start or stop a project. Refused like an approval.
+    SetStopped {
+        /// The project.
+        project: String,
+        /// Whether nothing new of it starts.
+        stopped: bool,
+    },
+    /// Put a project into a group. Refused like an approval.
+    SetGroup {
+        /// The project.
+        project: String,
+        /// The group, or `None` to take it out.
+        group: Option<String>,
+    },
+    /// Remove a project with its whole history. Refused like an approval.
+    RemoveProject {
+        /// The project.
+        project: String,
+    },
 }
 
 impl Request {
@@ -158,6 +177,9 @@ impl Request {
                 | Self::Revise { .. }
                 | Self::HandOver { .. }
                 | Self::SetAutomatic { .. }
+                | Self::SetStopped { .. }
+                | Self::SetGroup { .. }
+                | Self::RemoveProject { .. }
         )
     }
 }

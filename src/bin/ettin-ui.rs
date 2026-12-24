@@ -174,6 +174,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    // Projects are started and stopped one by one, so the scheduler itself is always on. The window
+    // says so if that didn't work.
+    if !updating && home.settings_file().exists() {
+        let _ = scheduler::start_background(&home, &program);
+    }
     let installation = Installation::find(&home, &program, Feed::default());
     // The installer waits until every installed dashboard is closed. Others don't concern it.
     let _sign = installation

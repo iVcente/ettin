@@ -146,7 +146,7 @@ impl Dashboard {
         {
             ui.add(Label::new(verdict).wrap());
             for gap in gaps {
-                bullet(ui, gap, theme::ORANGE);
+                bullet(ui, gap, theme::YELLOW);
             }
             if let Some(result) = result {
                 show_result(ui, result);
@@ -160,7 +160,7 @@ impl Dashboard {
             title(ui, "Checks");
             for check in &self.files.checks {
                 let (color, word) = if check.success {
-                    (theme::BLUE, "passed")
+                    (theme::GREEN, "passed")
                 } else {
                     (theme::RED, "failed")
                 };
@@ -197,7 +197,7 @@ fn show_result(ui: &mut Ui, result: &WorkerResult) {
         title(ui, "Criteria");
         for entry in &result.acceptance {
             let (color, word) = if entry.met {
-                (theme::BLUE, "met")
+                (theme::GREEN, "met")
             } else {
                 (theme::RED, "not met")
             };
@@ -213,7 +213,7 @@ fn show_result(ui: &mut Ui, result: &WorkerResult) {
         for finding in &result.findings {
             let (color, word) = match finding.severity {
                 Severity::Blocking => (theme::RED, "Blocking"),
-                Severity::Minor => (theme::ORANGE, "Minor"),
+                Severity::Minor => (theme::YELLOW, "Minor"),
             };
             bullet(ui, &format!("{word}: {}", finding.description), color);
         }
@@ -221,7 +221,7 @@ fn show_result(ui: &mut Ui, result: &WorkerResult) {
     if !result.decisions_needed.is_empty() {
         title(ui, "Decisions needed");
         for decision in &result.decisions_needed {
-            bullet(ui, decision, theme::ORANGE);
+            bullet(ui, decision, theme::YELLOW);
         }
     }
 }

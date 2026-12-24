@@ -46,6 +46,9 @@ pub fn render(home: &Home, state: &State, program: &str) -> String {
         } else {
             "- New runs wait until the user approves them.".to_owned()
         });
+        if known.is_some_and(|project| project.stopped) {
+            line("- The user stopped it, so its runs wait until the user starts it again.".into());
+        }
         match home.project(&id) {
             Ok(project) => describe(&project, &mut line),
             Err(error) => line(format!("- It can't be used: {error}")),

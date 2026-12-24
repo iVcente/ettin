@@ -203,7 +203,6 @@ impl Backend {
             needs_setup: false,
             download: None,
             package: None,
-            restart: false,
             busy: false,
             store: None,
             stamp: None,
@@ -243,8 +242,6 @@ struct Worker {
     download: Option<Receiver<Result<Option<Package>, UpdateError>>>,
     /// The new version that waits to be installed.
     package: Option<Package>,
-    /// Whether the scheduler was stopped for an update and has to be started again.
-    restart: bool,
     /// Whether an attempt is open.
     busy: bool,
     /// The database, once it exists.
@@ -436,10 +433,11 @@ impl Worker {
         }
         match self.connection {
             Connection::Unknown | Connection::Draining => {}
-            Connection::Running => match ipc::call(&self.home, &Request::Drain) {
-                Ok(_) => self.restart = true,
-                Err(error) => self.send(Update::Failure(error.to_string())),
-            },
+            Connection::Running => {
+                if let Err(error) = ipc::call(&self.home, &Request::Drain) {
+                    self.send(Update::Failure(error.to_string()));
+                }
+            }
             Connection::Off => self.install_update(),
         }
     }
@@ -458,7 +456,7 @@ impl Worker {
         let result = installation
             .install(&package)
             .and_then(|()| installation.open_dashboard(version, self.hidden));
-        if std::mem::take(&mut self.restart)
+        if !self.needs_setup
             && let Err(error) = scheduler::start_background(&self.home, &self.program)
         {
             self.send(Update::Failure(error.to_string()));
@@ -521,7 +519,7 @@ impl Worker {
         match ipc::call(&self.home, request) {
             Ok(Some(Reply::Error { message, .. })) => Err(message),
             Ok(Some(reply)) => Ok(reply),
-            Ok(None) => Err("ettin is not running, so nothing was changed.".to_owned()),
+            Ok(None) => Err("ettin is turned off, so nothing was changed.".to_owned()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -656,7 +654,7 @@ impl Worker {
             Command::Practice => self.add_practice().unwrap_or_else(Update::Failure),
             Command::StartScheduler => {
                 match scheduler::start_background(&self.home, &self.program) {
-                    Ok(_) => Update::Success("ettin is running.".to_owned()),
+                    Ok(_) => Update::Success("ettin is on.".to_owned()),
                     Err(error) => Update::Failure(error.to_string()),
                 }
             }
