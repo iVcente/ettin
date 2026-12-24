@@ -349,7 +349,7 @@ impl Dashboard {
             let own = color_of(provider);
             (own, own, theme::INK, Mood::Awake)
         } else {
-            (theme::GREEN, theme::LINE, theme::PAPER, Mood::Asleep)
+            (theme::VIOLET, theme::LINE, theme::PAPER, Mood::Asleep)
         };
         let frame = Frame::new()
             .fill(fill)
@@ -382,7 +382,7 @@ impl Dashboard {
             provider: form.provider.clone(),
             after: form.after.clone(),
         };
-        let frame = Frame::new().fill(theme::GREEN);
+        let frame = Frame::new().fill(theme::VIOLET);
         CentralPanel::default().frame(frame).show(ui, |ui| {
             Tone::Calm.apply(ui);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

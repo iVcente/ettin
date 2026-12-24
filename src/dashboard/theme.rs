@@ -1,6 +1,7 @@
-//! The look of the window: big type on yellow when a project needs a person, on green when it doesn't.
+//! The look of the window: big type on yellow when a project needs a person, on violet when it
+//! doesn't.
 //!
-//! Orange and blue belong to the agents. Pages about ettin itself are on sand.
+//! Orange and blue belong to the agents. Pages about ettin itself are on pink.
 //! Every color has a named role here. No other module spells one out.
 
 use egui::epaint::text::{FontTweak, VariationCoords};
@@ -21,15 +22,15 @@ pub const PAPER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// The background when something needs a person, and the main action everywhere else.
 pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x1F);
 /// The background when nothing needs a person.
-pub const GREEN: Color32 = Color32::from_rgb(0x0F, 0x5C, 0x46);
-/// Sunken surfaces on [`GREEN`], such as the timeline.
-pub const DEEP: Color32 = Color32::from_rgb(0x0A, 0x43, 0x33);
-/// Lines and outlines on [`GREEN`].
-pub const LINE: Color32 = Color32::from_rgb(0x74, 0xAC, 0x99);
+pub const VIOLET: Color32 = Color32::from_rgb(0x55, 0x2A, 0xA8);
+/// Sunken surfaces on [`VIOLET`], such as the timeline.
+pub const DEEP: Color32 = Color32::from_rgb(0x3E, 0x1C, 0x80);
+/// Lines and outlines on [`VIOLET`].
+pub const LINE: Color32 = Color32::from_rgb(0xA6, 0x8A, 0xDD);
 /// Times on the timeline.
-pub const MINT: Color32 = Color32::from_rgb(0xBF, 0xE8, 0xD6);
+pub const LILAC: Color32 = Color32::from_rgb(0xDD, 0xCF, 0xFA);
 /// The background of pages about ettin itself.
-pub const SAND: Color32 = Color32::from_rgb(0xEF, 0xEA, 0xDE);
+pub const PINK: Color32 = Color32::from_rgb(0xFF, 0xB8, 0xCE);
 /// Everything that belongs to Claude.
 pub const ORANGE: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x4E);
 /// Everything that belongs to Codex.
@@ -42,7 +43,7 @@ pub const GRAY: Color32 = Color32::from_rgb(0x55, 0x52, 0x4A);
 pub const RED: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
 
 /// Fields and lists below the pointer.
-const HOVERED: Color32 = Color32::from_rgb(0xE6, 0xE1, 0xD2);
+const HOVERED: Color32 = Color32::from_rgb(0xEB, 0xE7, 0xF0);
 
 /// The name of the font for titles and buttons.
 const STRONG: &str = "strong";
@@ -65,7 +66,7 @@ impl Tone {
     pub fn of(ui: &Ui) -> Self {
         match ui.visuals().panel_fill {
             YELLOW => Self::Loud,
-            SAND => Self::Quiet,
+            PINK => Self::Quiet,
             PAPER => Self::Paper,
             _ => Self::Calm,
         }
@@ -75,8 +76,8 @@ impl Tone {
     pub fn fill(self) -> Color32 {
         match self {
             Self::Loud => YELLOW,
-            Self::Calm => GREEN,
-            Self::Quiet => SAND,
+            Self::Calm => VIOLET,
+            Self::Quiet => PINK,
             Self::Paper => PAPER,
         }
     }
@@ -92,9 +93,10 @@ impl Tone {
     /// Returns the color of secondary text.
     pub fn weak(self) -> Color32 {
         match self {
-            Self::Calm => Color32::from_rgb(0xD3, 0xE9, 0xDF),
+            Self::Calm => Color32::from_rgb(0xE4, 0xDA, 0xF8),
             Self::Loud => Color32::from_rgb(0x46, 0x3C, 0x10),
-            Self::Quiet | Self::Paper => GRAY,
+            Self::Quiet => Color32::from_rgb(0x5A, 0x33, 0x41),
+            Self::Paper => GRAY,
         }
     }
 
@@ -103,7 +105,7 @@ impl Tone {
         match self {
             Self::Calm => LINE,
             Self::Loud => Color32::from_rgb(0xB0, 0x8E, 0x0A),
-            Self::Quiet => Color32::from_rgb(0xBD, 0xB6, 0xA4),
+            Self::Quiet => Color32::from_rgb(0xD9, 0x8A, 0xA5),
             Self::Paper => Color32::from_rgb(0xD5, 0xD2, 0xC8),
         }
     }
@@ -133,7 +135,7 @@ impl Tone {
         visuals.extreme_bg_color = PAPER;
         visuals.window_fill = DEEP;
         visuals.window_stroke = Stroke::new(1.0, LINE);
-        visuals.selection.bg_fill = Color32::from_rgb(0x3E, 0x8F, 0x74);
+        visuals.selection.bg_fill = Color32::from_rgb(0x8A, 0x63, 0xD6);
         visuals.selection.stroke = Stroke::new(2.0, self.text());
         let widgets = &mut visuals.widgets;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.line());

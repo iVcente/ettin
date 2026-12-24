@@ -42,7 +42,7 @@ A night without you looks like this:
 `ettin-ui.exe` shows one project at a time. The programs call a handoff that was added a run.
 
 - **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
-- **A green page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, output and a report for each handoff.
+- **A violet page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, output and a report for each handoff.
 - **"Add a handoff"** asks for a name, a description, who does it and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too. One that comes after another can check its work and send it back once.
 - **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
 

@@ -31,7 +31,7 @@ const STEPS: [(&str, Mood, &str, &str); 4] = [
         "claude",
         Mood::Asleep,
         "The page turns yellow when it needs you",
-        "An agent has a question, ran out of credit, or something wants to start. When the page is green, \
+        "An agent has a question, ran out of credit, or something wants to start. When the page is violet, \
         you can leave it alone.",
     ),
 ];

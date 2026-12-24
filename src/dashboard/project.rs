@@ -101,7 +101,7 @@ impl Dashboard {
                     for (name, other) in [("Timeline", View::Timeline), ("List", View::List)] {
                         let on = Look::filled(theme::PAPER, theme::INK);
                         let off = Look::filled(theme::DEEP, theme::PAPER);
-                        let below = Look::filled(theme::GREEN, theme::PAPER);
+                        let below = Look::filled(theme::VIOLET, theme::PAPER);
                         let looks = if other == view {
                             [on, on]
                         } else {

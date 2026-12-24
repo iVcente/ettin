@@ -204,7 +204,7 @@ impl Dashboard {
         needs: &[Need],
         now: Timestamp,
     ) {
-        let panel = CentralPanel::default().frame(Frame::new().fill(theme::GREEN));
+        let panel = CentralPanel::default().frame(Frame::new().fill(theme::VIOLET));
         panel.show(ui, |ui| {
             Tone::Calm.apply(ui);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -667,7 +667,7 @@ fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) {
     };
     line(places.now, "Now".to_owned(), theme::PAPER);
     for (column, time) in &places.times {
-        line(*column, moment(*time, now), theme::MINT);
+        line(*column, moment(*time, now), theme::LILAC);
     }
 }
 

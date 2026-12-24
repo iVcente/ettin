@@ -160,7 +160,7 @@ impl Dashboard {
             title(ui, "Checks");
             for check in &self.files.checks {
                 let (color, word) = if check.success {
-                    (theme::GREEN, "passed")
+                    (theme::VIOLET, "passed")
                 } else {
                     (theme::RED, "failed")
                 };
@@ -197,7 +197,7 @@ fn show_result(ui: &mut Ui, result: &WorkerResult) {
         title(ui, "Criteria");
         for entry in &result.acceptance {
             let (color, word) = if entry.met {
-                (theme::GREEN, "met")
+                (theme::VIOLET, "met")
             } else {
                 (theme::RED, "not met")
             };

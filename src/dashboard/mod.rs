@@ -1,6 +1,6 @@
 //! The window for people: what runs, what waits and why, and the approval of new handoffs.
 //!
-//! Everything belongs to one project. Its page is yellow when it needs a person and green when it
+//! Everything belongs to one project. Its page is yellow when it needs a person and violet when it
 //! goes on by itself. The window holds no decisions of its own, but it writes the first settings and new
 //! projects. Closing it changes nothing for the scheduler.
 
