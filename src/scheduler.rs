@@ -633,14 +633,18 @@ impl Scheduler {
                 )
             }
             // The pipe only lets the dashboard through with this one.
-            Request::Arrange {
-                run,
-                after,
-                start_at,
-            } => {
+            Request::Arrange { run, place } => {
                 let message = format!("Run '{run}' has a new place.");
                 (
-                    self.commit(|state| engine::arrange(state, &run, after, start_at))?,
+                    self.commit(|state| engine::arrange(state, &run, place))?,
+                    message,
+                )
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::Revise { run, title, brief } => {
+                let message = format!("Run '{run}' is changed.");
+                (
+                    self.commit(|state| engine::revise(state, &run, &title, &brief))?,
                     message,
                 )
             }
@@ -1001,6 +1005,7 @@ fn refusal(error: &EngineError) -> Reply {
         | EngineError::NotAcceptable { .. }
         | EngineError::Cancelled(_)
         | EngineError::Started(_)
+        | EngineError::SeveralTasks(_)
         | EngineError::RetriesUsed(_) => ErrorCode::Conflict,
         EngineError::BadChoice(_) | EngineError::Circle(_) => ErrorCode::Refused,
     };

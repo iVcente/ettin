@@ -9,7 +9,7 @@ use common::{
     Fixture, approve, find, handoff, order, progress, request, submit, task, time, wait_for,
 };
 use ettin::claim::{self, Claim};
-use ettin::engine::{self, Wait};
+use ettin::engine::{self, Arrangement, Wait};
 use ettin::host;
 use ettin::ipc::{ErrorCode, Reply, Request};
 use ettin::model::{Machine, Phase, TaskStatus};
@@ -358,8 +358,11 @@ fn runs_can_be_arranged() {
     fixture.start(&mut scheduler, "second", &quick);
     let arrange = |run: &str, after: &[&str], start_at| Request::Arrange {
         run: run.to_owned(),
-        after: after.iter().map(ToString::to_string).collect(),
-        start_at,
+        place: Arrangement {
+            after: after.iter().map(ToString::to_string).collect(),
+            start_at,
+            ..Arrangement::default()
+        },
     };
     let reply = request(&mut scheduler, arrange("first", &["second"], None));
     assert!(matches!(reply, Reply::Done { .. }));
@@ -393,6 +396,86 @@ fn runs_can_be_arranged() {
         },
     );
     assert!(matches!(reply, Reply::Error { .. }));
+}
+
+/// Checks that a person can change the order of the queue and what a run says before it starts.
+#[test]
+fn the_queue_can_be_reordered() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    for run in ["one", "two", "three"] {
+        fixture.start(&mut scheduler, run, &task("a", "claude", "", ""));
+    }
+    let place = Arrangement {
+        order: ["three", "one", "two"].map(str::to_owned).to_vec(),
+        ..Arrangement::default()
+    };
+    let run = "three".to_owned();
+    let reply = request(&mut scheduler, Request::Arrange { run, place });
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    let revise = |run: &str| Request::Revise {
+        run: run.to_owned(),
+        title: "New name".to_owned(),
+        brief: "New words.".to_owned(),
+    };
+    let reply = request(&mut scheduler, revise("two"));
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    assert_eq!(find(&scheduler, "two", "a").spec.brief, "New words.");
+    let mut queue: Vec<_> = scheduler.state().runs.values().collect();
+    queue.sort_by_key(|run| run.place());
+    assert!(queue.iter().map(|run| &run.id).eq(["three", "one", "two"]));
+    assert_eq!(scheduler.reserve().unwrap(), ["three/a/1"]);
+    fixture.settle(&mut scheduler);
+    let reply = request(&mut scheduler, revise("two"));
+    assert!(matches!(reply, Reply::Error { .. }));
+}
+
+/// Checks that a run can check the work of an earlier one and send it back once.
+#[test]
+fn a_run_can_check_another_one() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    fixture.start(
+        &mut scheduler,
+        "work",
+        &task(
+            "do",
+            "claude",
+            "write = ['code']",
+            "[[attempt]]\n[[attempt]]",
+        ),
+    );
+    let finding = "[[attempt]]\nfindings = [{ severity = 'blocking', kind = 'technical', description = 'The title is wrong.' }]\n[[attempt]]";
+    let check = task("look", "codex", "read = ['code']", finding);
+    fixture.start(
+        &mut scheduler,
+        "check",
+        &format!("after = ['work']\n{check}"),
+    );
+    let place = Arrangement {
+        after: vec!["work".to_owned()],
+        checks: Some("work".to_owned()),
+        ..Arrangement::default()
+    };
+    let run = "check".to_owned();
+    let reply = request(&mut scheduler, Request::Arrange { run, place });
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    fixture.finish(&mut scheduler);
+    assert_eq!(progress(&scheduler, "work", "do"), (TaskStatus::Done, 2));
+    assert_eq!(progress(&scheduler, "check", "look"), (TaskStatus::Done, 2));
+    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("work/do/2"))).unwrap();
+    assert!(prompt.contains("The title is wrong."));
+
+    // Handoffs can say the same, but only about a run that they wait for.
+    let written = |after: &str| {
+        let tasks = task("look", "codex", "reviews = 'work/do'\nread = ['code']", "");
+        handoff("again", "alpha", &format!("{after}\n{tasks}"))
+    };
+    for (after, fits) in [("", false), ("after = ['work']", true)] {
+        let texts = vec![written(after)];
+        let reply = request(&mut scheduler, Request::Check { texts });
+        assert_eq!(matches!(reply, Reply::Batch { .. }), fits, "{reply:?}");
+    }
 }
 
 /// Checks the growing waits without a reported reset, and that a person is needed in the end.

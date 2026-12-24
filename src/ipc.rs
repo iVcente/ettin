@@ -3,12 +3,12 @@
 //! A client connects to a named pipe, sends one request as a line of JSON and gets one line back.
 
 use crate::config::Home;
+use crate::engine::Arrangement;
 use crate::files;
 use crate::model::{Attempt, ModelChoice};
 use crate::process;
 use crate::report::RunView;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -117,10 +117,17 @@ pub enum Request {
     Arrange {
         /// The run.
         run: String,
-        /// The runs that have to succeed first.
-        after: Vec<String>,
-        /// The time before which nothing starts.
-        start_at: Option<Timestamp>,
+        /// Its new place.
+        place: Arrangement,
+    },
+    /// Change the title and the instructions of a run that wasn't started. Refused like an approval.
+    Revise {
+        /// The run.
+        run: String,
+        /// The new title.
+        title: String,
+        /// The new instructions.
+        brief: String,
     },
     /// Give a task that isn't done to another provider. Refused like an approval.
     HandOver {
@@ -148,6 +155,7 @@ impl Request {
             Self::Approve { .. }
                 | Self::Accept { .. }
                 | Self::Arrange { .. }
+                | Self::Revise { .. }
                 | Self::HandOver { .. }
                 | Self::SetAutomatic { .. }
         )

@@ -74,7 +74,8 @@ pub struct TaskSpec {
     pub criteria: Vec<String>,
     /// Checks that must have passed on the final files, by name.
     pub checks: BTreeMap<String, CheckCommand>,
-    /// The task whose work this one reviews, if it is a review.
+    /// The task whose work this one reviews, if it is a review. A task of an earlier run is written
+    /// as `run/task`.
     pub reviews: Option<String>,
     /// What the handoff says about the model. Nobody can change that.
     #[serde(default, skip_serializing_if = "ModelChoice::is_empty")]
@@ -225,6 +226,9 @@ pub struct Run {
     /// The time before which nothing starts.
     #[serde(default)]
     pub start_at: Option<Timestamp>,
+    /// Its place in the queue, if a person moved it. Otherwise the approval decides.
+    #[serde(default)]
+    pub queued_at: Option<Timestamp>,
     /// When the time window opened, which is the start of the first attempt or a later approval.
     #[serde(default)]
     pub window_from: Option<Timestamp>,
@@ -248,6 +252,17 @@ impl Run {
     /// Returns the task called `id` for editing.
     pub fn task_mut(&mut self, id: &str) -> Option<&mut Task> {
         self.tasks.iter_mut().find(|task| task.spec.id == id)
+    }
+
+    /// Returns what the queue is sorted by.
+    pub fn place(&self) -> (Option<Timestamp>, Timestamp, &str) {
+        let since = self.queued_at.or(self.approved_at);
+        (since, self.submitted_at, &self.id)
+    }
+
+    /// Returns true once any work was started.
+    pub fn has_started(&self) -> bool {
+        self.tasks.iter().any(|task| task.attempts > 0)
     }
 
     /// Returns true if every task is done, so runs that build on this one can start.

@@ -87,7 +87,7 @@ pub struct HandoffTask {
     /// Checks of the project that must have passed on the final files.
     #[serde(default)]
     pub checks: Vec<String>,
-    /// The task whose work this one reviews.
+    /// The task whose work this one reviews, or `run/task` for one of a run in `after`.
     pub reviews: Option<String>,
     /// The model. Without it, the person who approves the run can choose one.
     pub model: Option<String>,
@@ -234,6 +234,7 @@ pub fn resolve(
             providers,
             &known,
             &folders,
+            &handoff.after,
             &mut problems,
         ));
     }
@@ -293,6 +294,7 @@ pub fn resolve(
         automatic: false,
         after: handoff.after,
         start_at,
+        queued_at: None,
         window_from: None,
         snapshot,
         window_hours: handoff.window_hours,
@@ -346,6 +348,7 @@ fn resolve_task(
     providers: &BTreeMap<String, Provider>,
     known: &BTreeSet<&str>,
     folders: &BTreeMap<String, PathBuf>,
+    after: &[String],
     problems: &mut Vec<String>,
 ) -> TaskSpec {
     let id = &task.id;
@@ -355,12 +358,22 @@ fn resolve_task(
             task.provider
         ));
     }
-    for other in task.depends_on.iter().chain(&task.reviews) {
+    // A review of an earlier run waits for that whole run instead of a task.
+    let (earlier, own) = match task.reviews.as_deref().map(|name| name.split_once('/')) {
+        Some(Some((run, _))) => (Some(run), None),
+        _ => (None, task.reviews.as_ref()),
+    };
+    if let Some(run) = earlier
+        && !after.iter().any(|other| other == run)
+    {
+        problems.push(format!("review '{id}' needs the run '{run}' in after"));
+    }
+    for other in task.depends_on.iter().chain(own) {
         if !known.contains(other.as_str()) {
             problems.push(format!("task '{id}' refers to the unknown task '{other}'"));
         }
     }
-    if let Some(target) = &task.reviews
+    if let Some(target) = own
         && !task.depends_on.contains(target)
     {
         problems.push(format!("review '{id}' has to depend on '{target}'"));
@@ -445,6 +458,23 @@ pub fn order(mut plans: Vec<Plan>, state: &State) -> Result<Vec<Plan>, Refused> 
             .any(|other| other.eq_ignore_ascii_case(id))
         {
             problems.push(format!("the ID '{id}' is used twice"));
+        }
+        for name in plan
+            .run
+            .tasks
+            .iter()
+            .filter_map(|task| task.spec.reviews.as_ref())
+        {
+            let Some((run, task)) = name.split_once('/') else {
+                continue;
+            };
+            let mut runs = plans
+                .iter()
+                .map(|plan| &plan.run)
+                .chain(state.runs.get(run));
+            if !runs.any(|other| other.id == run && other.task(task).is_some()) {
+                problems.push(format!("run '{id}' reviews the unknown task '{name}'"));
+            }
         }
         for other in &plan.run.after {
             if !ids.contains(other) && !state.runs.contains_key(other) {

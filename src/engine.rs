@@ -11,6 +11,7 @@ use crate::model::{
     Workspace,
 };
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -71,6 +72,9 @@ pub enum EngineError {
     /// What a run waits for only matters before it starts.
     #[error("run '{0}' has already started, so its place can't change")]
     Started(String),
+    /// Instructions can only be changed for a run with one task.
+    #[error("run '{0}' has several tasks, submit a new handoff instead")]
+    SeveralTasks(String),
     /// Runs that wait for each other would never start.
     #[error("run '{0}' would wait for itself")]
     Circle(String),
@@ -340,26 +344,36 @@ pub fn retry(
     task.outcome = "Retry requested.".to_owned();
     if let (Some(list), Some(target)) = (rejection, task.spec.reviews.clone()) {
         task.resume_note = Some(review_again(&list));
-        let target = task_mut(state, run, &target)?;
+        let (run, target) = target.split_once('/').unwrap_or((run, &target));
+        let target = task_mut(state, run, target)?;
         reopen(target, &list);
         target.directions.extend(answer);
     }
     Ok(())
 }
 
-/// Changes what `run` waits for, as long as nothing of it was started.
+/// The place of a run among the others.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arrangement {
+    /// The runs that have to succeed first.
+    pub after: Vec<String>,
+    /// The time before which nothing starts.
+    pub start_at: Option<Timestamp>,
+    /// The run in `after` whose work this one checks, if it does. Problems send that work back once.
+    pub checks: Option<String>,
+    /// Runs that take each other's places in the queue, in their new order. Empty changes nothing.
+    pub order: Vec<String>,
+}
+
+/// Changes what `run` waits for and when its turn comes, as long as nothing of it was started.
 ///
 /// # Errors
 ///
 /// Returns an error if a run doesn't exist, if `run` was started or cancelled, or if it would wait
 /// for itself in the end.
-pub fn arrange(
-    state: &mut State,
-    run: &str,
-    after: Vec<String>,
-    start_at: Option<Timestamp>,
-) -> Result<(), EngineError> {
-    let mut open: Vec<&String> = after.iter().collect();
+pub fn arrange(state: &mut State, run: &str, wanted: Arrangement) -> Result<(), EngineError> {
+    let mut open: Vec<&String> = wanted.after.iter().collect();
     let mut seen = BTreeSet::new();
     while let Some(id) = open.pop() {
         if id == run {
@@ -367,20 +381,79 @@ pub fn arrange(
         }
         if seen.insert(id) {
             let other = state.runs.get(id);
-            open.extend(
-                &other
-                    .ok_or_else(|| EngineError::UnknownRun(id.clone()))?
-                    .after,
-            );
+            let other = other.ok_or_else(|| EngineError::UnknownRun(id.clone()))?;
+            open.extend(&other.after);
         }
     }
-    let run = open_run_mut(state, run)?;
-    if run.tasks.iter().any(|task| task.attempts > 0) {
+    let checked = wanted.checks.filter(|id| wanted.after.contains(id));
+    let checked = checked.and_then(|id| {
+        let last = state.runs.get(&id)?.tasks.last()?;
+        Some(format!("{id}/{}", last.spec.id))
+    });
+    let run = unstarted_run_mut(state, run)?;
+    if let [only] = run.tasks.as_mut_slice() {
+        only.spec.reviews = checked;
+    } else {
+        for task in &mut run.tasks {
+            let earlier = task
+                .spec
+                .reviews
+                .as_ref()
+                .and_then(|name| name.split_once('/'));
+            if earlier.is_some_and(|(id, _)| !wanted.after.iter().any(|other| other == id)) {
+                task.spec.reviews = None;
+            }
+        }
+    }
+    run.after = wanted.after;
+    run.start_at = wanted.start_at;
+    reorder(state, &wanted.order);
+    Ok(())
+}
+
+/// Lets the runs in `order` take each other's places in the queue.
+fn reorder(state: &mut State, order: &[String]) {
+    let runs = order.iter().filter_map(|id| state.runs.get(id));
+    let mut places: Vec<Timestamp> = runs.filter_map(|run| run.place().0).collect();
+    places.sort();
+    let mut last = Timestamp::MIN;
+    let approved = |run: &Run| run.place().0.is_some();
+    let ids = order
+        .iter()
+        .filter(|id| state.runs.get(*id).is_some_and(approved));
+    let ids: Vec<&String> = ids.collect();
+    for (id, place) in ids.into_iter().zip(places) {
+        // Runs that were approved together share a time, which would leave their order open.
+        let place = place.max(last + jiff::SignedDuration::from_nanos(1));
+        last = place;
+        if let Some(run) = state.runs.get_mut(id) {
+            run.queued_at = Some(place);
+        }
+    }
+}
+
+/// Changes the title of `run` and the instructions of its only task, as long as it wasn't started.
+///
+/// # Errors
+///
+/// Returns an error if the run doesn't exist, was started or cancelled, or has several tasks.
+pub fn revise(state: &mut State, run: &str, title: &str, brief: &str) -> Result<(), EngineError> {
+    let run = unstarted_run_mut(state, run)?;
+    let [task] = run.tasks.as_mut_slice() else {
+        return Err(EngineError::SeveralTasks(run.id.clone()));
+    };
+    task.spec.brief = brief.to_owned();
+    run.title = title.to_owned();
+    Ok(())
+}
+
+/// Returns the run called `id` for editing, unless it was cancelled or started.
+fn unstarted_run_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Run, EngineError> {
+    let run = open_run_mut(state, id)?;
+    if run.has_started() {
         return Err(EngineError::Started(run.id.clone()));
     }
-    run.after = after;
-    run.start_at = start_at;
-    Ok(())
+    Ok(run)
 }
 
 /// Gives a task that isn't done to another provider, which goes on with the files as they are.
@@ -603,17 +676,14 @@ fn workspaces_clash(a: &Workspace, b: &Workspace, checked: bool) -> bool {
 
 /// Reserves an attempt for every task that can start at `now` and returns their IDs.
 ///
-/// Runs that were approved earlier go first, then those that were submitted earlier. Within a run,
-/// the order of the handoff decides.
+/// Runs that were approved earlier go first, then those that were submitted earlier, unless a person
+/// changed their places. Within a run, the order of the handoff decides.
 pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
-    let mut order: Vec<(Option<Timestamp>, Timestamp, String)> = state
-        .runs
-        .values()
-        .map(|run| (run.approved_at, run.submitted_at, run.id.clone()))
-        .collect();
-    order.sort();
+    let mut order: Vec<&Run> = state.runs.values().collect();
+    order.sort_by_key(|run| run.place());
+    let order: Vec<String> = order.into_iter().map(|run| run.id.clone()).collect();
     let mut reserved = Vec::new();
-    for (_, _, run_id) in order {
+    for run_id in order {
         for index in 0..state.runs[&run_id].tasks.len() {
             let run = &state.runs[&run_id];
             let task = &run.tasks[index];
@@ -901,7 +971,7 @@ fn repair_or_end(task: &mut Task, reason: &str, repairable: bool, end: TaskStatu
 ///
 /// Technical problems reopen the reviewed task once. Anything else needs a person.
 fn settle_review(state: &mut State, attempt: &Attempt, result: &WorkerResult) {
-    let Some(run) = state.runs.get_mut(&attempt.run) else {
+    let Some(run) = state.runs.get(&attempt.run) else {
         return;
     };
     let Some(review) = run.task(&attempt.task) else {
@@ -919,14 +989,17 @@ fn settle_review(state: &mut State, attempt: &Attempt, result: &WorkerResult) {
     let technical = blocking
         .iter()
         .all(|finding| finding.kind == FailureKind::Technical);
-    let reopened = run.task_mut(&target_id).is_some_and(|target| {
-        if !technical || !first_cycle {
+    let (target_run, target) = target_id
+        .split_once('/')
+        .unwrap_or((&attempt.run, &target_id));
+    let reopened = open_run_mut(state, target_run).is_ok_and(|run| {
+        let Some(target) = run.task_mut(target).filter(|_| technical && first_cycle) else {
             return false;
-        }
+        };
         reopen(target, &list);
         true
     });
-    if let Some(review) = run.task_mut(&attempt.task) {
+    if let Ok(review) = task_mut(state, &attempt.run, &attempt.task) {
         if reopened {
             review.review_cycles += 1;
             review.status = TaskStatus::Pending;

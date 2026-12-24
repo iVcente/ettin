@@ -52,7 +52,7 @@ What to do, what to leave alone, and which documents to read first.
 id = "review"
 provider = "codex"
 depends_on = ["fix"]
-reviews = "fix"              # blocking findings send the work back once
+reviews = "fix"              # blocking findings send the work back once, "run/task" for an earlier run
 read = ["code"]
 brief = '''
 Review the fix. Compare with before/code.diff in the workspace "documents".
