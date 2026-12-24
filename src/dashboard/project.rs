@@ -202,7 +202,7 @@ impl Dashboard {
     }
 
     /// Returns when the last attempt of `run` ended, or when it was added.
-    fn finished_at(&self, run: &Run) -> Timestamp {
+    pub(super) fn finished_at(&self, run: &Run) -> Timestamp {
         let own = self.state.attempts.values().filter(|own| own.run == run.id);
         let ends = own.filter_map(|attempt| match attempt.phase {
             crate::model::Phase::Finished { at, .. } => Some(at),

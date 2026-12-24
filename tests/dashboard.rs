@@ -519,7 +519,26 @@ fn people_can_add_and_move_handoffs() {
         state.runs.contains_key("whole")
     });
     assert!(saved(&fixture).runs["whole"].approved_at.is_none());
+
+    // Finished work can still be checked.
     fs::write(gate, "").unwrap();
+    wait_for_state(&mut window, &fixture, |state| state.runs["guide"].is_done());
+    click(&mut window, "List");
+    wait_for_text(&mut window, "Finished");
+    add(&mut window, "Look again", "Read it once more.");
+    click(&mut window, "After other handoffs");
+    click(&mut window, "Pick on the timeline");
+    click(&mut window, "Write the usage guide");
+    picture(&mut window, "picking-finished");
+    click(
+        &mut window,
+        "This one checks the work of \u{201c}Write the usage guide\u{201d}",
+    );
+    click(&mut window, "Add to the queue");
+    wait_for_state(&mut window, &fixture, |state| {
+        let run = state.runs.get("look-again");
+        run.is_some_and(|run| run.tasks[0].spec.reviews.as_deref() == Some("guide/a"))
+    });
     stop(&mut window, server);
 }
 
@@ -534,17 +553,25 @@ fn the_guide_offers_a_first_try() {
     click(&mut window, "How ettin works");
     wait_for_text(&mut window, "You write a handoff");
     picture(&mut window, "guide");
+    // Another project needs the person too, but the new one has to open.
+    let file = fixture.path("alpha", "handoff.toml");
+    fs::write(&file, handoff("old", "alpha", &task("a", "codex", "", ""))).unwrap();
+    let file = file.to_str().unwrap();
+    assert_eq!(client(&fixture, &["submit", file]).0, 0);
+    wait_for_text(&mut window, "1 wants to start");
     click(&mut window, "Try it");
     wait_for_text(&mut window, "Can these 2 handoffs start?");
     picture(&mut window, "practice");
-    let runs = saved(&fixture).runs;
+    let mut runs = saved(&fixture).runs;
+    runs.remove("old");
     assert_eq!(runs["practice-check"].after, ["practice-poem"]);
     let check = &runs["practice-check"].tasks[0].spec;
     assert_eq!(check.reviews.as_deref(), Some("practice-poem/work"));
     assert!(runs.values().all(|run| run.approved_at.is_none()));
     click(&mut window, "Start all");
     wait_for_state(&mut window, &fixture, |state| {
-        state.runs.values().all(|run| run.approved_at.is_some())
+        let mut runs = state.runs.values().filter(|run| run.project == "practice");
+        runs.all(|run| run.approved_at.is_some())
     });
     stop(&mut window, server);
 }

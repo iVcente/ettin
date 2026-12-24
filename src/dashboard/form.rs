@@ -144,13 +144,17 @@ impl Dashboard {
             let day = TimeZone::system().to_datetime(at).date();
             (0..DAYS).find(|days| Form::date(now, *days) == day)
         });
-        let open = |id: &&String| !self.state.runs.get(*id).is_some_and(Run::is_done);
-        let after: Vec<String> = run.after.iter().filter(open).cloned().collect();
         let checked = task
             .spec
             .reviews
             .as_ref()
             .and_then(|name| name.split_once('/'));
+        let checks = |id: &str| checked.is_some_and(|(other, _)| other == id);
+        // Finished runs don't matter any more, except for the one whose work is checked.
+        let open = |id: &&String| {
+            checks(id.as_str()) || !self.state.runs.get(*id).is_some_and(Run::is_done)
+        };
+        let after: Vec<String> = run.after.iter().filter(open).cloned().collect();
         self.form = Some(Form {
             run: Some(run.id.clone()),
             tasks: run.tasks.len(),
@@ -165,7 +169,7 @@ impl Dashboard {
             } else {
                 When::After
             },
-            checks: checked.is_some_and(|(id, _)| after.iter().any(|other| other == id)),
+            checks: after.iter().any(|id| checks(id)),
             after,
             day: day.unwrap_or_default(),
             time: start.map_or_else(|| "23:00".to_owned(), clock_time),

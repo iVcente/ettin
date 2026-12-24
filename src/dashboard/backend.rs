@@ -157,7 +157,7 @@ pub enum Update {
     /// What a person filled in is saved, so its page can close.
     Saved,
     /// Handoffs were added to this project.
-    Added(String),
+    Added(String, Option<String>),
     /// Something failed.
     Failure(String),
 }
@@ -558,14 +558,14 @@ impl Worker {
                 choices: BTreeMap::new(),
             })?;
         }
-        Ok(Update::Added(run.project))
+        Ok(Update::Added(run.project, None))
     }
 
     /// Submits a complete handoff.
     fn add_text(&self, text: String) -> Result<Update, String> {
         let by = "you".to_owned();
         match self.ask(&Request::Submit { text, by })? {
-            Reply::Submitted { run, .. } => Ok(Update::Added(run.project)),
+            Reply::Submitted { run, .. } => Ok(Update::Added(run.project, None)),
             _ => Err("The scheduler gave an unexpected answer.".to_owned()),
         }
     }
@@ -587,7 +587,7 @@ impl Worker {
         let texts = texts.collect::<Result<_, _>>()?;
         let by = "ettin".to_owned();
         self.ask(&Request::SubmitAll { texts, by })?;
-        Ok(Update::Added(setup::PRACTICE.to_owned()))
+        Ok(Update::Added(setup::PRACTICE.to_owned(), None))
     }
 
     /// Carries out a command and reports how it went.
@@ -607,10 +607,13 @@ impl Worker {
             },
             Command::AddProject { id, folder } => {
                 match setup::add_project(&self.home, &id, &folder) {
-                    Ok(file) => Update::Success(format!(
-                        "Handoffs can use '{id}' now. Add the commands that prove its work to {}.",
-                        file.display()
-                    )),
+                    Ok(file) => Update::Added(
+                        id.clone(),
+                        Some(format!(
+                            "Handoffs can use '{id}' now. Add the commands that prove its work to {}.",
+                            file.display()
+                        )),
+                    ),
                     Err(error) => Update::Failure(error.to_string()),
                 }
             }
@@ -663,6 +666,11 @@ impl Worker {
                 Err(error) => Update::Failure(error),
             },
         };
+        if matches!(update, Update::Added(..)) {
+            // The window has to know a new project before it can open it. A problem shows up again
+            // in the next round.
+            let _ = self.refresh();
+        }
         self.send(update);
     }
 }

@@ -290,7 +290,10 @@ impl Dashboard {
                 Update::Files(files) => self.files = files,
                 Update::Success(text) => self.notice = Some(Notice::new(text, false)),
                 Update::Saved => self.close_form(),
-                Update::Added(project) => {
+                Update::Added(project, text) => {
+                    if let Some(text) = text {
+                        self.notice = Some(Notice::new(text, false));
+                    }
                     self.close_form();
                     if self.project.as_ref() != Some(&project) {
                         self.open_project(project);
