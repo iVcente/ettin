@@ -308,7 +308,7 @@ fn people_can_decide() {
     let server = serve(&fixture);
     let mut window = open(&fixture);
     wait_for_text(&mut window, "MIT or GPL?");
-    wait_for_text(&mut window, "Asks you something");
+    wait_for_text(&mut window, "Asks you");
     type_into(
         &mut window,
         Role::MultilineTextInput,

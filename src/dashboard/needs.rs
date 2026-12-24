@@ -53,7 +53,7 @@ impl Need {
         match self {
             Self::Stuck {
                 question: Some(_), ..
-            } => "Asks you something".to_owned(),
+            } => "Asks you".to_owned(),
             Self::Stuck { .. } => "Needs your help".to_owned(),
             Self::Halted { provider, .. } => format!("{} needs you", name_of(provider)),
             Self::Credit { .. } => "Out of credit".to_owned(),

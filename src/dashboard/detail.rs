@@ -123,7 +123,12 @@ impl Dashboard {
                 });
             }
         });
-        if task.status != TaskStatus::Pending || task.attempts > 0 {
+        let says_more = match task.status {
+            TaskStatus::Pending => task.attempts > 0,
+            TaskStatus::Active => false,
+            _ => true,
+        };
+        if says_more {
             markdown::show(ui, &task.outcome);
         }
         if !open {
@@ -167,7 +172,7 @@ impl Dashboard {
         let time = duration(attempt, now);
         let about = match &attempt.phase {
             Phase::Reserved => "It is starting.".to_owned(),
-            Phase::Running { host, .. } => format!("Running for {time}, process {}.", host.pid),
+            Phase::Running { .. } => format!("Running for {time}."),
             Phase::Finished { .. } => format!("It took {time}."),
         };
         let start = moment(attempt.reserved_at, now);
