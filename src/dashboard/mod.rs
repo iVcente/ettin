@@ -291,14 +291,18 @@ impl Dashboard {
                 Update::Success(text) => self.notice = Some(Notice::new(text, false)),
                 Update::Saved => self.close_form(),
                 Update::Added(project, text) => {
+                    // A person who went on to another page meanwhile stays there.
+                    let waits = text.is_some() || matches!(self.page, Page::Form | Page::Guide);
                     if let Some(text) = text {
                         self.notice = Some(Notice::new(text, false));
                     }
                     self.close_form();
-                    if self.project.as_ref() != Some(&project) {
+                    if waits && self.project.as_ref() != Some(&project) {
                         self.open_project(project);
                     }
-                    self.page = Page::Project;
+                    if waits {
+                        self.page = Page::Project;
+                    }
                 }
                 Update::Failure(text) => {
                     if let Some(form) = &mut self.form {
