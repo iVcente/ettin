@@ -29,7 +29,7 @@ const TOP: f32 = 40.0;
 const HEADS: f32 = 128.0;
 
 /// How many finished handoffs can be picked, so that the open ones stay in sight.
-const FINISHED: usize = 3;
+const FINISHED: usize = 6;
 
 /// The handoff in the form while a person picks what comes before it.
 #[derive(Debug, Clone)]
@@ -393,7 +393,15 @@ impl Dashboard {
     /// Returns the finished runs of `project` that a new handoff can check, the latest first.
     fn finished_to_pick(&self, project: &str, extra: &Extra) -> Vec<&Run> {
         let mut runs = self.runs_of(project);
-        runs.retain(|run| run.is_done());
+        // Nobody checks a check, so it would only take the place of real work.
+        let checks = |run: &Run| {
+            let mut names = run
+                .tasks
+                .iter()
+                .filter_map(|task| task.spec.reviews.as_ref());
+            names.any(|name| name.contains('/'))
+        };
+        runs.retain(|run| run.is_done() && (!checks(run) || extra.after.contains(&run.id)));
         runs.sort_by_key(|run| std::cmp::Reverse(self.finished_at(run)));
         let mut place = 0;
         runs.retain(|run| {
@@ -460,6 +468,8 @@ impl Dashboard {
             let area = ScrollArea::horizontal()
                 .id_salt("lanes")
                 .auto_shrink(false)
+                // Finished handoffs are on the left, and the newest ones matter most.
+                .stick_to_right(extra.is_some())
                 // Dragging moves clips, so the wheel and the bar have to do for scrolling.
                 .scroll_source(egui::containers::scroll_area::ScrollSource {
                     drag: egui::containers::scroll_area::DragScroll::Never,
