@@ -13,7 +13,7 @@ use ettin::config::AdapterKind;
 use ettin::dashboard::{Dashboard, Programs, WindowCall};
 use ettin::desktop::Desktop;
 use ettin::ipc;
-use ettin::model::{RunControl, State};
+use ettin::model::{RunControl, State, TaskStatus};
 use ettin::store::Store;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,16 +62,31 @@ fn wait_for_text(harness: &mut Harness<'_, Dashboard>, text: &str) {
 /// Clicks the first element that is called exactly `label`.
 fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
     wait_for_text(harness, label);
+    // What is below the edge of the window can't be clicked before it is scrolled there.
+    let node = harness.query_all_by_label(label).next().unwrap();
+    node.scroll_to_me();
+    harness.run_steps(3);
     harness.query_all_by_label(label).next().unwrap().click();
     harness.run_steps(3);
 }
 
-/// Clicks the checkbox of the second project, `beta`.
+/// Clicks the checkbox of the second project, `beta`, in the settings.
 fn choose_automatic(harness: &mut Harness<'_, Dashboard>) {
-    let label = "Start runs automatically";
-    wait_for_text(harness, label);
-    harness.query_all_by_label(label).nth(1).unwrap().click();
+    wait_for_text(harness, "Start new handoffs without asking");
+    let checkbox = harness.get_by_role_and_label(Role::CheckBox, "beta");
+    checkbox.click();
     harness.run_steps(3);
+}
+
+/// Draws the window until it no longer says that ettin is not running.
+fn wait_until_online(harness: &mut Harness<'_, Dashboard>) {
+    let started = Instant::now();
+    let text = "ettin is not running";
+    while harness.query_all_by_label_contains(text).next().is_some() {
+        assert!(started.elapsed() < PATIENCE, "the scheduler never answered");
+        thread::sleep(Duration::from_millis(20));
+        harness.step();
+    }
 }
 
 /// Saves a picture if a folder for them is set.
@@ -90,6 +105,57 @@ fn saved(fixture: &Fixture) -> State {
         .unwrap()
         .load()
         .unwrap()
+}
+
+/// Returns a handoff with a name of its own.
+fn named(run: &str, title: &str, tasks: &str) -> String {
+    handoff(run, "alpha", tasks).replace("Simulated night", title)
+}
+
+/// Types `text` into the field called `label`.
+fn type_into(harness: &mut Harness<'_, Dashboard>, role: Role, label: &str, text: &str) {
+    harness.get_by_role_and_label(role, label).focus();
+    harness.run_steps(2);
+    harness.get_by_role_and_label(role, label).type_text(text);
+    harness.run_steps(3);
+}
+
+/// Draws the window until the saved state fits `condition`.
+fn wait_for_state(
+    harness: &mut Harness<'_, Dashboard>,
+    fixture: &Fixture,
+    condition: impl Fn(&State) -> bool,
+) {
+    let started = Instant::now();
+    while !condition(&saved(fixture)) {
+        assert!(started.elapsed() < PATIENCE, "the state never fit");
+        thread::sleep(Duration::from_millis(20));
+        harness.step();
+    }
+    harness.run_steps(2);
+}
+
+/// Drags the clip called `title` on the timeline by the given distance.
+fn drag(harness: &mut Harness<'_, Dashboard>, title: &str, x: f32, y: f32) {
+    let button = harness.get_by_role_and_label(Role::Button, title);
+    let start = button.rect().center();
+    let end = start + egui::vec2(x, y);
+    harness.drag_at(start);
+    harness.run_steps(1);
+    for step in 1..=4_u8 {
+        harness.hover_at(start + (end - start) * f32::from(step) / 4.0);
+        harness.run_steps(1);
+    }
+    harness.drop_at(end);
+    harness.run_steps(3);
+}
+
+/// Lets the scheduler end, so that its thread can be joined.
+fn stop(harness: &mut Harness<'_, Dashboard>, server: JoinHandle<()>) {
+    click(harness, "Settings");
+    click(harness, "Stop after current work");
+    common::wait_for(|| server.is_finished());
+    server.join().unwrap();
 }
 
 /// Checks one run that is submitted by command, approved in the window and controlled from both.
@@ -116,45 +182,28 @@ fn both_clients_share_a_run() {
     fs::write(&file, handoff("night", "alpha", &tasks)).unwrap();
     let file = file.to_str().unwrap();
     let server = serve(&fixture);
-    assert!(
-        client(&fixture, &["submit", file, "--by", "codex"])
-            .1
-            .starts_with("Submitted")
-    );
-    assert!(
-        client(&fixture, &["submit", file, "--by", "codex"])
-            .1
-            .starts_with("Already submitted")
-    );
+    let submitted = client(&fixture, &["submit", file, "--by", "codex"]).1;
+    assert!(submitted.starts_with("Submitted"));
+    let again = client(&fixture, &["submit", file, "--by", "codex"]).1;
+    assert!(again.starts_with("Already submitted"));
 
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "Scheduler is running");
-    wait_for_text(&mut window, "waiting for approval");
+    wait_for_text(&mut window, "Can \u{201c}Simulated night\u{201d} start?");
+    wait_for_text(&mut window, "1 wants to start");
     assert_eq!(saved(&fixture).runs.len(), 1);
 
-    // Looking at the plan and closing it again must not approve anything.
-    click(&mut window, "Review and approve");
+    // Looking at the plan must not approve anything.
+    click(&mut window, "Read the plan");
     wait_for_text(&mut window, "May edit");
-    picture(&mut window, "approval");
-    click(&mut window, "Cancel");
+    // The handoff fixes the model of the first task and leaves the other one open.
+    wait_for_text(&mut window, "set by the handoff");
     assert!(
         saved(&fixture).attempts.is_empty() && saved(&fixture).runs["night"].approved_at.is_none()
     );
-    click(&mut window, "Review and approve");
-    // The handoff fixes the model of the first task and leaves the other one open.
-    wait_for_text(&mut window, "set by the handoff");
-    let field = |window: &mut Harness<'_, Dashboard>, change: fn(&egui_kittest::Node<'_>)| {
-        change(&window.get_by_role_and_label(Role::TextInput, "Model"));
-        window.run_steps(2);
-    };
-    field(&mut window, |field| field.focus());
-    field(&mut window, |field| field.type_text("special-model"));
-    window.run_steps(3);
-    picture(&mut window, "models");
-    click(&mut window, "Approve and start");
-    wait_for_text(&mut window, "Run 'night' is approved.");
-    wait_for_text(&mut window, "working on night/build/1");
-
+    type_into(&mut window, Role::TextInput, "Model", "special-model");
+    picture(&mut window, "approval");
+    click(&mut window, "Start it");
+    wait_for_text(&mut window, "step 1 of 2");
     let models = ["build", "review"].map(|task| {
         let task = saved(&fixture).runs["night"].task(task).unwrap().clone();
         task.choice.to_string()
@@ -164,36 +213,31 @@ fn both_clients_share_a_run() {
     // The work goes on without the window, and a new one finds it again.
     drop(window);
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "working on night/build/1");
-    click(&mut window, "build");
-    wait_for_text(&mut window, "build passed");
+    wait_for_text(&mut window, "1 working");
     picture(&mut window, "running");
+    click(&mut window, "Simulated night");
+    wait_for_text(&mut window, "build passed");
+    picture(&mut window, "handoff");
 
     // A pause from the command line shows up here, and this window can end it.
     assert_eq!(client(&fixture, &["pause", "night"]).0, 0);
-    wait_for_text(&mut window, "the run is paused");
+    wait_for_text(&mut window, "On hold");
     fs::write(gate, "").unwrap();
-    wait_for_text(&mut window, "1 of 2 done");
-    assert_eq!(
-        saved(&fixture).runs["night"]
-            .task("review")
-            .unwrap()
-            .attempts,
-        0
-    );
-    click(&mut window, "Resume");
-    wait_for_text(&mut window, "2 of 2 done");
-    assert!(
-        client(&fixture, &["report", "night"])
-            .1
-            .contains("2 of 2 tasks done")
-    );
-
-    click(&mut window, "Report");
-    wait_for_text(&mut window, "2 of 2 tasks done");
-    click(&mut window, "Stop after current work");
-    server.join().unwrap();
-    wait_for_text(&mut window, "Scheduler is off");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["night"].task("build").unwrap().status == TaskStatus::Done
+    });
+    let review = |state: &State| state.runs["night"].task("review").unwrap().clone();
+    assert_eq!(review(&saved(&fixture)).attempts, 0);
+    click(&mut window, "Continue");
+    wait_for_state(&mut window, &fixture, |state| state.runs["night"].is_done());
+    let report = client(&fixture, &["report", "night"]).1;
+    assert!(report.contains("2 of 2 tasks done"));
+    click(&mut window, "Back to alpha");
+    wait_for_text(&mut window, "Finished");
+    wait_for_text(&mut window, "Nothing to do");
+    picture(&mut window, "finished");
+    stop(&mut window, server);
+    wait_for_text(&mut window, "ettin is not running");
 }
 
 /// Checks that failures explain themselves and can be retried, and that providers can be resumed.
@@ -201,22 +245,19 @@ fn both_clients_share_a_run() {
 fn problems_are_visible() {
     let fixture = Fixture::new();
     let mut scheduler = fixture.open();
-    let finding = "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\nsummary = 'Two licenses would work.'\nfindings = [{ severity = 'minor', kind = 'technical', description = 'A typo is left in the header.' }]\n[[attempt]]";
-    let tasks = task("choose", "claude", "", finding)
-        + &task(
-            "import",
-            "codex",
-            "write = ['code']\nchecks = ['build']",
-            "[[attempt]]\ncheck = ['build']\nedit_after = ['asset.bin']",
-        )
-        + &task(
-            "apply",
-            "claude",
-            "depends_on = ['choose']",
-            "[[attempt]]\nsigned_out = true\n[[attempt]]",
-        )
-        + &task("polish", "codex", "", "");
-    fixture.start(&mut scheduler, "night", &tasks);
+    let blind = "[[attempt]]\ncheck = ['build']\nedit_after = ['asset.bin']";
+    let fields = "write = ['code']\nchecks = ['build']";
+    fixture.start(
+        &mut scheduler,
+        "import",
+        &task("import", "codex", fields, blind),
+    );
+    let signed_out = "[[attempt]]\nsigned_out = true\n[[attempt]]";
+    fixture.start(
+        &mut scheduler,
+        "apply",
+        &task("apply", "claude", "", signed_out),
+    );
     submit(
         &mut scheduler,
         &handoff("next", "beta", &task("a", "claude", "", "")),
@@ -226,34 +267,33 @@ fn problems_are_visible() {
 
     // Everything can be read while no scheduler is running, but not changed.
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "Scheduler is off");
-    click(&mut window, "night");
-    click(&mut window, "import");
+    wait_for_text(&mut window, "ettin is not running");
     wait_for_text(&mut window, "Files changed after the last check 'build'.");
+    wait_for_text(&mut window, "1 of 2");
     picture(&mut window, "problem");
-    click(&mut window, "Retry this task");
-    assert_eq!(
-        saved(&fixture).runs["night"]
-            .task("import")
-            .unwrap()
-            .retries,
-        0
-    );
+    click(&mut window, "Try again");
+    let retries = |state: &State| state.runs["import"].tasks[0].retries;
+    assert_eq!(retries(&saved(&fixture)), 0);
 
     let server = serve(&fixture);
-    wait_for_text(&mut window, "Scheduler is running");
-    click(&mut window, "choose");
-    wait_for_text(&mut window, "Minor: A typo is left in the header.");
-    click(&mut window, "Retry this task");
-    wait_for_text(&mut window, "claude needs attention");
+    wait_for_text(&mut window, "1 of 2");
+    click(&mut window, "Next");
+    wait_for_text(&mut window, "Claude can't work right now.");
     picture(&mut window, "halted");
-    click(&mut window, "Resume claude");
-    wait_for_text(&mut window, "3 of 4 done");
-    click(&mut window, "Report");
-    wait_for_text(&mut window, "3 of 4 tasks done");
-    picture(&mut window, "report");
-    click(&mut window, "Stop after current work");
-    server.join().unwrap();
+    common::wait_for(|| client(&fixture, &["status"]).0 == 0);
+    wait_until_online(&mut window);
+    click(&mut window, "Try again");
+    wait_for_state(&mut window, &fixture, |state| state.runs["apply"].is_done());
+    wait_for_text(&mut window, "Codex could not finish");
+    click(&mut window, "Let Claude finish it");
+    wait_for_state(&mut window, &fixture, |state| retries(state) == 1);
+    assert_eq!(
+        saved(&fixture).runs["import"].tasks[0].spec.provider,
+        "claude"
+    );
+    click(&mut window, "beta");
+    wait_for_text(&mut window, "start?");
+    stop(&mut window, server);
 }
 
 /// Checks that a person can answer an agent, take work as it is and cancel a run.
@@ -263,64 +303,260 @@ fn people_can_decide() {
     let mut scheduler = fixture.open();
     let blocked =
         "[[attempt]]\nstatus = 'blocked'\nfailure = 'decision'\nsummary = 'MIT or GPL?'\n";
-    let tasks = task("choose", "claude", "", &format!("{blocked}[[attempt]]"))
-        + &task("draw", "codex", "", blocked)
-        + &task("ship", "claude", "depends_on = ['draw']", "");
-    fixture.start(&mut scheduler, "night", &tasks);
+    let choose = task("choose", "claude", "", &format!("{blocked}[[attempt]]"));
+    submit(&mut scheduler, &named("license", "Add a license", &choose));
+    common::approve(&mut scheduler, "license");
     fixture.finish(&mut scheduler);
     drop(scheduler);
     let server = serve(&fixture);
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "Scheduler is running");
-    click(&mut window, "choose");
-    wait_for_text(&mut window, "Your answer or instructions");
-    let label = "Your answer or instructions for the next try";
-    let role = Role::MultilineTextInput;
-    window.get_by_role_and_label(role, label).focus();
-    window.run_steps(2);
-    window
-        .get_by_role_and_label(role, label)
-        .type_text("Take MIT.");
-    window.run_steps(3);
-    picture(&mut window, "answer");
-    click(&mut window, "Retry this task");
-    wait_for_text(&mut window, "1 of 3 done");
-    let night = &saved(&fixture).runs["night"];
-    let directions = &night.task("choose").unwrap().directions;
-    assert_eq!(directions, &["The owner decided: Take MIT."]);
+    wait_for_text(&mut window, "MIT or GPL?");
+    wait_for_text(&mut window, "Asks you something");
+    type_into(
+        &mut window,
+        Role::MultilineTextInput,
+        "Your answer",
+        "Take MIT.",
+    );
+    picture(&mut window, "question");
+    wait_until_online(&mut window);
+    click(&mut window, "Send");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["license"].is_done()
+    });
+    let directions = saved(&fixture).runs["license"].tasks[0].directions.clone();
+    assert_eq!(directions, ["The owner decided: Take MIT."]);
 
-    click(&mut window, "draw");
+    let file = fixture.path("alpha", "handoff.toml");
+    let add = |window: &mut Harness<'_, Dashboard>, text: String| {
+        fs::write(&file, text).unwrap();
+        assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
+        click(window, "Start it");
+    };
+    let draw = task("draw", "codex", "", blocked);
+    add(&mut window, named("draw", "Draw a logo", &draw));
     click(&mut window, "Accept as it is");
-    wait_for_text(&mut window, "3 of 3 done");
+    wait_for_state(&mut window, &fixture, |state| state.runs["draw"].is_done());
 
     let gate = fixture.path("alpha", "gate");
     let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
-    let file = fixture.path("alpha", "handoff.toml");
-    let text = handoff("long", "alpha", &task("wait", "claude", "", &slow));
-    fs::write(&file, text).unwrap();
-    client(&fixture, &["submit", file.to_str().unwrap()]);
-    click(&mut window, "long");
-    click(&mut window, "Review and approve");
-    click(&mut window, "Approve and start");
-    wait_for_text(&mut window, "working on long/wait/1");
-    click(&mut window, "Cancel run");
+    add(
+        &mut window,
+        named("long", "Long work", &task("wait", "claude", "", &slow)),
+    );
+    wait_for_text(&mut window, "1 working");
+    click(&mut window, "Long work");
+    click(&mut window, "Cancel this handoff");
+    picture(&mut window, "cancelling");
     click(&mut window, "Keep it");
     assert_eq!(saved(&fixture).runs["long"].control, RunControl::Active);
-    click(&mut window, "Cancel run");
+    click(&mut window, "Cancel this handoff");
     click(&mut window, "Cancel it for good");
     wait_for_text(&mut window, "because the run was cancelled");
-    picture(&mut window, "cancelled");
-    click(&mut window, "Stop after current work");
-    server.join().unwrap();
+    stop(&mut window, server);
+}
+
+/// Checks that a person can go on with another agent when one is out of credit.
+#[test]
+fn credit_can_run_out() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let limit = "[[attempt]]\nlimit = true\nresets_at = '2026-12-24T03:00:00Z'\n[[attempt]]";
+    for (run, title) in [
+        ("guide", "Write the usage guide"),
+        ("icons", "Draw new icons"),
+    ] {
+        submit(
+            &mut scheduler,
+            &named(run, title, &task("a", "claude", "", limit)),
+        );
+        common::approve(&mut scheduler, run);
+    }
+    fixture.settle(&mut scheduler);
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Claude is out of credit until");
+    wait_for_text(&mut window, "stopped halfway, 1 more wait");
+    click(&mut window, "Don't continue by itself");
+    wait_for_text(&mut window, "On hold");
+    let runs = saved(&fixture).runs;
+    assert!(runs.values().all(|run| run.control == RunControl::Paused));
+    click(&mut window, "Continue");
+    wait_for_text(&mut window, "Claude is out of credit until");
+    picture(&mut window, "credit");
+    click(&mut window, "Let Codex finish it");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs.values().filter(|run| run.is_done()).count() == 1
+    });
+    stop(&mut window, server);
+}
+
+/// Checks the form with every choice, picking on the timeline, changing and dragging.
+#[test]
+fn people_can_add_and_move_handoffs() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let slow = task("a", "claude", "write = ['code']", &slow);
+    submit(
+        &mut scheduler,
+        &named("guide", "Write the usage guide", &slow),
+    );
+    common::approve(&mut scheduler, "guide");
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "1 working");
+    let add = |window: &mut Harness<'_, Dashboard>, title: &str, brief: &str| {
+        click(window, "Add a handoff");
+        type_into(window, Role::TextInput, "Name", title);
+        type_into(window, Role::MultilineTextInput, "Description", brief);
+    };
+
+    add(&mut window, "Shorten the readme", "Half as long.");
+    picture(&mut window, "form");
+    click(&mut window, "Add to the queue");
+    wait_for_text(&mut window, "1 working");
+    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 2);
+    let runs = saved(&fixture).runs;
+    let readme = &runs["shorten-the-readme"];
+    assert!(readme.approved_at.is_some() && readme.after.is_empty());
+    assert_eq!(readme.tasks[0].spec.brief, "Half as long.");
+
+    add(
+        &mut window,
+        "Check the usage guide",
+        "Read it as a beginner.",
+    );
+    click(&mut window, "Codex");
+    click(&mut window, "After other handoffs");
+    click(&mut window, "Pick on the timeline");
+    wait_for_text(&mut window, "What has to be done before");
+    click(&mut window, "Write the usage guide");
+    wait_for_text(&mut window, "It starts after");
+    click(
+        &mut window,
+        "This one checks the work of \u{201c}Write the usage guide\u{201d}",
+    );
+    picture(&mut window, "picking");
+    click(&mut window, "Add to the queue");
+    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
+    let check = saved(&fixture).runs["check-the-usage-guide"].clone();
+    assert_eq!(check.after, ["guide"]);
+    assert_eq!(check.tasks[0].spec.reviews.as_deref(), Some("guide/a"));
+    assert_eq!(check.tasks[0].spec.provider, "codex");
+
+    // Two in the morning is always ahead of the clock of the simulation, whatever the time zone.
+    add(&mut window, "Update the packages", "Only the small ones.");
+    click(&mut window, "At a time");
+    let field = window.get_by_role_and_label(Role::TextInput, "at");
+    field.focus();
+    window.run_steps(2);
+    window.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
+    window.run_steps(2);
+    window
+        .get_by_role_and_label(Role::TextInput, "at")
+        .type_text("25:00");
+    window.run_steps(3);
+    wait_for_text(&mut window, "Write the time like 23:00.");
+    window.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
+    window.run_steps(2);
+    window
+        .get_by_role_and_label(Role::TextInput, "at")
+        .type_text("23:59");
+    window.run_steps(3);
+    picture(&mut window, "time");
+    click(&mut window, "Add to the queue");
+    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 4);
+    let start = saved(&fixture).runs["update-the-packages"]
+        .start_at
+        .unwrap();
+    assert!(start > fixture.clock.now());
+
+    click(&mut window, "Timeline");
+    wait_for_text(&mut window, "Drag a handoff left or right");
+    picture(&mut window, "timeline");
+    // To the front of the other lane, which changes the agent.
+    drag(&mut window, "Shorten the readme", -60.0, 140.0);
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["shorten-the-readme"].tasks[0].spec.provider == "codex"
+    });
+    // Behind the time, which makes it wait as long.
+    drag(&mut window, "Shorten the readme", 700.0, 0.0);
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs.get("shorten-the-readme").unwrap().start_at == Some(start)
+    });
+    click(&mut window, "Shorten the readme");
+    picture(&mut window, "clip");
+    click(&mut window, "Start it now");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["shorten-the-readme"].start_at.is_none()
+    });
+    click(&mut window, "Update the packages");
+    click(&mut window, "Change");
+    type_into(
+        &mut window,
+        Role::MultilineTextInput,
+        "Description",
+        " Really.",
+    );
+    click(&mut window, "As soon as possible");
+    click(&mut window, "Save");
+    wait_for_state(&mut window, &fixture, |state| {
+        let run = &state.runs["update-the-packages"];
+        run.start_at.is_none() && run.tasks[0].spec.brief.contains("Really.")
+    });
+
+    // A whole handoff in the description brings everything with it, and still needs a yes.
+    click(&mut window, "Add a handoff");
+    let whole = named("whole", "Whole", &task("a", "codex", "", ""));
+    type_into(&mut window, Role::MultilineTextInput, "Description", &whole);
+    wait_for_text(&mut window, "This is a complete handoff");
+    click(&mut window, "Add to the queue");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs.contains_key("whole")
+    });
+    assert!(saved(&fixture).runs["whole"].approved_at.is_none());
+    fs::write(gate, "").unwrap();
+    stop(&mut window, server);
+}
+
+/// Checks the explanation and the first try that it offers.
+#[test]
+fn the_guide_offers_a_first_try() {
+    let fixture = Fixture::new();
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_for_text(&mut window, "Nothing to do yet.");
+    picture(&mut window, "nothing");
+    click(&mut window, "How ettin works");
+    wait_for_text(&mut window, "You write a handoff");
+    picture(&mut window, "guide");
+    click(&mut window, "Try it");
+    wait_for_text(&mut window, "Can these 2 handoffs start?");
+    picture(&mut window, "practice");
+    let runs = saved(&fixture).runs;
+    assert_eq!(runs["practice-check"].after, ["practice-poem"]);
+    let check = &runs["practice-check"].tasks[0].spec;
+    assert_eq!(check.reviews.as_deref(), Some("practice-poem/work"));
+    assert!(runs.values().all(|run| run.approved_at.is_none()));
+    click(&mut window, "Start all");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs.values().all(|run| run.approved_at.is_some())
+    });
+    stop(&mut window, server);
 }
 
 /// Checks the first start, before anything exists.
 #[test]
 fn empty_installation() {
     let fixture = Fixture::new();
+    fs::remove_dir_all(fixture.home.path().join("projects")).unwrap();
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "Scheduler is off");
-    wait_for_text(&mut window, "No runs yet");
+    wait_for_text(&mut window, "ettin is not running");
+    wait_for_text(&mut window, "Which folder should we work in?");
     picture(&mut window, "empty");
 }
 
@@ -344,18 +580,18 @@ fn first_start_writes_the_settings() {
     let builder = Harness::builder().with_size(size).wgpu();
     let mut window = builder
         .build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, programs, clock));
-    wait_for_text(&mut window, "Welcome to ettin");
-    wait_for_text(&mut window, "ready, signed in with a subscription");
+    wait_for_text(&mut window, "Who works for you?");
+    wait_for_text(&mut window, "Ready, signed in with a subscription");
     wait_for_text(&mut window, "not found on this computer");
     picture(&mut window, "setup");
     click(&mut window, "Save and start");
     wait_for_text(&mut window, "The settings are saved");
-    wait_for_text(&mut window, "No runs yet");
+    wait_for_text(&mut window, "Nothing to do yet.");
     let settings = fixture.home.settings().unwrap();
     assert_eq!(settings.providers.keys().collect::<Vec<_>>(), ["claude"]);
 
     let folder = fixture.path("beta", "code");
-    click(&mut window, "Add project");
+    click(&mut window, "+ Add a project");
     wait_for_text(&mut window, "Name in handoffs");
     window.get_by_label("Folder").focus();
     window.run_steps(2);
@@ -365,7 +601,7 @@ fn first_start_writes_the_settings() {
     window.run_steps(3);
     picture(&mut window, "project");
     click(&mut window, "Add");
-    wait_for_text(&mut window, "Handoffs can use the project 'code' now.");
+    wait_for_text(&mut window, "Handoffs can use 'code' now.");
     let project = fixture.home.project("code").unwrap();
     assert_eq!(project.workspaces["code"], folder);
 }
@@ -382,7 +618,7 @@ fn settings_can_be_switched() {
     let desktop = Desktop::new(&key, &profile, Path::new(r"C:\Test\app"));
     let server = serve(&fixture);
     let mut window = open_with(&fixture, Some(desktop.clone()));
-    wait_for_text(&mut window, "Scheduler is running");
+    wait_for_text(&mut window, "Nothing to do yet.");
     common::wait_for(|| skill.exists());
 
     click(&mut window, "Settings");
@@ -401,7 +637,6 @@ fn settings_can_be_switched() {
         let projects = saved(&fixture).projects;
         projects.get(name).is_some_and(|project| project.automatic)
     };
-    click(&mut window, "Close");
     choose_automatic(&mut window);
     common::wait_for(|| automatic("beta"));
     assert!(!automatic("alpha"));
@@ -415,45 +650,43 @@ fn settings_can_be_switched() {
     )
     .unwrap();
     assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
-    wait_for_text(&mut window, "1 of 1 done");
-    wait_for_text(&mut window, "approved automatically");
+    wait_for_state(&mut window, &fixture, |state| state.runs["alone"].is_done());
+    click(&mut window, "beta");
+    click(&mut window, "See more");
+    wait_for_text(&mut window, "Started without asking");
     picture(&mut window, "automatic");
 
     assert!(window.state().wants_tray());
     window.state().caller().call(WindowCall::Quit);
-    click(&mut window, "Stop after current work");
-    server.join().unwrap();
+    stop(&mut window, server);
     desktop.start_with_windows(false).unwrap();
     ettin::process::delete_registry_key(&key).unwrap();
 }
 
-/// Checks that every project is listed before it has runs, and that its choice can be taken back.
+/// Checks that the choice of a project can be taken back.
 #[test]
 fn automatic_start_can_be_taken_back() {
     let fixture = Fixture::new();
     let server = serve(&fixture);
     let mut window = open(&fixture);
-    wait_for_text(&mut window, "Scheduler is running");
-    let automatic = || {
-        let projects = saved(&fixture).projects;
-        projects
-            .get("beta")
-            .is_some_and(|project| project.automatic)
-    };
+    click(&mut window, "Settings");
+    wait_for_text(&mut window, "Stop after current work");
     for wanted in [true, false, true, false] {
         choose_automatic(&mut window);
-        common::wait_for(|| automatic() == wanted);
-        // The message and the text at the project have to agree with what was saved.
-        let (news, shown) = if wanted {
-            ("start by themselves from now on", 1)
+        common::wait_for(|| {
+            let projects = saved(&fixture).projects;
+            projects
+                .get("beta")
+                .is_some_and(|project| project.automatic)
+                == wanted
+        });
+        // The message has to agree with what was saved.
+        let news = if wanted {
+            "start by themselves from now on"
         } else {
-            ("wait for your approval from now on", 0)
+            "wait for your OK from now on"
         };
         wait_for_text(&mut window, news);
-        let texts = window.query_all_by_label("New runs start without you");
-        assert_eq!(texts.count(), shown);
-        picture(&mut window, news);
     }
-    click(&mut window, "Stop after current work");
-    server.join().unwrap();
+    stop(&mut window, server);
 }

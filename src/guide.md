@@ -12,7 +12,7 @@ ettin runs coding work on this computer without anyone watching. You write **han
 
 ## Steps
 
-1. Read "This computer" at the end. If the project is missing, ask the user to press "Add project" in the ettin window. Nothing else can add one.
+1. Read "This computer" at the end. If the project is missing, ask the user to press "+ Add a project" in the ettin window. Nothing else can add one.
 2. Write one file per handoff and keep a batch in one folder. Put them anywhere outside of the folders that the agents edit.
 3. `ettin check <files or folders>` finds mistakes and changes nothing. Fix everything it reports.
 4. `ettin submit <files or folders> --by <your name>` adds them all, or none if one is refused.
@@ -77,7 +77,7 @@ Review the fix. Compare with before/code.diff in the workspace "documents".
 
 ## Approval
 
-Each project has the checkbox "Start runs automatically" on the left of the ettin window. Either the user approves every run there, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
+The settings of the ettin window have a checkbox for each project below "Start new handoffs without asking". Either the user approves every run in the window, or new runs start by themselves. You can't approve, and there is no command for it. **Never** click in the ettin window, change its files or its database, or look for a way around this. Say that the runs are waiting, and stop.
 
 ## When something goes wrong
 

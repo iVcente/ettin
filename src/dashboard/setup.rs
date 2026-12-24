@@ -1,13 +1,14 @@
 //! The first start and the dialog that adds a project.
 
-use super::{Command, Dashboard, dot, primary, theme, weak};
+use super::{Command, Dashboard, theme};
 use crate::model::ModelChoice;
 use crate::setup::{self, Agent, Choice};
-use egui::{ComboBox, Id, Label, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui};
+use egui::{Id, Label, Modal, TextEdit, Ui};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use theme::Tone;
 
 /// Returns what to show for a choice that is left to the agent program of `provider`.
 fn own_default(provider: &str) -> String {
@@ -82,30 +83,35 @@ impl Dashboard {
         }
         let mut save = false;
         let mut search = false;
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.set_max_width(640.0);
-            ui.add_space(16.0);
-            ui.heading("Welcome to ettin");
-            ui.add(Label::new(weak("Choose the agents that may work for you. ettin uses the accounts you are signed in with, and no agent starts before you approve its work.")).wrap());
-            ui.add_space(8.0);
-            let Some(rows) = &mut self.setup.rows else {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Looking for agents on this computer");
-                });
-                return;
-            };
+        ui.set_max_width(720.0);
+        theme::headline(ui, "Who works for you?");
+        theme::note(
+            ui,
+            "ettin uses the accounts you are signed in with. No agent starts before you say yes.",
+        );
+        ui.add_space(8.0);
+        if let Some(rows) = &mut self.setup.rows {
             for row in rows.iter_mut() {
-                theme::card().show(ui, |ui| show_agent(ui, row));
+                theme::on_card(ui, |ui| show_agent(ui, row));
             }
             ui.add_space(8.0);
             let ready = rows.iter().any(|row| row.wanted);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(ready, |ui| save = primary(ui, "Save and start").clicked());
-                search = ui.button("Look again").clicked();
+                ui.add_enabled_ui(ready, |ui| {
+                    save = theme::action(ui, "Save and start").clicked();
+                });
+                search = theme::outline(ui, "Look again").clicked();
             });
-            ui.add(Label::new(weak("You can change everything later in the file config.toml.")).wrap());
-        });
+            theme::note(
+                ui,
+                "You can change everything later in the file config.toml.",
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for agents on this computer");
+            });
+        }
         if search {
             self.setup.rows = None;
             self.command(Command::FindAgents);
@@ -138,31 +144,33 @@ impl Dashboard {
         let mut decided = None;
         let window = Modal::new(Id::unique("project")).frame(theme::dialog());
         let window = window.show(context, |ui| {
+            Tone::Paper.apply(ui);
             ui.set_width(520.0);
-            ui.heading("Add a project");
+            theme::title(ui, "Add a project", 28.0);
             ui.add_space(4.0);
-            let label = ui.label(weak("Folder").small());
+            let label = ui.label(theme::strong("Folder", 17.0));
             ui.horizontal(|ui| {
-                let field = TextEdit::singleline(&mut dialog.folder).desired_width(400.0);
+                let field = theme::field(TextEdit::singleline(&mut dialog.folder));
+                let field = field.desired_width(360.0);
                 ui.add(field).labelled_by(label.id);
-                let browse = ui.add_enabled(dialog.picked.is_none(), egui::Button::new("Browse"));
-                if browse.clicked() {
+                let browse = ui.add_enabled_ui(dialog.picked.is_none(), |ui| theme::link(ui, "Browse"));
+                if browse.inner.clicked() {
                     dialog.picked = Some(pick_folder());
                 }
             });
-            let label = ui.label(weak("Name in handoffs").small());
-            ui.add(TextEdit::singleline(&mut dialog.id).desired_width(400.0))
+            let label = ui.label(theme::strong("Name in handoffs", 17.0));
+            ui.add(theme::field(TextEdit::singleline(&mut dialog.id)).desired_width(360.0))
                 .labelled_by(label.id);
-            ui.add(Label::new(weak("Agents can then work in this folder, but only after you approve a run. Add the commands that check their work to the project file afterwards.")).wrap());
+            theme::note(ui, "Agents can then work in this folder, but only after you say yes. Add the commands that prove their work to the project file afterwards.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let ready = !dialog.folder.trim().is_empty() && !dialog.id.is_empty();
                 ui.add_enabled_ui(ready, |ui| {
-                    if primary(ui, "Add").clicked() {
+                    if theme::action(ui, "Add").clicked() {
                         decided = Some(true);
                     }
                 });
-                if ui.button("Cancel").clicked() {
+                if theme::outline(ui, "Cancel").clicked() {
                     decided = Some(false);
                 }
             });
@@ -195,20 +203,12 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
     ui.set_width(ui.available_width());
     let found = row.agent.program.is_some();
     ui.add_enabled_ui(found, |ui| {
-        // An empty box has the color of the card and needs an outline.
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::WEAK);
-        ui.checkbox(&mut row.wanted, RichText::new(row.agent.title).strong());
+        ui.checkbox(&mut row.wanted, theme::strong(row.agent.title, 20.0));
     });
-    ui.horizontal_wrapped(|ui| {
-        let (color, text) = match &row.agent.problem {
-            None => (theme::SUCCESS, "ready, signed in with a subscription"),
-            Some(problem) => (theme::WARNING, problem.as_str()),
-        };
-        dot(ui, color);
-        ui.label(text);
-    });
+    let state = row.agent.problem.as_deref();
+    ui.add(Label::new(state.unwrap_or("Ready, signed in with a subscription")).wrap());
     if let Some(program) = &row.agent.program {
-        ui.add(Label::new(weak(program.display().to_string()).small()).truncate());
+        theme::note(ui, program.display().to_string());
     }
     if !row.wanted {
         return;
@@ -219,17 +219,9 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
         ui.add_space(12.0);
         choose_effort(ui, provider, provider, &mut row.choice.effort);
     });
-    ui.add(
-        Label::new(
-            weak(format!(
-                "With \"{}\", ettin names nothing and the program uses its own settings. A handoff or \
-                you can still choose differently for a task.",
-                own_default(provider)
-            ))
-            .small(),
-        )
-        .wrap(),
-    );
+    let own = own_default(provider);
+    let hint = format!("With \"{own}\", the program uses its own settings.");
+    theme::note(ui, hint);
 }
 
 /// Draws the choice of a model for an agent. The `key` tells several of them apart.
@@ -239,10 +231,11 @@ pub(super) fn choose_model(ui: &mut Ui, provider: &str, key: &str, model: &mut O
         let models = ["fable", "opus", "sonnet", "haiku"];
         return choose(ui, "Model", provider, key, model, &models);
     }
-    let label = ui.label(weak("Model").small());
+    let label = ui.label("Model");
     let mut text = model.clone().unwrap_or_default();
-    let field = TextEdit::singleline(&mut text).hint_text(own_default(provider));
-    ui.add(field.desired_width(150.0)).labelled_by(label.id);
+    let hint = own_default(provider);
+    let field = theme::field(TextEdit::singleline(&mut text)).hint_text(hint);
+    ui.add(field.desired_width(170.0)).labelled_by(label.id);
     *model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
 }
 
@@ -262,11 +255,10 @@ fn choose(
     options: &[&str],
 ) {
     let own = own_default(provider);
-    let label = ui.label(weak(title).small());
+    let label = ui.label(title);
     let shown = value.clone().unwrap_or_else(|| own.clone());
-    let list = ComboBox::from_id_salt((title, key))
-        .selected_text(shown)
-        .width(160.0)
+    let list = theme::list((title, key), &shown)
+        .width(190.0)
         .show_ui(ui, |ui| {
             ui.selectable_value(value, None, own);
             for option in options {

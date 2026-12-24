@@ -590,41 +590,41 @@ impl Scheduler {
                 let how = if automatic {
                     "start by themselves"
                 } else {
-                    "wait for your approval"
+                    "wait for your OK"
                 };
                 (
                     Ok(()),
-                    format!("New runs of '{project}' {how} from now on."),
+                    format!("New handoffs of '{project}' {how} from now on."),
                 )
             }
             Request::Pause { run } => {
-                let message = format!("Run '{run}' is paused. Current attempts finish first.");
+                let message = format!("Handoff '{run}' is paused. Current attempts finish first.");
                 (
                     self.commit(|state| engine::control(state, &run, RunControl::Paused))?,
                     message,
                 )
             }
             Request::Resume { run } => {
-                let message = format!("Run '{run}' continues.");
+                let message = format!("Handoff '{run}' continues.");
                 (
                     self.commit(|state| engine::control(state, &run, RunControl::Active))?,
                     message,
                 )
             }
             Request::Cancel { run } => {
-                let message = format!("Run '{run}' is cancelled.");
+                let message = format!("Handoff '{run}' is cancelled.");
                 (self.commit(|state| engine::cancel(state, &run))?, message)
             }
             // The pipe only lets the dashboard through with this one.
             Request::Accept { run, task } => {
-                let message = format!("Task '{task}' of run '{run}' is accepted as it is.");
+                let message = format!("Task '{task}' of handoff '{run}' is accepted as it is.");
                 (
                     self.commit(|state| engine::accept(state, &run, &task))?,
                     message,
                 )
             }
             Request::Retry { run, task, answer } => {
-                let message = format!("Task '{task}' of run '{run}' will be tried again.");
+                let message = format!("Task '{task}' of handoff '{run}' will be tried again.");
                 (
                     self.commit(|state| {
                         engine::retry(state, &run, &task, answer.as_deref(), &limits)
@@ -634,7 +634,7 @@ impl Scheduler {
             }
             // The pipe only lets the dashboard through with this one.
             Request::Arrange { run, place } => {
-                let message = format!("Run '{run}' has a new place.");
+                let message = format!("Handoff '{run}' has a new place.");
                 (
                     self.commit(|state| engine::arrange(state, &run, place))?,
                     message,
@@ -642,7 +642,7 @@ impl Scheduler {
             }
             // The pipe only lets the dashboard through with this one.
             Request::Revise { run, title, brief } => {
-                let message = format!("Run '{run}' is changed.");
+                let message = format!("Handoff '{run}' is changed.");
                 (
                     self.commit(|state| engine::revise(state, &run, &title, &brief))?,
                     message,
@@ -659,7 +659,7 @@ impl Scheduler {
                     return Ok(Reply::error(ErrorCode::NotFound, problem));
                 };
                 let default = known.default_choice();
-                let message = format!("{provider} takes over task '{task}' of run '{run}'.");
+                let message = format!("{provider} takes over task '{task}' of handoff '{run}'.");
                 (
                     self.commit(|state| {
                         engine::hand_over(state, &run, &task, &provider, default, &limits)
@@ -680,7 +680,7 @@ impl Scheduler {
                 digest,
                 choices,
             } => {
-                let message = format!("Run '{run}' is approved.");
+                let message = format!("Handoff '{run}' is approved.");
                 (
                     self.commit(|state| engine::approve(state, &run, &digest, &choices, now))?,
                     message,

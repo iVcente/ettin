@@ -260,6 +260,11 @@ impl Run {
         (since, self.submitted_at, &self.id)
     }
 
+    /// Returns true if nothing of it will ever start again.
+    pub fn is_over(&self) -> bool {
+        self.control == RunControl::Cancelled || self.is_done()
+    }
+
     /// Returns true once any work was started.
     pub fn has_started(&self) -> bool {
         self.tasks.iter().any(|task| task.attempts > 0)

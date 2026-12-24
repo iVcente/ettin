@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::snapshot;
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ const RESERVED_NAMES: [&str; 22] = [
 ///
 /// It names workspaces, checks and providers but can't define them. Those come from the project and
 /// the installation, which only a person edits.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Handoff {
     /// The ID of the run. Submitting the same handoff again finds the existing run.
@@ -60,7 +60,7 @@ pub struct Handoff {
 }
 
 /// One task of a [`Handoff`].
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffTask {
     /// The ID, unique within the handoff.

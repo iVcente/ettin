@@ -1,42 +1,68 @@
-//! The window for people: what runs, what waits and why, and the approval of new runs.
+//! The window for people: what runs, what waits and why, and the approval of new handoffs.
 //!
-//! It holds no decisions of its own, but it writes the first settings and new projects. Closing it changes nothing for the scheduler.
+//! Everything belongs to one project. Its page is yellow when it needs a person and blue when it goes
+//! on by itself. The window holds no decisions of its own, but it writes the first settings and new
+//! projects. Closing it changes nothing for the scheduler.
 
+mod art;
 mod backend;
 mod detail;
+mod form;
+mod guide;
+mod needs;
 mod plan;
+mod project;
 mod settings;
 mod setup;
 mod theme;
+mod timeline;
 
 pub use backend::{Backend, Command, Connection, Programs};
 
-use crate::clock::{Clock, local};
+use crate::clock::Clock;
 use crate::config::Home;
-use crate::engine;
+use crate::engine::{self, Wait};
 use crate::ipc::Request;
-use crate::model::{Attempt, Phase, Run, RunControl, State, Task, TaskStatus};
-use crate::report::{self, Stage};
-use crate::update::Version;
+use crate::model::{Attempt, ModelChoice, Phase, Run, State, Task, TaskStatus};
+use art::{Art, Mood};
 use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
-use egui::{
-    Align, Button, Color32, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Sense, Stroke,
-    Ui, ViewportCommand, WidgetInfo,
-};
-use egui_extras::{Column, TableBuilder};
+use egui::{Id, Modal, Panel, ScrollArea, Ui, ViewportCommand};
+use form::Form;
 use jiff::Timestamp;
-use plan::Approval;
+use jiff::tz::TimeZone;
 use setup::{ProjectDialog, SetupPage};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use theme::Tone;
 
-/// The page that is shown for the selected run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long a message about something that worked stays.
+const NOTICE_TIME: Duration = Duration::from_secs(8);
+
+/// What the window shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
-    /// The table of tasks.
-    Tasks,
-    /// The morning report.
-    Report,
+    /// The selected project.
+    Project,
+    /// Everything about one run.
+    Handoff(String),
+    /// The form for a new handoff or a change.
+    Form,
+    /// What ettin is and how to try it.
+    Guide,
+    /// The settings.
+    Settings,
+}
+
+/// How a project is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// What needs a person, one thing at a time.
+    Needs,
+    /// All handoffs below each other.
+    List,
+    /// The queue of every agent.
+    Timeline,
 }
 
 /// A message at the bottom of the window.
@@ -46,6 +72,19 @@ struct Notice {
     text: String,
     /// Whether something failed.
     failed: bool,
+    /// When it appeared.
+    since: Instant,
+}
+
+impl Notice {
+    /// Creates a message that appears now.
+    fn new(text: impl Into<String>, failed: bool) -> Self {
+        Self {
+            text: text.into(),
+            failed,
+            since: Instant::now(),
+        }
+    }
 }
 
 /// What the icon next to the clock, or a second start of the program, asks the window to do.
@@ -82,6 +121,8 @@ pub struct Dashboard {
     backend: Backend,
     /// The source of the current time.
     clock: Clock,
+    /// The pictures of the giant.
+    art: Art,
     /// The latest saved state.
     state: State,
     /// Whether the scheduler is running.
@@ -90,34 +131,40 @@ pub struct Dashboard {
     stage: UpdateStage,
     /// The files of the selected attempt.
     files: AttemptFiles,
-    /// Only runs of this project are listed, if set.
+    /// What is on the screen.
+    page: Page,
+    /// The selected project.
     project: Option<String>,
-    /// The selected run.
-    run: Option<String>,
-    /// The selected task of that run.
+    /// How it is shown. `None` picks what fits, so that new questions appear by themselves.
+    view: Option<View>,
+    /// Which of the things that need a person is shown.
+    need: usize,
+    /// The models that a person chose before the approval, by run and task.
+    choices: BTreeMap<String, BTreeMap<String, ModelChoice>>,
+    /// The run whose plan is open before the approval.
+    reading: Option<String>,
+    /// The selected task on the page of a run.
     task: Option<String>,
     /// The selected attempt number. `None` follows the latest one.
     attempt: Option<u32>,
     /// The attempt that the backend watches.
     watched: Option<Watched>,
-    /// The page of the selected run.
-    page: Page,
-    /// What a person writes to the agent of the selected task before a retry.
-    answer: String,
+    /// The run whose card is open on the timeline.
+    selected: Option<String>,
+    /// What a person writes to the agent before a retry, by run and task.
+    answers: BTreeMap<(String, String), String>,
+    /// The form for a handoff, while it is open.
+    form: Option<Form>,
     /// The run that is about to be cancelled, while the dialog asks about it.
     cancelling: Option<String>,
-    /// The approval dialog, while it is open.
-    approving: Option<Approval>,
     /// Whether there are no settings yet.
     needs_setup: bool,
     /// The page of the first start.
     setup: SetupPage,
     /// The dialog that adds a project, while it is open.
     adding: Option<ProjectDialog>,
-    /// What the settings dialog shows.
+    /// What the settings show.
     options: Options,
-    /// Whether the settings dialog is open.
-    showing_settings: bool,
     /// The way for others to call the window.
     caller: Caller,
     /// Where these calls arrive.
@@ -143,24 +190,28 @@ impl Dashboard {
         Self {
             backend: Backend::start(home, programs, move || waker.request_repaint()),
             clock,
+            art: Art::new(context),
             state: State::default(),
             connection: Connection::Unknown,
             stage: UpdateStage::default(),
             files: AttemptFiles::default(),
+            page: Page::Project,
             project: None,
-            run: None,
+            view: None,
+            need: 0,
+            choices: BTreeMap::new(),
+            reading: None,
             task: None,
             attempt: None,
             watched: None,
-            page: Page::Tasks,
-            answer: String::new(),
+            selected: None,
+            answers: BTreeMap::new(),
+            form: None,
             cancelling: None,
-            approving: None,
             needs_setup: false,
             setup: SetupPage::default(),
             adding: None,
             options: Options::default(),
-            showing_settings: false,
             caller,
             calls,
             hidden: false,
@@ -216,11 +267,14 @@ impl Dashboard {
     /// Asks the backend to do something.
     fn command(&mut self, command: Command) {
         if self.backend.commands.send(command).is_err() {
-            self.notice = Some(Notice {
-                text: "The background thread ended. Restart the dashboard.".to_owned(),
-                failed: true,
-            });
+            let text = "The background thread ended. Restart ettin.";
+            self.notice = Some(Notice::new(text, true));
         }
+    }
+
+    /// Asks the scheduler to do something.
+    fn send(&mut self, request: Request) {
+        self.command(Command::Send(request));
     }
 
     /// Takes in everything that the backend found out.
@@ -234,36 +288,76 @@ impl Dashboard {
                 Update::Options(options) => self.options = options,
                 Update::Agents(agents) => self.setup.receive(agents),
                 Update::Files(files) => self.files = files,
-                Update::Success(text) => {
-                    self.notice = Some(Notice {
-                        text,
-                        failed: false,
-                    })
+                Update::Success(text) => self.notice = Some(Notice::new(text, false)),
+                Update::Saved => self.close_form(),
+                Update::Added(project) => {
+                    self.close_form();
+                    if self.project.as_ref() != Some(&project) {
+                        self.open_project(project);
+                    }
+                    self.page = Page::Project;
                 }
-                Update::Failure(text) => self.notice = Some(Notice { text, failed: true }),
+                Update::Failure(text) => {
+                    if let Some(form) = &mut self.form {
+                        form.saving = false;
+                    }
+                    self.notice = Some(Notice::new(text, true));
+                }
             }
         }
-        let first = || self.listed_runs().first().map(|run| run.id.clone());
-        if self.run.is_none() {
-            self.run = first();
+        let projects = self.projects();
+        if self
+            .project
+            .as_ref()
+            .is_none_or(|own| !projects.contains(own))
+        {
+            // Something that needs a person is more useful than the first letter.
+            let now = self.clock.now();
+            let urgent = projects
+                .iter()
+                .find(|name| !self.needs(name, now).is_empty());
+            self.project = urgent.or(projects.first()).cloned();
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| !notice.failed && notice.since.elapsed() > NOTICE_TIME)
+        {
+            self.notice = None;
         }
     }
 
-    /// Returns the runs of the selected project, those that need approval first, then the newest.
-    fn listed_runs(&self) -> Vec<&Run> {
-        let wanted = |run: &&Run| {
-            self.project
-                .as_ref()
-                .is_none_or(|project| run.project == *project)
-        };
-        let mut runs: Vec<&Run> = self.state.runs.values().filter(wanted).collect();
+    /// Closes the form after it was saved.
+    fn close_form(&mut self) {
+        if self.form.take().is_some() && self.page == Page::Form {
+            self.page = Page::Project;
+        }
+    }
+
+    /// Returns the names of all projects.
+    fn projects(&self) -> Vec<String> {
+        let mut projects = self.options.projects.clone();
+        projects.extend(self.state.runs.values().map(|run| run.project.clone()));
+        projects.sort();
+        projects.dedup();
+        projects
+    }
+
+    /// Returns the runs of `project` in the order of the queue. Those without approval are last.
+    fn runs_of(&self, project: &str) -> Vec<&Run> {
+        let runs = self.state.runs.values();
+        let mut runs: Vec<&Run> = runs.filter(|run| run.project == project).collect();
         runs.sort_by_key(|run| {
-            (
-                run.approved_at.is_some(),
-                std::cmp::Reverse(run.submitted_at),
-            )
+            let place = run.place();
+            (place.0.is_none(), place)
         });
         runs
+    }
+
+    /// Returns the title of the run called `id`.
+    fn title_of(&self, id: &str) -> String {
+        let run = self.state.runs.get(id);
+        run.map_or_else(|| id.to_owned(), |run| run.title.clone())
     }
 
     /// Returns the attempts of a task, oldest first.
@@ -274,493 +368,244 @@ impl Dashboard {
         attempts
     }
 
+    /// Returns a provider other than `name` that could take over its work.
+    fn other_provider(&self, name: &str, now: Timestamp) -> Option<String> {
+        let free = |other: &&String| {
+            let known = self.state.providers.get(*other);
+            *other != name
+                && known.is_none_or(|known| {
+                    known.halted.is_none() && known.paused_until.is_none_or(|until| until <= now)
+                })
+        };
+        self.options.providers.iter().find(free).cloned()
+    }
+
     /// Tells the backend which attempt is on the screen.
     fn watch_selection(&mut self) {
-        let selected = self
-            .run
-            .as_ref()
-            .zip(self.task.as_ref())
-            .and_then(|(run, task)| {
+        let selected = match (&self.page, &self.task) {
+            (Page::Handoff(run), Some(task)) => {
                 let attempts = self.attempts(run, task);
                 let chosen = attempts
                     .iter()
                     .find(|attempt| Some(attempt.number) == self.attempt);
-                let attempt = chosen.or(attempts.last())?.id();
-                let project = self.state.runs.get(run)?.project.clone();
-                Some(Watched { project, attempt })
-            });
+                let attempt = chosen.or(attempts.last()).map(|attempt| attempt.id());
+                let project = self.state.runs.get(run).map(|run| run.project.clone());
+                project
+                    .zip(attempt)
+                    .map(|(project, attempt)| Watched { project, attempt })
+            }
+            _ => None,
+        };
         if selected != self.watched {
             self.watched.clone_from(&selected);
             self.command(Command::Watch(selected));
         }
     }
 
-    /// Selects a run, or another one if `id` is `None`.
-    fn select_run(&mut self, id: Option<String>) {
-        self.run = id;
-        self.task = None;
+    /// Shows `project` in the way that fits.
+    fn open_project(&mut self, project: String) {
+        self.project = Some(project);
+        self.page = Page::Project;
+        self.view = None;
+        self.need = 0;
+        self.selected = None;
+        self.reading = None;
+    }
+
+    /// Shows everything about the run called `id`.
+    fn open_handoff(&mut self, id: &str) {
+        let run = self.state.runs.get(id);
+        self.task = run.and_then(current_task).map(|task| task.spec.id.clone());
         self.attempt = None;
-        self.answer.clear();
-        self.page = Page::Tasks;
+        self.page = Page::Handoff(id.to_owned());
     }
 
     /// Draws the whole window.
     pub fn show(&mut self, ui: &mut Ui) {
         let now = self.clock.now();
-        Panel::top("status")
-            .frame(theme::panel())
-            .show(ui, |ui| self.show_status(ui, now));
-        if let Some(notice) = &self.notice {
-            let color = if notice.failed {
-                theme::ERROR
-            } else {
-                theme::SUCCESS
-            };
-            let text = RichText::new(&notice.text).color(color);
-            let close = |ui: &mut Ui| {
-                ui.add(Label::new(text).wrap());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.button("Dismiss").clicked()
-                })
-                .inner
-            };
-            let bar = Panel::bottom("notice").frame(theme::panel());
-            if bar.show(ui, |ui| ui.horizontal(close).inner).inner {
-                self.notice = None;
-            }
-        }
+        self.show_notice(ui);
         if self.needs_setup {
-            egui::CentralPanel::default().show(ui, |ui| self.show_setup(ui));
+            self.paper_page(ui, Tone::Loud, Self::show_setup);
             return;
         }
-        let list = Panel::left("runs").default_size(250.0).min_size(180.0);
-        list.frame(theme::panel()).show(ui, |ui| self.show_runs(ui));
-        // The run is cloned, so that buttons can change the dashboard while it is drawn.
-        let run = self
-            .run
-            .as_ref()
-            .and_then(|id| self.state.runs.get(id))
-            .cloned();
-        if let Some(run) = &run
-            && let Some(task) = self.task.as_ref().and_then(|id| run.task(id)).cloned()
-            && self.page == Page::Tasks
-        {
-            let panel = Panel::right("detail").default_size(370.0).min_size(280.0);
-            panel
-                .frame(theme::panel())
-                .show(ui, |ui| self.show_detail(ui, run, &task, now));
+        Panel::left("projects")
+            .exact_size(224.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::INK)
+                    .inner_margin(egui::Margin::symmetric(12, 22)),
+            )
+            .show(ui, |ui| self.show_side(ui, now));
+        self.show_connection(ui);
+        match self.page.clone() {
+            Page::Project => self.show_project(ui, now),
+            Page::Handoff(id) => match self.state.runs.get(&id).cloned() {
+                Some(run) => self.paper_page(ui, Tone::Calm, |own, ui| {
+                    own.show_handoff(ui, &run, now);
+                }),
+                None => self.page = Page::Project,
+            },
+            Page::Form => self.show_form(ui, now),
+            Page::Guide => self.paper_page(ui, Tone::Calm, Self::show_guide),
+            Page::Settings => self.paper_page(ui, Tone::Calm, Self::show_settings),
         }
-        egui::CentralPanel::default().show(ui, |ui| match &run {
-            Some(run) => self.show_run(ui, run, now),
-            None => {
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    ui.heading("No runs yet");
-                    ui.label(weak(
-                        "Submit a handoff with 'ettin submit <file>'. It shows up here.",
-                    ));
-                });
-            }
-        });
-        self.show_approval(ui.ctx());
         self.show_cancelling(ui.ctx());
         self.show_project_dialog(ui.ctx());
-        self.show_settings(ui.ctx());
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
-    /// Draws the state of the scheduler and of every provider.
-    fn show_status(&mut self, ui: &mut Ui, now: Timestamp) {
+    /// Draws a page in `tone` that scrolls when it is too long.
+    fn paper_page(&mut self, ui: &mut Ui, tone: Tone, contents: impl FnOnce(&mut Self, &mut Ui)) {
+        theme::scroll_page(ui, tone, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(self, ui);
+        });
+    }
+
+    /// Returns `text` with the names of handoffs instead of their IDs.
+    fn with_titles(&self, text: &str) -> String {
+        let runs = self.state.runs.values();
+        runs.fold(text.to_owned(), |text, run| {
+            let title = format!("andoff \u{201c}{}\u{201d}", run.title);
+            text.replace(&format!("andoff '{}'", run.id), &title)
+        })
+    }
+
+    /// Draws the latest message at the bottom.
+    fn show_notice(&mut self, ui: &mut Ui) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let frame = egui::Frame::new()
+            .fill(theme::PAPER)
+            .inner_margin(egui::Margin::symmetric(24, 12));
+        let bar = Panel::bottom("notice").frame(frame);
+        let closed = bar.show(ui, |ui| {
+            Tone::Paper.apply(ui);
+            ui.horizontal(|ui| {
+                let color = if notice.failed {
+                    theme::RED
+                } else {
+                    theme::INK
+                };
+                let text = theme::strong(self.with_titles(&notice.text), 16.0).color(color);
+                let room = ui.available_width() - 90.0;
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+                theme::from_right(ui, |ui| theme::link(ui, "Close").clicked())
+            })
+            .inner
+        });
+        if closed.inner {
+            self.notice = None;
+        }
+    }
+
+    /// Says when nothing can start, with the button that changes it.
+    fn show_connection(&mut self, ui: &mut Ui) {
+        let text = match self.connection {
+            Connection::Unknown | Connection::Running => return,
+            Connection::Off => "ettin is not running, so nothing starts.",
+            Connection::Draining => "ettin stops once the current work is done.",
+        };
+        let frame = egui::Frame::new()
+            .fill(theme::PAPER)
+            .inner_margin(egui::Margin::symmetric(44, 12));
+        let bar = Panel::top("connection").frame(frame);
+        let start = bar.show(ui, |ui| {
+            Tone::Paper.apply(ui);
+            ui.horizontal(|ui| {
+                // The row gets its height first, so that the text stands in its middle.
+                ui.set_min_height(50.0);
+                ui.label(theme::strong(text, 18.0));
+                self.connection == Connection::Off && theme::action(ui, "Start ettin").clicked()
+            })
+            .inner
+        });
+        if start.inner {
+            self.command(Command::StartScheduler);
+        }
+    }
+
+    /// Draws the bar with all projects.
+    fn show_side(&mut self, ui: &mut Ui, now: Timestamp) {
+        ui.visuals_mut().override_text_color = Some(theme::PAPER);
         ui.horizontal(|ui| {
-            ui.heading("ettin");
-            ui.label(weak(Version::own().to_string()));
-            ui.add_space(8.0);
-            let (color, text) = match self.connection {
-                Connection::Unknown => (theme::WEAK, "Looking for the scheduler"),
-                Connection::Off => (theme::WARNING, "Scheduler is off"),
-                Connection::Running => (theme::SUCCESS, "Scheduler is running"),
-                Connection::Draining => (theme::WARNING, "Scheduler ends after the current work"),
+            ui.add_space(14.0);
+            ui.label(theme::strong("ettin", 26.0));
+        });
+        ui.add_space(6.0);
+        let mut place = None;
+        let bottom = Panel::bottom("side").show_separator_line(false);
+        bottom.frame(egui::Frame::NONE).show(ui, |ui| {
+            // An update closes this window, so nobody should be surprised by it.
+            let news = match &self.stage {
+                UpdateStage::Waiting(version) => {
+                    format!(
+                        "Version {version} is ready. It gets installed once no agent is working."
+                    )
+                }
+                UpdateStage::Installing(version) => format!("Installing version {version}"),
+                UpdateStage::Installed(version) => format!("Version {version} is installed"),
+                UpdateStage::Failed(_) => "The update didn't work. See the settings.".to_owned(),
+                _ => String::new(),
             };
-            dot(ui, color);
-            ui.label(text);
-            if let Some(wake) = engine::next_wake(&self.state, now) {
-                ui.label(weak(format!("Next wake {}", local(wake))));
+            if !news.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(news).size(14.0)).wrap());
+                ui.add_space(6.0);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match self.connection {
-                Connection::Off if self.needs_setup => {}
-                Connection::Off => {
-                    if primary(ui, "Start scheduler").clicked() {
-                        self.command(Command::StartScheduler);
-                    }
+            for (name, page) in [
+                ("How ettin works", Page::Guide),
+                ("Settings", Page::Settings),
+            ] {
+                let chosen = self.page == page;
+                if side_button(ui, name, chosen) {
+                    place = Some(page);
                 }
-                Connection::Running => {
-                    let hint = "Finishes what is running, starts nothing new, then ends the scheduler.";
-                    if ui.button("Stop after current work").on_hover_text(hint).clicked() {
-                        self.command(Command::Send(Request::Drain));
-                    }
-                }
-                Connection::Unknown | Connection::Draining => {}
-            });
-        });
-        if self.stage != UpdateStage::Unavailable {
-            ui.horizontal(|ui| self.show_update(ui));
-        }
-        let mut names: Vec<String> = self.state.providers.keys().cloned().collect();
-        let tasks = self.state.runs.values().flat_map(|run| &run.tasks);
-        names.extend(tasks.map(|task| task.spec.provider.clone()));
-        names.sort();
-        names.dedup();
-        ui.horizontal_wrapped(|ui| {
-            for name in names {
-                self.show_provider(ui, &name, now);
             }
         });
-    }
-
-    /// Draws how far an update is and the button that looks for one.
-    fn show_update(&mut self, ui: &mut Ui) {
-        let (idle, text) = match &self.stage {
-            UpdateStage::Unavailable => return,
-            UpdateStage::Checking => (false, weak("Looking for a new version")),
-            UpdateStage::Latest => (true, weak("This is the latest version")),
-            UpdateStage::Waiting(version) => (
-                false,
-                weak(format!(
-                    "Version {version} is ready and gets installed once no agent is running"
-                )),
-            ),
-            UpdateStage::Installing(version) => (false, weak(format!("Installing {version}"))),
-            UpdateStage::Installed(version) => {
-                (false, weak(format!("Version {version} is installed")))
-            }
-            UpdateStage::Failed(reason) => (
-                true,
-                RichText::new(format!("No update: {reason}")).color(theme::WARNING),
-            ),
-        };
-        let button = ui.add_enabled(idle, Button::new("Check for updates").small());
-        if button.clicked() {
-            self.command(Command::CheckForUpdate);
+        if let Some(page) = place {
+            self.page = page;
         }
-        ui.add(Label::new(text).truncate());
-    }
-
-    /// Draws what the provider called `name` is doing.
-    fn show_provider(&mut self, ui: &mut Ui, name: &str, now: Timestamp) {
-        let known = self.state.providers.get(name).cloned().unwrap_or_default();
-        let busy = self
-            .state
-            .open_attempts()
-            .find(|attempt| attempt.provider == name);
-        let paused = known.paused_until.filter(|until| *until > now);
-        let (color, text) = match (&known.halted, paused, busy) {
-            (Some(reason), ..) => (theme::ERROR, format!("needs attention: {reason}")),
-            (_, Some(until), _) => (
-                theme::WARNING,
-                format!("at its usage limit until {}", local(until)),
-            ),
-            (_, _, Some(attempt)) => (theme::ACCENT, format!("working on {}", attempt.id())),
-            _ => (theme::SUCCESS, "ready".to_owned()),
-        };
-        dot(ui, color);
-        ui.label(name);
-        ui.label(weak(text));
-        if known.halted.is_some() || paused.is_some() {
-            let hint = "Use it again now. After a sign-in problem, sign in first.";
-            let button = ui
-                .small_button(format!("Resume {name}"))
-                .on_hover_text(hint);
-            if button.clicked() {
-                let provider = name.to_owned();
-                self.command(Command::Send(Request::ResumeProvider { provider }));
-            }
-        }
-        ui.add_space(12.0);
-    }
-
-    /// Draws the list of runs with the project filter.
-    fn show_runs(&mut self, ui: &mut Ui) {
-        let mut projects: Vec<String> = self
-            .state
-            .runs
-            .values()
-            .map(|run| run.project.clone())
-            .collect();
-        projects.extend(self.options.projects.iter().cloned());
-        projects.sort();
-        projects.dedup();
-        let before = self.project.clone();
-        let title = before.clone().unwrap_or_else(|| "All projects".to_owned());
-        let label = ui.label(weak("Project").small());
-        let filter = egui::ComboBox::from_id_salt("project")
-            .selected_text(title)
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.project, None, "All projects");
-                for project in projects {
-                    ui.selectable_value(&mut self.project, Some(project.clone()), project);
+        ScrollArea::vertical().show(ui, |ui| {
+            for project in self.projects() {
+                let own = self.project.as_ref() == Some(&project);
+                let chosen = own && !matches!(self.page, Page::Guide | Page::Settings);
+                let (state, urgent) = self.summary(&project, now);
+                if side_project(ui, &project, &state, urgent, chosen) {
+                    self.open_project(project);
                 }
-            });
-        filter.response.labelled_by(label.id);
-        let runs: Vec<Run> = self.listed_runs().into_iter().cloned().collect();
-        if self.project != before && !runs.iter().any(|run| Some(&run.id) == self.run.as_ref()) {
-            self.select_run(runs.first().map(|run| run.id.clone()));
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Add project").clicked() {
+            }
+            if side_button(ui, "+ Add a project", false) {
                 self.adding = Some(ProjectDialog::default());
             }
-            let hint = "Start with Windows, keep in tray and more.";
-            if ui.small_button("Settings").on_hover_text(hint).clicked() {
-                self.showing_settings = true;
-            }
-            if ui
-                .small_button("Open folder")
-                .on_hover_text("Settings, projects and all files of the runs.")
-                .clicked()
-            {
-                self.command(Command::OpenFolder);
-            }
-        });
-        ui.add_space(4.0);
-        ScrollArea::vertical().show(ui, |ui| {
-            self.show_projects(ui);
-            for run in &runs {
-                let selected = self.run.as_ref() == Some(&run.id);
-                let done = run
-                    .tasks
-                    .iter()
-                    .filter(|task| task.status == TaskStatus::Done)
-                    .count();
-                let (color, word) = run_stage(run);
-                let mut card = theme::card();
-                if selected {
-                    card = card.fill(theme::SELECTED);
-                }
-                let response = card.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(Label::new(&run.title).truncate());
-                    ui.label(weak(&run.id).small());
-                    ui.horizontal(|ui| {
-                        dot(ui, color);
-                        ui.label(
-                            weak(format!("{word}, {done} of {} done", run.tasks.len())).small(),
-                        );
-                    });
-                });
-                let response = response.response.interact(Sense::click());
-                // Without a name nobody but a mouse could find the card.
-                response.widget_info(|| {
-                    WidgetInfo::selected(egui::Role::Button, true, selected, &run.title)
-                });
-                if response.clicked() {
-                    self.select_run(Some(run.id.clone()));
-                }
-            }
         });
     }
 
-    /// Draws the projects with the choice between approval and automatic start.
-    fn show_projects(&mut self, ui: &mut Ui) {
-        let online = self.connection == Connection::Running;
-        let hint = "Off: every run waits until you approve it. On: whatever an agent submits to this \
-            project starts right away, within the folders and checks of its project file. Runs that \
-            already wait still need your approval.";
-        for project in self.options.projects.clone() {
-            if self.project.as_ref().is_some_and(|only| *only != project) {
-                continue;
-            }
-            let known = self.state.projects.get(&project);
-            let mut automatic = known.is_some_and(|project| project.automatic);
-            let (color, text) = if automatic {
-                (theme::WARNING, "New runs start without you")
-            } else {
-                (theme::SUCCESS, "New runs wait for your approval")
+    /// Returns in a few words how `project` is doing, and whether it needs a person.
+    fn summary(&self, project: &str, now: Timestamp) -> (String, bool) {
+        if let Some(need) = self.needs(project, now).first() {
+            return (need.summary(), true);
+        }
+        let runs = self.runs_of(project);
+        let count = |status| {
+            let own = |run: &&&Run| {
+                current_task(run).is_some_and(|task| task.status == status) && !run.is_over()
             };
-            let changed = theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(Label::new(RichText::new(&project).strong()).truncate());
-                ui.horizontal(|ui| {
-                    dot(ui, color);
-                    ui.label(weak(text).small());
-                });
-                // An empty box has the color of the card and needs an outline.
-                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::WEAK);
-                let choice = egui::Checkbox::new(&mut automatic, "Start runs automatically");
-                let response = ui.add_enabled(online, choice);
-                response
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text("Start the scheduler to change this.")
-                    .changed()
-            });
-            if changed.inner {
-                self.command(Command::Send(Request::SetAutomatic { project, automatic }));
-            }
-        }
-        ui.add_space(4.0);
-        ui.label(weak("Runs").small());
-    }
-
-    /// Draws the selected run.
-    fn show_run(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        ui.add(Label::new(RichText::new(&run.title).heading()).wrap());
-        let how = if run.automatic {
-            "approved automatically"
-        } else {
-            "approved"
+            runs.iter().filter(own).count()
         };
-        let mut approved = match (run.approved_at, run.deadline()) {
-            (None, _) => "not approved".to_owned(),
-            (Some(at), None) => format!("{how} {}", local(at)),
-            (Some(at), Some(end)) => {
-                format!("{how} {}, starts work until {}", local(at), local(end))
-            }
+        let text = match (count(TaskStatus::Active), count(TaskStatus::Pending)) {
+            (0, 0) => "Nothing to do".to_owned(),
+            (0, waiting) => format!("{waiting} waiting"),
+            (working, _) => format!("{working} working"),
         };
-        if !run.after.is_empty() {
-            approved = format!("{approved}, starts after {}", run.after.join(", "));
-        }
-        let about = format!(
-            "{} in {}, submitted by {}, {approved}",
-            run.id, run.project, run.submitted_by
-        );
-        ui.add(Label::new(weak(about)).wrap());
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| self.show_run_buttons(ui, run, now));
-        ui.separator();
-        match self.page {
-            Page::Tasks => self.show_tasks(ui, run, now),
-            Page::Report => {
-                let text = report::render(&self.state, run, now);
-                if ui.button("Copy report").clicked() {
-                    ui.ctx().copy_text(text.clone());
-                }
-                ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| detail::markdown(ui, &text));
-            }
-        }
-    }
-
-    /// Draws the page choice and the actions of `run`.
-    fn show_run_buttons(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        ui.selectable_value(&mut self.page, Page::Tasks, "Tasks");
-        ui.selectable_value(&mut self.page, Page::Report, "Report");
-        ui.add_space(16.0);
-        let online = self.connection == Connection::Running;
-        let closed = run.deadline().is_some_and(|deadline| now >= deadline);
-        let id = run.id.clone();
-        if matches!(report::stage(run), Stage::Done | Stage::Cancelled) {
-            return;
-        }
-        ui.add_enabled_ui(online, |ui| {
-            let approval = match (run.approved_at, closed) {
-                (None, _) => Some("Review and approve"),
-                (Some(_), true) => Some("Open a new time window"),
-                (Some(_), false) => None,
-            };
-            if let Some(text) = approval
-                && primary(ui, text).clicked()
-            {
-                self.approving = Some(Approval::new(run));
-            }
-            if run.approved_at.is_some() {
-                let (text, request) = match run.control {
-                    RunControl::Active => ("Pause", Request::Pause { run: id }),
-                    RunControl::Paused | RunControl::Cancelled => {
-                        ("Resume", Request::Resume { run: id })
-                    }
-                };
-                let hint = "Pausing lets current work finish and starts nothing new in this run.";
-                if ui.button(text).on_hover_text(hint).clicked() {
-                    self.command(Command::Send(request));
-                }
-            }
-            if ui.button("Cancel run").clicked() {
-                self.cancelling = Some(run.id.clone());
-            }
-        });
-        if !online {
-            ui.label(weak("Start the scheduler to make changes."));
-        }
-    }
-
-    /// Draws the table of tasks.
-    fn show_tasks(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        let mut clicked = None;
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(
-                Column::initial(80.0)
-                    .at_least(60.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::exact(74.0))
-            .column(Column::exact(56.0))
-            .column(
-                Column::initial(60.0)
-                    .at_least(40.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::exact(34.0))
-            .column(Column::exact(70.0))
-            .column(Column::remainder().at_least(120.0).clip(true));
-        let table = table.header(24.0, |mut header| {
-            for title in [
-                "Task", "Status", "Provider", "After", "Tries", "Time", "Now",
-            ] {
-                header.col(|ui| {
-                    ui.label(weak(title).small());
-                });
-            }
-        });
-        table.body(|mut body| {
-            for task in &run.tasks {
-                let id = &task.spec.id;
-                body.row(30.0, |mut row| {
-                    row.set_selected(self.task.as_ref() == Some(id));
-                    row.col(|ui| {
-                        ui.add(Label::new(id).truncate());
-                    });
-                    row.col(|ui| {
-                        dot(ui, theme::status_color(task.status));
-                        ui.label(task.status.to_string());
-                    });
-                    row.col(|ui| {
-                        ui.label(&task.spec.provider);
-                    });
-                    row.col(|ui| {
-                        ui.add(Label::new(weak(task.spec.depends_on.join(", "))).truncate());
-                    });
-                    row.col(|ui| {
-                        ui.label(task.attempts.to_string());
-                    });
-                    row.col(|ui| {
-                        let attempts = self.attempts(&run.id, id);
-                        let time = attempts.last().map(|attempt| duration(attempt, now));
-                        ui.label(time.unwrap_or_default());
-                    });
-                    row.col(|ui| {
-                        let news = self.news(run, task, now);
-                        ui.add(Label::new(&news).truncate()).on_hover_text(news);
-                    });
-                    if row.response().clicked() {
-                        clicked = Some(id.clone());
-                    }
-                });
-            }
-        });
-        if clicked.is_some() {
-            // Clicking the selected task again closes its details.
-            self.task = if self.task == clicked { None } else { clicked };
-            self.attempt = None;
-            self.answer.clear();
-        }
+        (text, false)
     }
 
     /// Asks once more before a run is cancelled, while that is open.
@@ -768,22 +613,29 @@ impl Dashboard {
         let Some(id) = self.cancelling.clone() else {
             return;
         };
+        let run = self.state.runs.get(&id);
+        let started = run.is_some_and(Run::has_started);
+        let title = self.title_of(&id);
         let mut decided = None;
         let dialog = Modal::new(Id::unique("cancelling")).frame(theme::dialog());
         let dialog = dialog.show(context, |ui| {
-            ui.set_width(420.0);
-            ui.heading("Cancel this run?");
-            let text = format!(
-                "Agents that work on {id} are stopped right away and nothing of it starts again. Files \
-                that they already changed stay as they are."
+            Tone::Paper.apply(ui);
+            ui.set_width(460.0);
+            theme::title(ui, format!("Cancel \u{201c}{title}\u{201d}?"), 28.0);
+            theme::note(
+                ui,
+                if started {
+                    "The agent stops right away. Files that it already changed stay as they are."
+                } else {
+                    "It leaves the queue and never starts."
+                },
             );
-            ui.add(Label::new(weak(text)).wrap());
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel it for good").clicked() {
+                if theme::action(ui, "Cancel it for good").clicked() {
                     decided = Some(true);
                 }
-                if ui.button("Keep it").clicked() {
+                if theme::outline(ui, "Keep it").clicked() {
                     decided = Some(false);
                 }
             });
@@ -794,19 +646,42 @@ impl Dashboard {
         if let Some(confirmed) = decided {
             self.cancelling = None;
             if confirmed {
-                self.command(Command::Send(Request::Cancel { run: id }));
+                self.selected = None;
+                self.send(Request::Cancel { run: id });
             }
         }
     }
 
-    /// Returns why a pending task waits, or the latest outcome of any other task.
-    fn news(&self, run: &Run, task: &Task, now: Timestamp) -> String {
-        let waiting = (task.status == TaskStatus::Pending)
-            .then(|| engine::waiting_reason(&self.state, run, task, now))
-            .flatten();
-        match waiting {
-            Some(wait) => wait.to_string(),
-            None => task.outcome.clone(),
+    /// Returns in a few words what `task` waits for.
+    fn why(&self, run: &Run, task: &Task, now: Timestamp) -> String {
+        let quoted = |id: &str| {
+            let run = id.split('/').next().unwrap_or(id);
+            format!("\u{201c}{}\u{201d}", self.title_of(run))
+        };
+        match engine::waiting_reason(&self.state, run, task, now) {
+            None => "Starts in a moment".to_owned(),
+            Some(Wait::Approval) => "Waits for your OK".to_owned(),
+            Some(Wait::Paused) => "On hold".to_owned(),
+            Some(Wait::Cancelled) => "Cancelled".to_owned(),
+            Some(Wait::Run { run, .. }) => format!("After {}", quoted(&run)),
+            Some(Wait::Start(at)) => moment(at, now),
+            Some(Wait::WindowClosed) => "Its time is over".to_owned(),
+            Some(Wait::Dependency { task, .. }) => format!("After its step \u{201c}{task}\u{201d}"),
+            Some(Wait::Backoff(at)) => format!("Tries again: {}", moment(at, now)),
+            Some(Wait::ProviderHalted { provider, .. }) => {
+                format!("{} needs you", name_of(&provider))
+            }
+            Some(Wait::ProviderPaused { provider, until }) => {
+                let name = name_of(&provider);
+                format!("{name} is out of credit until {}", clock_time(until))
+            }
+            Some(Wait::ProviderBusy { provider, .. }) => {
+                format!("When {} is free", name_of(&provider))
+            }
+            Some(Wait::Workspace { holder, .. } | Wait::Machine { holder }) => {
+                format!("When {} is done", quoted(&holder))
+            }
+            Some(Wait::OutsideProgram(program)) => format!("When you close {program}"),
         }
     }
 }
@@ -821,32 +696,78 @@ impl eframe::App for Dashboard {
     }
 }
 
-/// Returns secondary text.
-fn weak(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(theme::WEAK)
+/// Draws a line of the side bar and returns true if it was clicked.
+fn side_button(ui: &mut Ui, name: &str, chosen: bool) -> bool {
+    let color = if chosen { theme::YELLOW } else { theme::PAPER };
+    let text = theme::strong(name, 16.0).color(color);
+    let button = egui::Button::new(text).frame(false);
+    ui.add(button.min_size(egui::vec2(0.0, 40.0))).clicked()
 }
 
-/// Draws the colored dot in front of a status word.
-fn dot(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
+/// Draws a project in the side bar and returns true if it was clicked.
+fn side_project(ui: &mut Ui, name: &str, state: &str, urgent: bool, chosen: bool) -> bool {
+    let fill = if chosen { theme::PAPER } else { theme::INK };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(14, 12));
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let color = if chosen { theme::INK } else { theme::PAPER };
+        ui.add(egui::Label::new(theme::strong(name, 19.0).color(color)).truncate());
+        if urgent {
+            let badge = egui::Frame::new()
+                .fill(theme::YELLOW)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 1));
+            badge.show(ui, |ui| {
+                ui.add(egui::Label::new(theme::strong(state, 14.5).color(theme::INK)).truncate());
+            });
+        } else {
+            let color = if chosen { theme::GRAY } else { theme::FAINT };
+            ui.add(egui::Label::new(theme::strong(state, 14.5).color(color)).truncate());
+        }
+    });
+    theme::clickable(ui, &shown.response, name, chosen)
 }
 
-/// Draws the button of the main action.
-fn primary(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(Button::new(RichText::new(text).color(theme::ON_ACCENT)).fill(theme::ACCENT))
+/// Returns the name of `provider` for people.
+fn name_of(provider: &str) -> String {
+    match provider {
+        "claude" => "Claude".to_owned(),
+        "codex" => "Codex".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
-/// Returns the color and the word for where `run` stands.
-fn run_stage(run: &Run) -> (Color32, &'static str) {
-    match report::stage(run) {
-        Stage::Unapproved => (theme::WARNING, "Needs approval"),
-        Stage::Working => (theme::ACCENT, "Working"),
-        Stage::Waiting => (theme::WEAK, "Waiting"),
-        Stage::Paused => (theme::WARNING, "Paused"),
-        Stage::NeedsAttention => (theme::ERROR, "Needs attention"),
-        Stage::Done => (theme::SUCCESS, "Finished"),
-        Stage::Cancelled => (theme::WEAK, "Cancelled"),
+/// Returns the task of `run` that matters now: the active one, or the first that isn't done.
+fn current_task(run: &Run) -> Option<&Task> {
+    let mut open = run.tasks.iter();
+    let active = open.find(|task| task.status == TaskStatus::Active);
+    let mut rest = run.tasks.iter();
+    active
+        .or_else(|| rest.find(|task| task.status != TaskStatus::Done))
+        .or(run.tasks.last())
+}
+
+/// Returns the local time of day.
+fn clock_time(at: Timestamp) -> String {
+    let at = TimeZone::system().to_datetime(at);
+    format!("{:02}:{:02}", at.hour(), at.minute())
+}
+
+/// Returns the local day and time, such as `Tomorrow at 08:00`.
+fn moment(at: Timestamp, now: Timestamp) -> String {
+    let zone = TimeZone::system();
+    let (day, today) = (zone.to_datetime(at).date(), zone.to_datetime(now).date());
+    let time = clock_time(at);
+    if day == today {
+        format!("Today at {time}")
+    } else if today.tomorrow().is_ok_and(|tomorrow| day == tomorrow) {
+        format!("Tomorrow at {time}")
+    } else {
+        format!("{} at {time}", day.strftime("%a %-d %b"))
     }
 }
 

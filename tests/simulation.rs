@@ -1469,7 +1469,7 @@ fn failure_holds_back_what_follows() {
     let waiting = run.tasks[0].waiting.as_deref();
     assert_eq!(
         waiting,
-        Some("waiting for run 'first', which needs attention")
+        Some("waiting for handoff 'first', which needs attention")
     );
     let (run, task) = ("first".to_owned(), "a".to_owned());
     request(

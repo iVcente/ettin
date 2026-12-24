@@ -12,7 +12,7 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 
 1. Download `ettin-<version>-setup.exe` from the [latest release](https://github.com/iVcente/ettin/releases/latest) and run it. It needs no administrator. Windows may warn about an unknown publisher, because the installer isn't signed.
 2. Choose your agents on the page that opens. ettin finds Claude Code and Codex by itself.
-3. Press "Add project" and choose a folder. To let agents prove their work, add checks to the project file, see [Files](#files).
+3. Press "+ Add a project" and choose a folder. "How ettin works" explains the rest and offers a small handoff to try. To let agents prove their work, add checks to the project file, see [Files](#files).
 
 **Updates install themselves.** The dashboard looks for a new release when it opens and when you press "Check for updates". It waits until no agent is running, checks the installer against the checksum that GitHub publishes, replaces the programs, and opens the new dashboard. If the new version doesn't start, the old programs and the old database come back. Only programs in `app` update themselves, never those you compiled.
 
@@ -24,7 +24,7 @@ The scheduler, the command line and the dashboard work, proven with simulated ag
 powershell -ExecutionPolicy RemoteSigned -File scripts/demo.ps1
 ```
 
-This opens the dashboard with two simulated runs that wait for approval. Everything stays in `target/demo`. Press "Stop after current work" before you close the window, or the demo scheduler keeps running.
+This opens the dashboard with two simulated handoffs that wait for your OK. Everything stays in `target/demo`. Press "Stop after current work" in the settings before you close the window, or the demo scheduler keeps running.
 
 ## Let an agent use it
 
@@ -32,14 +32,21 @@ Tell Claude Code or Codex to "use ettin". ettin adds a short skill to both, whic
 
 A night without you looks like this:
 
-1. Tick "Start runs automatically" at the project on the left, and "Start with Windows" in the settings, once.
+1. In the settings, tick the project below "Start new handoffs without asking", and tick "Start with Windows", once.
 2. An agent writes a folder of handoffs. `after` in a handoff names the runs that have to succeed first. Runs without it may work at the same time.
 3. `ettin check <folder>` finds mistakes, `ettin submit <folder>` adds all of them or none.
 4. If a run fails, those that build on it wait, and the others go on.
 
 ## Dashboard
 
-`ettin-ui.exe` shows the runs, what each task is waiting for, its attempts, checks and output, and the morning report. It can start the scheduler, approve, pause, resume, cancel and stop. When a task ends without success, you can answer the agent and retry, or accept the work as it is. Closing it changes nothing for the scheduler.
+`ettin-ui.exe` shows one project at a time. The programs call a handoff that was added a run.
+
+- **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
+- **A blue page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, output and a report for each handoff.
+- **"Add a handoff"** asks for a name, a description, who does it and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too. One that comes after another can check its work and send it back once.
+- **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
+
+Closing the window changes nothing for the scheduler.
 
 **Settings:**
 
@@ -50,7 +57,7 @@ A night without you looks like this:
 | Keep the computer awake while there is work | On |
 | Tell agents about ettin | On |
 
-**Each project has the checkbox "Start runs automatically"** on the left of the window. It is off at first, so every run waits for you.
+**Each project has a checkbox below "Start new handoffs without asking"** in the settings. It is off at first, so every handoff waits for you. A handoff that you add in the window starts without another question.
 
 **Only the dashboard can approve a run or switch on the automatic start.** The scheduler checks which program asks for it and refuses all others, so an agent can't approve its own work by calling the command line or the pipe. Approval covers exactly the plan that was on the screen. A program under your Windows account could still click in the window or edit the database, so this prevents accidents, not attacks.
 

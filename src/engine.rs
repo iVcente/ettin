@@ -25,10 +25,10 @@ const LAUNCH_FAILURES: u32 = 3;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EngineError {
     /// There is no such run.
-    #[error("there is no run '{0}'")]
+    #[error("there is no handoff '{0}'")]
     UnknownRun(String),
     /// There is no such task.
-    #[error("run '{run}' has no task '{task}'")]
+    #[error("handoff '{run}' has no task '{task}'")]
     UnknownTask {
         /// The run.
         run: String,
@@ -42,10 +42,12 @@ pub enum EngineError {
     #[error("{0}")]
     BadChoice(String),
     /// The ID belongs to a different plan.
-    #[error("run '{0}' already exists with a different plan, submit the new plan under a new ID")]
+    #[error(
+        "handoff '{0}' already exists with a different plan, submit the new plan under a new ID"
+    )]
     DifferentPlan(String),
     /// The approval was given for another plan.
-    #[error("the approval doesn't match the stored plan of run '{0}'")]
+    #[error("the approval doesn't match the stored plan of handoff '{0}'")]
     ApprovalMismatch(String),
     /// Only tasks that ended without success can be retried.
     #[error("task '{task}' is {status}, so there is nothing to try again")]
@@ -67,16 +69,16 @@ pub enum EngineError {
         status: TaskStatus,
     },
     /// Nothing can be done with a cancelled run.
-    #[error("run '{0}' was cancelled, submit the work under a new ID")]
+    #[error("handoff '{0}' was cancelled, submit the work under a new ID")]
     Cancelled(String),
     /// What a run waits for only matters before it starts.
-    #[error("run '{0}' has already started, so its place can't change")]
+    #[error("handoff '{0}' has already started, so its place can't change")]
     Started(String),
     /// Instructions can only be changed for a run with one task.
-    #[error("run '{0}' has several tasks, submit a new handoff instead")]
+    #[error("handoff '{0}' has several tasks, submit a new handoff instead")]
     SeveralTasks(String),
     /// Runs that wait for each other would never start.
-    #[error("run '{0}' would wait for itself")]
+    #[error("handoff '{0}' would wait for itself")]
     Circle(String),
 }
 
@@ -152,7 +154,7 @@ impl fmt::Display for Wait {
             Self::Approval => write!(f, "waiting for approval"),
             Self::Paused => write!(f, "the run is paused"),
             Self::Cancelled => write!(f, "the run was cancelled"),
-            Self::Run { run, stage } => write!(f, "waiting for run '{run}', which {stage}"),
+            Self::Run { run, stage } => write!(f, "waiting for handoff '{run}', which {stage}"),
             Self::Start(at) => write!(f, "starts at {}", local(*at)),
             Self::WindowClosed => {
                 write!(f, "the time window is over, a new approval opens it again")

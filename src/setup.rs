@@ -3,10 +3,11 @@
 //! Only the dashboard uses this. A command for it would let an agent widen its own access.
 
 use crate::adapter;
-use crate::config::{AdapterKind, Home};
+use crate::config::{AdapterKind, Home, Project};
 use crate::files;
-use crate::handoff;
-use crate::model::Ending;
+use crate::handoff::{self, Handoff, HandoffTask};
+use crate::model::{Ending, Machine};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -128,6 +129,11 @@ pub fn write_settings(home: &Home, providers: &BTreeMap<String, Choice>) -> Resu
 /// Returns an ID for the project in `folder`, which is the name of the folder where possible.
 pub fn suggest_id(folder: &Path) -> String {
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    shorten(&name, handoff::MAX_ID_LENGTH)
+}
+
+/// Returns `name` with everything that an ID can't have replaced, at most `length` long.
+fn shorten(name: &str, length: usize) -> String {
     let mut id = String::new();
     for character in name.chars() {
         if handoff::is_id_character(character) {
@@ -136,10 +142,7 @@ pub fn suggest_id(folder: &Path) -> String {
             id.push('-');
         }
     }
-    id.trim_matches('-')
-        .chars()
-        .take(handoff::MAX_ID_LENGTH)
-        .collect()
+    id.trim_matches('-').chars().take(length).collect()
 }
 
 /// The first `project.toml` of a project.
@@ -177,6 +180,136 @@ pub fn add_project(home: &Home, id: &str, folder: &Path) -> Result<PathBuf, Setu
     let help = "# Add the commands that prove the work, see \"Files\" in the README of ettin.\n";
     write_new(&file, &format!("{help}{}", toml::to_string(&project)?))?;
     Ok(file)
+}
+
+/// A handoff as a person describes it in the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wish {
+    /// The project.
+    pub project: String,
+    /// What to call it.
+    pub title: String,
+    /// The instructions for the agent.
+    pub brief: String,
+    /// The provider that does it.
+    pub provider: String,
+    /// The runs that have to succeed first.
+    pub after: Vec<String>,
+    /// The time before which it doesn't start.
+    pub start_at: Option<Timestamp>,
+    /// The task whose work it checks, as `run/task`.
+    pub checks: Option<String>,
+}
+
+impl Wish {
+    /// Returns the handoff called `id` that does this in `project`.
+    ///
+    /// The agent may use every folder of the project, but one that checks other work only reads.
+    pub fn handoff(&self, id: String, project: &Project) -> Handoff {
+        let folders: Vec<String> = project.workspaces.keys().cloned().collect();
+        let (read, write) = if self.checks.is_some() {
+            (folders, Vec::new())
+        } else {
+            (Vec::new(), folders)
+        };
+        let task = HandoffTask {
+            id: "work".to_owned(),
+            provider: self.provider.clone(),
+            brief: self.brief.clone(),
+            depends_on: Vec::new(),
+            read,
+            write,
+            // Checks are mostly builds and tests.
+            machine: if project.checks.is_empty() {
+                Machine::Light
+            } else {
+                Machine::Heavy
+            },
+            criteria: Vec::new(),
+            checks: project.checks.keys().cloned().collect(),
+            reviews: self.checks.clone(),
+            model: None,
+            effort: None,
+        };
+        Handoff {
+            id,
+            project: self.project.clone(),
+            title: self.title.clone(),
+            window_hours: None,
+            documents: Vec::new(),
+            after: self.after.clone(),
+            start_at: self.start_at.map(|time| time.to_string()),
+            snapshot: Vec::new(),
+            tasks: vec![task],
+        }
+    }
+}
+
+/// Returns an ID made from `title` that isn't `taken` yet.
+pub fn free_id(title: &str, taken: impl Fn(&str) -> bool) -> String {
+    // The number at the end needs some room.
+    let words = shorten(title, handoff::MAX_ID_LENGTH - 5).to_lowercase();
+    let base = if handoff::id_problem(&words).is_some() {
+        "handoff".to_owned()
+    } else {
+        words
+    };
+    let numbered = (2_u32..).map(|number| format!("{base}-{number}"));
+    let mut names = std::iter::once(base.clone()).chain(numbered);
+    names.find(|name| !taken(name)).unwrap_or(base)
+}
+
+/// The ID of the project for the first try.
+pub const PRACTICE: &str = "practice";
+
+/// Creates the project for the first try next to the folder of `home`, unless it is there.
+///
+/// # Errors
+///
+/// Returns an error if the folder or the project can't be created.
+pub fn add_practice(home: &Home) -> Result<(), SetupError> {
+    if home.project_file(PRACTICE).exists() {
+        return Ok(());
+    }
+    let folder = home.path().with_file_name("ettin-practice");
+    std::fs::create_dir_all(&folder)?;
+    add_project(home, PRACTICE, &folder).map(|_| ())
+}
+
+/// Returns the two small handoffs of the first try, for one or two `providers`.
+///
+/// The second one checks the first one, which shows how agents work together.
+pub fn practice(providers: &[String], id: impl Fn(&str) -> String) -> Vec<(String, Wish)> {
+    let Some(first) = providers.first() else {
+        return Vec::new();
+    };
+    let (poem, check) = (id("practice-poem"), id("practice-check"));
+    let wish = |title: &str, brief: &str, provider: &String| Wish {
+        project: PRACTICE.to_owned(),
+        title: title.to_owned(),
+        brief: brief.to_owned(),
+        provider: provider.clone(),
+        after: Vec::new(),
+        start_at: None,
+        checks: None,
+    };
+    let write = wish(
+        "Write a poem about a giant",
+        "Write four short lines about a giant with two heads that can't agree on dinner. Save them as \
+        poem.txt and replace the file if it exists.",
+        first,
+    );
+    let look = Wish {
+        after: vec![poem.clone()],
+        checks: Some(format!("{poem}/work")),
+        ..wish(
+            "Check the poem",
+            "Read poem.txt. It has to have exactly four lines, and both heads have to appear. Report \
+            what is wrong and change nothing.",
+            providers.get(1).unwrap_or(first),
+        )
+    };
+    vec![(poem, write), (check, look)]
 }
 
 /// Returns the names of folders that tools generate in the kind of project that `folder` holds.

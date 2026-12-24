@@ -11,7 +11,7 @@ use crate::host;
 use crate::ipc::{self, Reply, Request};
 use crate::model::State;
 use crate::scheduler;
-use crate::setup::{self, Agent, Choice, Search};
+use crate::setup::{self, Agent, Choice, Search, Wish};
 use crate::store::{Store, StoreError};
 use crate::update::{Installation, Package, UpdateError, Version};
 use std::collections::BTreeMap;
@@ -33,6 +33,14 @@ const OUTPUT_LIMIT: u64 = 32 * 1024;
 pub enum Command {
     /// Send a request to the scheduler.
     Send(Request),
+    /// Send several requests that belong together, up to the first one that fails.
+    Change(Vec<Request>),
+    /// Add what a person described, and approve it at once.
+    Add(Wish),
+    /// Add a complete handoff, which still needs an approval.
+    AddText(String),
+    /// Add the project and the handoffs for a first try.
+    Practice,
     /// Start the scheduler in the background.
     StartScheduler,
     /// Look for agents on this computer.
@@ -123,6 +131,8 @@ pub struct Options {
     pub starts_with_windows: Option<bool>,
     /// The IDs of all projects.
     pub projects: Vec<String>,
+    /// The names of all providers.
+    pub providers: Vec<String>,
 }
 
 /// News for the window.
@@ -144,6 +154,10 @@ pub enum Update {
     Files(AttemptFiles),
     /// A command was carried out.
     Success(String),
+    /// What a person filled in is saved, so its page can close.
+    Saved,
+    /// Handoffs were added to this project.
+    Added(String),
     /// Something failed.
     Failure(String),
 }
@@ -311,6 +325,11 @@ impl Worker {
             preferences: self.home.preferences()?,
             starts_with_windows: self.desktop.as_ref().map(Desktop::starts_with_windows),
             projects: self.home.projects(),
+            providers: if self.needs_setup {
+                Vec::new()
+            } else {
+                self.home.settings()?.providers.into_keys().collect()
+            },
         };
         let introduce = options.preferences.introduce_to_agents;
         if self.options.as_ref() != Some(&options) {
@@ -497,6 +516,80 @@ impl Worker {
         }
     }
 
+    /// Sends `request` and returns the answer, or what went wrong.
+    fn ask(&self, request: &Request) -> Result<Reply, String> {
+        match ipc::call(&self.home, request) {
+            Ok(Some(Reply::Error { message, .. })) => Err(message),
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => Err("ettin is not running, so nothing was changed.".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Returns a free ID made from `title`.
+    fn free_id(&self, title: &str) -> Result<String, String> {
+        let state = self.store.as_ref().map(Store::load).transpose();
+        let runs = state
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default()
+            .runs;
+        let taken = |id: &str| runs.keys().any(|known| known.eq_ignore_ascii_case(id));
+        Ok(setup::free_id(title, taken))
+    }
+
+    /// Returns the text of the handoff that `wish` describes.
+    fn write_handoff(&self, id: String, wish: &Wish) -> Result<String, String> {
+        let project = self.home.project(&wish.project);
+        let project = project.map_err(|error| error.to_string())?;
+        toml::to_string(&wish.handoff(id, &project)).map_err(|error| error.to_string())
+    }
+
+    /// Submits what a person described. That person also approves it with this.
+    fn add(&self, wish: &Wish) -> Result<Update, String> {
+        let text = self.write_handoff(self.free_id(&wish.title)?, wish)?;
+        let by = "you".to_owned();
+        let Reply::Submitted { run, .. } = self.ask(&Request::Submit { text, by })? else {
+            return Err("The scheduler gave an unexpected answer.".to_owned());
+        };
+        if run.approved_at.is_none() {
+            self.ask(&Request::Approve {
+                run: run.id,
+                digest: run.digest,
+                choices: BTreeMap::new(),
+            })?;
+        }
+        Ok(Update::Added(run.project))
+    }
+
+    /// Submits a complete handoff.
+    fn add_text(&self, text: String) -> Result<Update, String> {
+        let by = "you".to_owned();
+        match self.ask(&Request::Submit { text, by })? {
+            Reply::Submitted { run, .. } => Ok(Update::Added(run.project)),
+            _ => Err("The scheduler gave an unexpected answer.".to_owned()),
+        }
+    }
+
+    /// Adds the project and the handoffs for a first try.
+    fn add_practice(&self) -> Result<Update, String> {
+        setup::add_practice(&self.home).map_err(|error| error.to_string())?;
+        let settings = self.home.settings().map_err(|error| error.to_string())?;
+        let providers: Vec<String> = settings.providers.into_keys().collect();
+        let ids = [
+            self.free_id("practice-poem")?,
+            self.free_id("practice-check")?,
+        ];
+        let id = |name: &str| ids[usize::from(name != "practice-poem")].clone();
+        let wishes = setup::practice(&providers, id);
+        let texts = wishes
+            .into_iter()
+            .map(|(id, wish)| self.write_handoff(id, &wish));
+        let texts = texts.collect::<Result<_, _>>()?;
+        let by = "ettin".to_owned();
+        self.ask(&Request::SubmitAll { texts, by })?;
+        Ok(Update::Added(setup::PRACTICE.to_owned()))
+    }
+
     /// Carries out a command and reports how it went.
     fn carry_out(&mut self, command: Command) {
         let update = match command {
@@ -515,7 +608,7 @@ impl Worker {
             Command::AddProject { id, folder } => {
                 match setup::add_project(&self.home, &id, &folder) {
                     Ok(file) => Update::Success(format!(
-                        "Handoffs can use the project '{id}' now. Add its checks to {}.",
+                        "Handoffs can use '{id}' now. Add the commands that prove its work to {}.",
                         file.display()
                     )),
                     Err(error) => Update::Failure(error.to_string()),
@@ -549,18 +642,25 @@ impl Worker {
                 self.check_for_update();
                 return;
             }
+            Command::Change(requests) => {
+                let sent = requests
+                    .iter()
+                    .try_for_each(|request| self.ask(request).map(|_| ()));
+                sent.map_or_else(Update::Failure, |()| Update::Saved)
+            }
+            Command::Add(wish) => self.add(&wish).unwrap_or_else(Update::Failure),
+            Command::AddText(text) => self.add_text(text).unwrap_or_else(Update::Failure),
+            Command::Practice => self.add_practice().unwrap_or_else(Update::Failure),
             Command::StartScheduler => {
                 match scheduler::start_background(&self.home, &self.program) {
-                    Ok(_) => Update::Success("The scheduler is running.".to_owned()),
+                    Ok(_) => Update::Success("ettin is running.".to_owned()),
                     Err(error) => Update::Failure(error.to_string()),
                 }
             }
-            Command::Send(request) => match ipc::call(&self.home, &request) {
-                Ok(Some(Reply::Error { message, .. })) => Update::Failure(message),
-                Ok(Some(Reply::Done { message })) => Update::Success(message),
-                Ok(Some(_)) => return,
-                Ok(None) => Update::Failure("The scheduler is not running.".to_owned()),
-                Err(error) => Update::Failure(error.to_string()),
+            Command::Send(request) => match self.ask(&request) {
+                Ok(Reply::Done { message }) => Update::Success(message),
+                Ok(_) => return,
+                Err(error) => Update::Failure(error),
             },
         };
         self.send(update);

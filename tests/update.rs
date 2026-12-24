@@ -249,7 +249,8 @@ fn dashboard_updates_between_attempts() {
         }
     };
     wait_for_text("Version 99.0.0 is ready");
-    wait_for_text("working on busy/a/1");
+    // Another run waits for a person, which matters more than the one that is working.
+    wait_for_text("1 wants to start");
     // A few rounds of the background thread, in which it must not touch anything.
     thread::sleep(Duration::from_secs(2));
     assert!(setup.is_untouched());
