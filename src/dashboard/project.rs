@@ -49,7 +49,8 @@ impl Dashboard {
         contents: impl FnOnce(&mut Self, &mut Ui),
     ) {
         let [claude, codex] = self.moods(need);
-        let place = ui.max_rect();
+        // Without the bars that already took their part at the edges.
+        let place = ui.available_rect_before_wrap();
         let used = theme::scroll_page(ui, Tone::Loud, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
             contents(self, ui);
@@ -57,7 +58,7 @@ impl Dashboard {
         });
         let width = giant_width(used.width());
         // The giant leaves when the page needs its corner.
-        if used.bottom() < place.bottom() - giant_height(width) + 40.0 {
+        if used.bottom() < place.bottom() - giant_height(width) + 64.0 {
             self.art.giant(ui, claude, codex, place, width);
         }
     }

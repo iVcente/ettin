@@ -43,6 +43,7 @@ Source: "{#Source}\ettin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\ettin-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Source}\OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\ettin-ui.exe"

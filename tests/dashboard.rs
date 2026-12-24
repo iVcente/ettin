@@ -419,10 +419,13 @@ fn people_can_add_and_move_handoffs() {
     picture(&mut window, "form");
     click(&mut window, "Add to the queue");
     wait_for_text(&mut window, "1 working");
-    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 2);
+    wait_for_state(&mut window, &fixture, |state| {
+        let run = state.runs.get("shorten-the-readme");
+        run.is_some_and(|run| run.approved_at.is_some())
+    });
     let runs = saved(&fixture).runs;
     let readme = &runs["shorten-the-readme"];
-    assert!(readme.approved_at.is_some() && readme.after.is_empty());
+    assert!(readme.after.is_empty());
     assert_eq!(readme.tasks[0].spec.brief, "Half as long.");
 
     add(

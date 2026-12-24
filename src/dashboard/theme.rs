@@ -2,12 +2,15 @@
 //!
 //! Every color has a named role here. No other module spells one out.
 
-use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+use egui::epaint::text::{FontTweak, VariationCoords};
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, FontData, FontFamily, FontId, Frame, Label,
     Layout, Margin, Response, RichText, Stroke, TextEdit, TextStyle, Ui, Visuals, vec2,
 };
 use std::path::PathBuf;
+
+/// Instrument Sans in all weights. Its license is next to the file.
+const FONT: &[u8] = include_bytes!("../../assets/font/InstrumentSans.ttf");
 
 /// Text on bright surfaces, and the bar with the projects.
 pub const INK: Color32 = Color32::from_rgb(0x15, 0x14, 0x0F);
@@ -190,7 +193,9 @@ pub fn strong(text: impl Into<String>, size: f32) -> RichText {
 
 /// Draws a title that wraps.
 pub fn title(ui: &mut Ui, text: impl Into<String>, size: f32) -> Response {
-    ui.add(Label::new(strong(text, size).line_height(Some(size * 1.12))).wrap())
+    let text = strong(text, size).line_height(Some(size * 1.12));
+    // Large letters look too far apart without this.
+    ui.add(Label::new(text.extra_letter_spacing(size * -0.025)).wrap())
 }
 
 /// Draws the question of a page, which gets smaller the longer it is.
@@ -316,30 +321,37 @@ pub fn from_right<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// Adds the fonts of Windows. Without them the ones inside the program are used.
+/// Adds the font of the window, with the ones of Windows for letters that it lacks.
 fn install_fonts(context: &egui::Context) {
-    let folder = std::env::var_os("WINDIR").map_or_else(PathBuf::new, PathBuf::from);
-    let family = |family, priority| InsertFontFamily { family, priority };
-    let strong = || FontFamily::Name(STRONG.into());
     let mut fonts = egui::FontDefinitions::default();
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    fonts.families.insert(strong(), fallback);
-    context.set_fonts(fonts);
-    for (file, target) in [
-        ("segoeui.ttf", FontFamily::Proportional),
-        ("seguisb.ttf", strong()),
+    let inside = fonts.families[&FontFamily::Proportional].clone();
+    let folder = std::env::var_os("WINDIR").map_or_else(PathBuf::new, PathBuf::from);
+    for (family, weight, file) in [
+        (FontFamily::Proportional, 400.0, "segoeui.ttf"),
+        (FontFamily::Name(STRONG.into()), 600.0, "seguisb.ttf"),
     ] {
+        let name = format!("Instrument Sans {weight}");
+        let tweak = FontTweak {
+            coords: VariationCoords::new([(b"wght", weight)]),
+            ..FontTweak::default()
+        };
+        let data = FontData::from_static(FONT).tweak(tweak);
+        fonts.font_data.insert(name.clone(), data.into());
+        let mut names = vec![name];
         match std::fs::read(folder.join("Fonts").join(file)) {
-            Ok(bytes) => context.add_font(FontInsert::new(
-                file,
-                FontData::from_owned(bytes),
-                vec![family(target, FontPriority::Highest)],
-            )),
+            Ok(bytes) => {
+                let data = FontData::from_owned(bytes);
+                fonts.font_data.insert(file.to_owned(), data.into());
+                names.push(file.to_owned());
+            }
             Err(error) => {
-                tracing::warn!(%error, file, "Could not read a font, using the one inside the program.");
+                tracing::warn!(%error, file, "Could not read a font, so rare letters may be missing.");
             }
         }
+        names.extend(inside.iter().cloned());
+        fonts.families.insert(family, names);
     }
+    context.set_fonts(fonts);
 }
 
 /// Applies the look to `context`.

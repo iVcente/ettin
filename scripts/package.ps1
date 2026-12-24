@@ -23,7 +23,7 @@ if ($built -ne 0) { throw 'The build failed.' }
 
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 [void][IO.Directory]::CreateDirectory($stage)
-foreach ($file in "$release\ettin.exe", "$release\ettin-ui.exe", "$root\README.md", "$root\LICENSE") { Copy-Item -LiteralPath $file -Destination $stage }
+foreach ($file in "$release\ettin.exe", "$release\ettin-ui.exe", "$root\README.md", "$root\LICENSE", "$root\assets\font\OFL.txt") { Copy-Item -LiteralPath $file -Destination $stage }
 $said = & "$stage\ettin.exe" --version
 if ($said -ne "ettin $version") { throw "The program calls itself '$said' instead of 'ettin $version'." }
 & $compiler /Qp "/DVersion=$version" "/DSource=$stage" "/DOutput=$root\dist" "$PSScriptRoot\installer.iss"
