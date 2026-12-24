@@ -148,7 +148,8 @@ fn arrange(items: &[Item], lanes: usize) -> Places {
         let (time, index) = open.remove(ready.unwrap_or(0));
         let item = &items[index];
         if let Some(time) = time.filter(|_| time > last_time) {
-            let first = free.iter().copied().max().unwrap_or(places.now);
+            // There is always room before a time, so that a clip can be dragged there.
+            let first = free.iter().copied().max().unwrap_or(0).max(places.now + 1);
             free.fill(first);
             places.times.push((first, time));
             last_time = Some(time);
@@ -736,6 +737,18 @@ mod tests {
         let same = dropped(&items, &places, 2, 0, places.left(2) + CLIP.x / 2.0);
         assert_eq!(same.after, ["b"]);
         assert_eq!(same.checks.as_deref(), Some("b"));
+    }
+
+    /// Checks that a clip can be dragged in front of the only time.
+    #[test]
+    fn times_leave_room_before_them() {
+        let mut late = item("late", 0, &[]);
+        late.start_at = Some("2026-12-24T23:00:00Z".parse().unwrap());
+        let items = [late];
+        let places = arrange(&items, 1);
+        assert_eq!((places.now, places.columns[0]), (0, 1));
+        let place = dropped(&items, &places, 0, 0, places.left(0) + CLIP.x / 2.0);
+        assert_eq!(place.start_at, None);
     }
 
     /// Checks that a circle in the form doesn't hang the window.
