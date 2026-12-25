@@ -559,7 +559,8 @@ impl Dashboard {
         let panel = CentralPanel::default().frame(Frame::new().fill(theme::VIOLET));
         panel.show(ui, |ui| {
             Tone::Calm.apply(ui);
-            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let area = ScrollArea::vertical().auto_shrink(false);
+            area.show_viewport(ui, |ui, view| {
                 let top = Margin {
                     bottom: 8,
                     ..Margin::symmetric(44, 32)
@@ -580,6 +581,15 @@ impl Dashboard {
                 }
                 let below = Frame::new().inner_margin(Margin::symmetric(44, 20));
                 below.show(ui, |ui| self.show_below(ui, project, now));
+                if self.selected.is_some() {
+                    // A shorter panel would otherwise pull the whole page down. There is never more
+                    // empty room than the longest panel needed.
+                    let own = ui.min_rect();
+                    self.reach = self.reach.max(own.height());
+                    ui.expand_to_include_y(own.top() + view.max.y.min(self.reach));
+                } else {
+                    self.reach = 0.0;
+                }
             });
         });
     }

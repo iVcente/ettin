@@ -399,6 +399,8 @@ pub enum Icon {
     Copy,
     /// A bin.
     Bin,
+    /// An X.
+    Cross,
 }
 
 /// Draws a small button with a picture. Its `name` appears below the pointer.
@@ -431,6 +433,10 @@ pub fn icon(ui: &mut Ui, icon: Icon, name: &str) -> Response {
             painter.rect_stroke(sheet, 2, line, inside);
             let behind = vec![at(-5.0, 4.0), at(-7.0, 4.0), at(-7.0, -8.0), at(3.0, -8.0)];
             painter.add(egui::Shape::line(behind, line));
+        }
+        Icon::Cross => {
+            painter.line_segment([at(-5.0, -5.0), at(5.0, 5.0)], line);
+            painter.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], line);
         }
         Icon::Bin => {
             painter.line_segment([at(-8.0, -5.0), at(8.0, -5.0)], line);

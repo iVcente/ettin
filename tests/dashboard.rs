@@ -622,7 +622,7 @@ fn people_can_add_and_move_handoffs() {
     click(&mut window, "Timeline");
     window.set_size(egui::vec2(1280.0, 1500.0));
     click(&mut window, "Write the usage guide");
-    wait_for_text(&mut window, "The plan");
+    wait_for_text(&mut window, "Instructions");
     picture(&mut window, "history");
     stop(&mut window, server);
 }
@@ -1120,7 +1120,7 @@ fn handoffs_can_run_side_by_side() {
     picture(&mut window, "parallel-timeline");
     click(&mut window, "Add the sounds");
     wait_for_text(&mut window, "It runs at the same time as others.");
-    wait_for_text(&mut window, "The same folder was also in use by");
+    wait_for_text(&mut window, "Ran next to");
     picture(&mut window, "parallel-details");
     fs::write(gate, "").unwrap();
     stop(&mut window, server);
@@ -1414,5 +1414,120 @@ fn a_full_timeline_scrolls_smoothly() {
     assert!(place.left() > 352.0 && place.right() < 1280.0, "{place:?}");
     click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 10);
+    stop(&mut window, server);
+}
+
+/// Checks that the panel keeps its places while a person clicks from one handoff to the next, also if the
+/// page is scrolled and one of them has much less to show.
+#[test]
+fn the_panel_stays_where_it_is() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let quick = task("a", "claude", "write = ['code']", "");
+    let long = quick.replace("Do a.", &"Do a.\n\n".repeat(30));
+    let criteria = task(
+        "a",
+        "claude",
+        "write = ['code']\ncriteria = ['old-files-load']",
+        "",
+    );
+    for (run, title, work) in [
+        ("done", "Finished one", &long),
+        ("rules", "One with rules", &criteria),
+        ("plain", "Plain one", &quick),
+        ("skipped", "Skipped one", &quick),
+        ("stops", "Stopping one", &quick),
+        ("last", "Last one", &quick),
+    ] {
+        submit(&mut scheduler, &named(run, title, work));
+        common::approve(&mut scheduler, run);
+        let later = fixture.clock.now() + jiff::SignedDuration::from_secs(1);
+        fixture.clock.advance_to(later);
+        if run == "done" {
+            fixture.finish(&mut scheduler);
+        }
+    }
+    for (run, row) in [("skipped", false), ("stops", true)] {
+        let run = run.to_owned();
+        scheduler.handle(ipc::Request::Pause { run, row }).unwrap();
+    }
+    let place = ettin::engine::Arrangement {
+        after: vec!["rules".to_owned()],
+        ..Default::default()
+    };
+    let project = "alpha".to_owned();
+    for request in [
+        ipc::Request::SetStopped {
+            project,
+            stopped: true,
+        },
+        ipc::Request::Arrange {
+            run: "last".to_owned(),
+            provider: None,
+            place,
+        },
+    ] {
+        let reply = scheduler.handle(request).unwrap();
+        assert!(matches!(reply, ipc::Reply::Done { .. }), "{reply:?}");
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    window.set_size(egui::vec2(1800.0, 860.0));
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "5 waiting");
+    let places = |window: &Harness<'_, Dashboard>| {
+        [
+            "Add a time",
+            "Copy the report",
+            "Model",
+            "May edit",
+            "Instructions",
+        ]
+        .map(|label| {
+            let found = window.get_all_by_label(label).next().unwrap();
+            found.rect().min
+        })
+    };
+    let open = |window: &mut Harness<'_, Dashboard>, title: &str| {
+        // Without click(), which would scroll the page itself.
+        window.get_by_role_and_label(Role::Button, title).click();
+        window.run_steps(10);
+        picture(window, &format!("still-{}", title.replace(' ', "-")));
+        // The title of the panel, next to the name of the clip.
+        assert_eq!(window.get_all_by_label(title).count(), 2, "{title}");
+        picture(window, &format!("still-{}", title.replace(' ', "-")));
+    };
+    open(&mut window, "Finished one");
+    let first = places(&window);
+    let titles = [
+        "Plain one",
+        "Skipped one",
+        "Stopping one",
+        "Last one",
+        "One with rules",
+        "Finished one",
+    ];
+    for title in titles {
+        open(&mut window, title);
+        assert_eq!(places(&window), first, "{title}");
+    }
+
+    // The long one lets the page scroll further than the others would.
+    window.hover_at(egui::pos2(900.0, 780.0));
+    window.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -90.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    window.run_steps(30);
+    let scrolled = places(&window);
+    assert!(scrolled[0].y < first[0].y - 50.0, "{scrolled:?}");
+    for title in titles {
+        open(&mut window, title);
+        assert_eq!(places(&window), scrolled, "{title}");
+    }
     stop(&mut window, server);
 }

@@ -72,8 +72,20 @@ impl Dashboard {
             (Some(at), true) => format!("Started without asking: {}.", moment(at, now)),
             (Some(at), false) => format!("You said yes: {}.", moment(at, now)),
         };
-        theme::note(ui, format!("Added by {}. {how}", run.submitted_by));
-        self.show_neighbors(ui, run);
+        let mut about = format!("Added by {}. {how}", run.submitted_by);
+        if !run.is_over() {
+            if run.parallel && run.row.is_none() {
+                about += " It runs at the same time as others.";
+            }
+            about += match run.control {
+                RunControl::Barrier => " It is on hold, and nothing behind it in its row starts.",
+                RunControl::Paused => " It is on hold, and its row goes on without it.",
+                RunControl::Active | RunControl::Cancelled => "",
+            };
+        }
+        // It is always one line, so that the cards are at the same place for every handoff.
+        let color = theme::Tone::of(ui).weak();
+        ui.add(Label::new(RichText::new(about).color(color)).truncate());
         ui.add_space(12.0);
         for task in &run.tasks {
             self.show_step(ui, run, task, now);
@@ -81,7 +93,7 @@ impl Dashboard {
         }
     }
 
-    /// Says which other runs come before `run` or worked next to it.
+    /// Draws facts about the other runs that come before `run` or worked next to it.
     fn show_neighbors(&mut self, ui: &mut Ui, run: &Run) {
         let known = |id: &&String| self.state.runs.contains_key(*id);
         let before: Vec<String> = run.after.iter().filter(known).cloned().collect();
@@ -91,30 +103,16 @@ impl Dashboard {
             .flat_map(|attempt| engine::neighbors(&self.state, attempt).into_keys())
             .collect();
         let near: Vec<String> = near.into_iter().collect();
-        let mut sentences = Vec::new();
-        if run.parallel && run.row.is_none() && !run.is_over() {
-            sentences.push("It runs at the same time as others.".to_owned());
-        }
-        for (words, ids) in [
-            ("It comes after", &before),
-            ("The same folder was also in use by", &near),
-        ] {
+        for (words, ids) in [("Comes after", &before), ("Ran next to", &near)] {
             if !ids.is_empty() {
                 let names = ids.iter().map(|id| quoted(&self.title_of(id)));
-                sentences.push(format!("{words} {}.", names.collect::<Vec<_>>().join(", ")));
+                let names = names.collect::<Vec<_>>().join(", ");
+                plan::fact(ui, words, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        self.show_mentions(ui, &names, ids, |piece| RichText::new(piece));
+                    });
+                });
             }
-        }
-        if run.is_held() && !run.is_over() {
-            sentences.push(match run.control {
-                RunControl::Barrier => {
-                    "It is on hold, and nothing behind it in its row starts.".to_owned()
-                }
-                _ => "It is on hold, and its row goes on without it.".to_owned(),
-            });
-        }
-        if !sentences.is_empty() {
-            let all = [before, near].concat();
-            self.note_mentions(ui, &sentences.join(" "), &all);
         }
     }
 
@@ -158,15 +156,15 @@ impl Dashboard {
     /// Draws what a person can do with `run` as a whole, from the right to the left.
     fn show_actions(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let possible = self.is_online() && !run.is_over();
-        if possible && theme::icon(ui, Icon::Bin, "Cancel this handoff").clicked() {
-            self.cancelling = Some(run.id.clone());
-        }
+        // The one that every handoff has comes first, so that it never moves.
         if theme::icon(ui, Icon::Copy, "Copy the report").clicked() {
             ui.ctx().copy_text(report::render(&self.state, run, now));
         }
-        if !possible {
+        if !self.is_online() || run.is_over() {
             return;
+        }
+        if theme::icon(ui, Icon::Bin, "Cancel this handoff").clicked() {
+            self.cancelling = Some(run.id.clone());
         }
         if run.is_held() {
             if theme::icon(ui, Icon::Play, "Continue").clicked() {
@@ -194,32 +192,20 @@ impl Dashboard {
             theme::on_card(ui, |ui| {
                 self.show_work(ui, run, task, now);
                 if open {
-                    title(ui, "The plan");
-                    plan::show_task(ui, task, None);
+                    title(ui, "Instructions");
+                    show_brief(ui, task);
                 }
             });
             return;
         }
-        // Before there is anything to tell, the plan fills both sides.
-        let fresh = task.attempts == 0;
         theme::columns(ui, 2, |ui, column| {
-            theme::on_card(ui, |ui| match (column, fresh) {
-                (0, _) => {
+            theme::on_card(ui, |ui| {
+                if column == 0 {
                     self.show_work(ui, run, task, now);
-                    if fresh {
-                        ui.add_space(8.0);
-                        plan::show_facts(ui, task, None);
-                    }
-                }
-                (_, true) => {
+                } else {
                     ui.label(theme::strong("Instructions", 19.0));
                     ui.add_space(4.0);
-                    plan::show_brief(ui, task);
-                }
-                (_, false) => {
-                    ui.label(theme::strong("The plan", 19.0));
-                    ui.add_space(4.0);
-                    plan::show_task(ui, task, None);
+                    show_brief(ui, task);
                 }
             });
         });
@@ -294,6 +280,15 @@ impl Dashboard {
             TaskStatus::Active => false,
             _ => true,
         };
+        if open {
+            // What every handoff has comes first, so that it is always at the same place.
+            ui.add_space(8.0);
+            plan::show_basics(ui, task, None);
+            self.show_neighbors(ui, run);
+            if task.attempts > 0 || says_more {
+                title(ui, "What came of it");
+            }
+        }
         if says_more {
             markdown::show(ui, &task.outcome);
         }
@@ -522,6 +517,12 @@ fn paint_hold(ui: &Ui, area: egui::Rect, stops: bool) {
     painter.add(egui::Shape::line(way, line));
     let head = vec![end + vec2(-4.0, -4.0), end, end + vec2(4.0, -4.0)];
     painter.add(egui::Shape::line(head, line));
+}
+
+/// Draws the instructions of `task`, and below them what else it has to follow.
+fn show_brief(ui: &mut Ui, task: &Task) {
+    plan::show_brief(ui, task);
+    plan::show_rules(ui, task);
 }
 
 /// Returns the first `most` lines of `text`, and says how many follow.

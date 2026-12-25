@@ -83,12 +83,14 @@ impl Dashboard {
                 if theme::action(ui, "Add a handoff").clicked() {
                     self.open_form(project);
                 }
+                // In this row it doesn't move the timeline when a person starts or stops the project.
+                ui.add_space(12.0);
+                self.note_stopped(ui, project);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(Label::new(theme::strong(project, 46.0)).truncate());
                 });
             });
         });
-        self.note_stopped(ui, project);
         if !needs.is_empty() {
             let text = match needs.len() {
                 1 => "Something here needs you".to_owned(),

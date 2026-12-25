@@ -12,13 +12,14 @@ const NAMES: f32 = 120.0;
 /// Draws what `task` is allowed to do and its instructions, and lets a person change the `choice` that is
 /// still open to one of the models.
 pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
-    show_facts(ui, task, choice);
+    show_basics(ui, task, choice);
+    show_rules(ui, task);
     fact(ui, "Instructions", |_| {});
     show_brief(ui, task);
 }
 
-/// Draws what `task` is allowed to do like show_task(), without its instructions.
-pub(super) fn show_facts(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
+/// Draws what every task has: its model and its folders. It lets a person change the model like show_task().
+pub(super) fn show_basics(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
     let spec = &task.spec;
     ui.set_width(ui.available_width());
     let machine = match spec.machine {
@@ -39,28 +40,28 @@ pub(super) fn show_facts(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelCho
             ui.add(Label::new(format!("{}{machine}", task.choice)).wrap());
         }),
     }
-    let mut line = |label: &str, text: String| {
-        fact(ui, label, |ui| {
-            ui.add(Label::new(text).wrap().selectable(true));
-        });
-    };
-    if !spec.depends_on.is_empty() {
-        line("Starts after", spec.depends_on.join(", "));
-    }
     for workspace in &spec.workspaces {
         let access = match workspace.access {
             Access::Read => "May read",
             Access::Write => "May edit",
         };
-        line(access, workspace.path.display().to_string());
+        line(ui, access, workspace.path.display().to_string());
+    }
+}
+
+/// Draws what only some tasks have: what they come after, their checks and when they are done.
+pub(super) fn show_rules(ui: &mut Ui, task: &Task) {
+    let spec = &task.spec;
+    if !spec.depends_on.is_empty() {
+        line(ui, "Starts after", spec.depends_on.join(", "));
     }
     for (name, check) in &spec.checks {
         let command = format!("{} {}", check.program.display(), check.args.join(" "));
-        line(&format!("Check {name}"), command);
+        line(ui, &format!("Check {name}"), command);
     }
     if !spec.criteria.is_empty() {
         let criteria = spec.criteria.iter().map(|id| sentence(id));
-        line("Done when", criteria.collect::<Vec<_>>().join("\n"));
+        line(ui, "Done when", criteria.collect::<Vec<_>>().join("\n"));
     }
 }
 
@@ -76,8 +77,15 @@ pub(super) fn show_brief(ui: &mut Ui, task: &Task) {
     });
 }
 
+/// Draws a fact that is only a `text`.
+fn line(ui: &mut Ui, name: &str, text: String) {
+    fact(ui, name, |ui| {
+        ui.add(Label::new(text).wrap().selectable(true));
+    });
+}
+
 /// Draws a fact with its `name` on the left.
-fn fact(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
+pub(super) fn fact(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         ui.scope(|ui| {
             ui.set_width(NAMES);

@@ -45,7 +45,13 @@ use timeline::{Reveal, Scroll};
 use times::TimeDialog;
 
 /// How long a message about something that worked stays.
-const NOTICE_TIME: Duration = Duration::from_secs(8);
+const NOTICE_TIME: Duration = Duration::from_secs(6);
+
+/// How long a message takes to appear and to go away.
+const FADE_TIME: Duration = Duration::from_millis(200);
+
+/// The width of the side bar.
+const SIDE: f32 = 224.0;
 
 /// What the window shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +86,7 @@ enum Tab {
     Change,
 }
 
-/// A message at the bottom of the window.
+/// A message that floats over the page.
 #[derive(Debug)]
 struct Notice {
     /// What to say.
@@ -189,6 +195,8 @@ pub struct Dashboard {
     selected: Option<String>,
     /// Whether that panel was opened just now and should come into view.
     unfolded: bool,
+    /// How long the page of the timeline was at most since a panel opened.
+    reach: f32,
     /// What that panel shows.
     tab: Tab,
     /// The run whose details are on the screen right now.
@@ -269,6 +277,7 @@ impl Dashboard {
             watched: None,
             selected: None,
             unfolded: false,
+            reach: 0.0,
             tab: Tab::Details,
             shown: None,
             scroll: Scroll::default(),
@@ -589,13 +598,13 @@ impl Dashboard {
     pub fn show(&mut self, ui: &mut Ui) {
         let now = self.clock.now();
         self.shown = None;
-        self.show_notice(ui);
         if self.needs_setup {
             self.paper_page(ui, Tone::Loud, Self::show_setup);
+            self.show_notice(ui.ctx());
             return;
         }
         Panel::left("projects")
-            .exact_size(224.0)
+            .exact_size(SIDE)
             .resizable(false)
             .show_separator_line(false)
             .frame(
@@ -621,6 +630,7 @@ impl Dashboard {
         self.show_removing(ui.ctx());
         self.show_project_dialog(ui.ctx());
         self.show_time_dialog(ui.ctx(), now);
+        self.show_notice(ui.ctx());
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -643,8 +653,8 @@ impl Dashboard {
         })
     }
 
-    /// Draws the latest message at the bottom.
-    fn show_notice(&mut self, ui: &mut Ui) {
+    /// Draws the latest message. It floats over the page, so that nothing below it moves.
+    fn show_notice(&mut self, context: &egui::Context) {
         let Some(notice) = &self.notice else {
             return;
         };
@@ -652,30 +662,70 @@ impl Dashboard {
         let named = runs.filter(|id| notice.text.contains(&format!("andoff '{id}'")));
         let named: Vec<String> = named.cloned().collect();
         let text = self.with_titles(&notice.text);
-        let failed = notice.failed;
+        let age = notice.since.elapsed();
+        let mut opacity = age.div_duration_f32(FADE_TIME).min(1.0);
+        if !notice.failed {
+            let left = NOTICE_TIME.saturating_sub(age);
+            opacity = opacity.min(left.div_duration_f32(FADE_TIME));
+        }
+        if opacity < 1.0 {
+            context.request_repaint();
+        } else if !notice.failed {
+            context.request_repaint_after(NOTICE_TIME.saturating_sub(age + FADE_TIME));
+        }
+        let fill = if notice.failed {
+            theme::RED
+        } else {
+            theme::INK
+        };
         let frame = egui::Frame::new()
-            .fill(theme::PAPER)
-            .inner_margin(egui::Margin::symmetric(24, 12));
-        let bar = Panel::bottom("notice").frame(frame);
-        let closed = bar.show(ui, |ui| {
-            Tone::Paper.apply(ui);
-            ui.horizontal(|ui| {
-                let color = if failed { theme::RED } else { theme::INK };
-                let room = ui.available_width() - 90.0;
-                ui.scope(|ui| {
-                    ui.set_max_width(room);
-                    ui.horizontal_wrapped(|ui| {
-                        self.show_mentions(ui, &text, &named, |piece| {
-                            theme::strong(piece, 16.0).color(color)
-                        });
-                    });
-                });
-                theme::from_right(ui, |ui| theme::link(ui, "Close").clicked())
-            })
-            .inner
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, theme::PAPER.gamma_multiply(0.25)))
+            .corner_radius(14)
+            .inner_margin(egui::Margin {
+                left: 18,
+                right: 4,
+                top: 4,
+                bottom: 4,
+            });
+        let screen = context.content_rect();
+        // The side bar has no room for it, so it stands in the middle of the page.
+        let side = if self.needs_setup { 0.0 } else { SIDE };
+        let most = (screen.width() - side - 140.0).min(640.0);
+        let area = egui::Area::new(egui::Id::unique("notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(side / 2.0, -20.0));
+        let shown = area.show(context, |ui| {
+            ui.set_opacity(opacity);
+            let bar = frame.show(ui, |ui| {
+                Tone::Calm.apply(ui);
+                ui.horizontal(|ui| {
+                    let look = |piece: &str| theme::strong(piece, 15.0).color(theme::PAPER);
+                    // The row gets its height first, so that everything stands in its middle.
+                    ui.set_min_height(40.0);
+                    let font = theme::strong_font(15.0);
+                    let galley = ui.painter().layout(text.clone(), font, theme::PAPER, most);
+                    ui.allocate_ui_with_layout(
+                        galley.size() + egui::vec2(2.0, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| self.show_mentions(ui, &text, &named, look),
+                    );
+                    theme::icon(ui, theme::Icon::Cross, "Close").clicked()
+                })
+                .inner
+            });
+            bar.inner
         });
-        if closed.inner {
+        if shown.inner {
             self.notice = None;
+        } else if shown.response.contains_pointer()
+            && age > FADE_TIME
+            && let Some(notice) = &mut self.notice
+        {
+            // Nobody has to hurry while they read it.
+            notice.since = Instant::now()
+                .checked_sub(FADE_TIME)
+                .unwrap_or(notice.since);
         }
     }
 
