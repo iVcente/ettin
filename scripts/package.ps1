@@ -1,6 +1,7 @@
 <#
  Build the programs and the installer, which updates use too. Nothing is uploaded.
  The result is dist\ettin-<version>-setup.exe, the name that updates look for.
+ The test builds in target\debug are deleted at the end, so the next one takes longer.
  It needs Inno Setup 6, for example from: winget install JRSoftware.InnoSetup
 #>
 $ErrorActionPreference = 'Stop'
@@ -29,5 +30,9 @@ if ($said -ne "ettin $version") { throw "The program calls itself '$said' instea
 & $compiler /Qp "/DVersion=$version" "/DSource=$stage" "/DOutput=$root\dist" "$PSScriptRoot\installer.iss"
 if ($LASTEXITCODE -ne 0) { throw 'The installer could not be compiled.' }
 $installer = "$root\dist\ettin-$version-setup.exe"
+# Cargo never removes old test builds, which grew to more than 60 GB in three days
+$ErrorActionPreference = 'Continue'
+cargo clean --profile dev --manifest-path (Join-Path $root 'Cargo.toml')
+$ErrorActionPreference = 'Stop'
 Write-Host "Wrote $installer"
 Write-Host "SHA-256 $((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower())"
