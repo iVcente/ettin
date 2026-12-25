@@ -739,6 +739,8 @@ impl Dashboard {
         let builder = UiBuilder::new().max_rect(inside);
         let found = ui.scope_builder(builder, |ui| {
             ui.style_mut().always_scroll_the_only_direction = true;
+            // It would pull the timeline back whenever that gets longer and scrolls at the same time.
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
             let mut area = ScrollArea::horizontal()
                 .id_salt("lanes")
                 .auto_shrink(false)

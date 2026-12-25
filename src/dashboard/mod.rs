@@ -297,6 +297,11 @@ impl Dashboard {
         self.caller.clone()
     }
 
+    /// Returns the state that the window shows, which can be a moment behind the saved one.
+    pub fn shown_state(&self) -> &State {
+        &self.state
+    }
+
     /// Returns whether there should be an icon next to the clock.
     pub fn wants_tray(&self) -> bool {
         self.options.preferences.keep_in_tray || self.hidden

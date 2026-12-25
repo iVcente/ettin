@@ -159,7 +159,7 @@ fn type_into(harness: &mut Harness<'_, Dashboard>, role: Role, label: &str, text
     harness.run_steps(3);
 }
 
-/// Draws the window until the saved state fits `condition`.
+/// Draws the window until the saved state fits `condition` and the window shows it.
 #[track_caller]
 fn wait_for_state(
     harness: &mut Harness<'_, Dashboard>,
@@ -167,7 +167,8 @@ fn wait_for_state(
     condition: impl Fn(&State) -> bool,
 ) {
     let started = Instant::now();
-    while !condition(&saved(fixture)) {
+    // A click on what the window still shows from before could hit something else.
+    while !condition(&saved(fixture)) || !condition(harness.state().shown_state()) {
         if started.elapsed() > PATIENCE {
             give_up(harness, "the state never fit");
         }
@@ -804,12 +805,9 @@ fn automatic_start_can_be_taken_back() {
     menu(&mut window, "beta", "Project settings");
     for wanted in [true, false, true, false] {
         choose_automatic(&mut window);
-        common::wait_for(|| {
-            let projects = saved(&fixture).projects;
-            projects
-                .get("beta")
-                .is_some_and(|project| project.automatic)
-                == wanted
+        wait_for_state(&mut window, &fixture, |state| {
+            let beta = state.projects.get("beta");
+            beta.is_some_and(|project| project.automatic) == wanted
         });
         // The message has to agree with what was saved.
         let news = if wanted {
@@ -1123,6 +1121,64 @@ fn handoffs_can_run_side_by_side() {
     wait_for_text(&mut window, "The same folder was also in use by");
     picture(&mut window, "parallel-details");
     fs::write(gate, "").unwrap();
+    stop(&mut window, server);
+}
+
+/// Checks that a long history keeps its place while a new handoff is put on the timeline.
+#[test]
+fn the_timeline_stays_where_it_is() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    for run in ["one", "two", "three", "four", "five", "six"] {
+        submit(
+            &mut scheduler,
+            &named(run, run, &task("a", "claude", "", "")),
+        );
+        common::approve(&mut scheduler, run);
+        fixture.finish(&mut scheduler);
+        let later = fixture.clock.now() + jiff::SignedDuration::from_mins(1);
+        fixture.clock.advance_to(later);
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    let left = |window: &Harness<'_, Dashboard>, title: &str| {
+        let clip = window.get_by_role_and_label(Role::Button, title);
+        clip.rect().left()
+    };
+    let (first, last) = (left(&window, "one"), left(&window, "six"));
+    assert!(first < 0.0 && last > 300.0, "{first} {last}");
+    click(&mut window, "Add a handoff");
+    type_into(&mut window, Role::TextInput, "Name", "Seven");
+    type_into(
+        &mut window,
+        Role::MultilineTextInput,
+        "Description",
+        "```script\n[[attempt]]\ncheck = ['build']\n```",
+    );
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    assert_eq!(left(&window, "six"), last);
+    click(&mut window, "Add it here");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs.get("seven").is_some_and(|run| run.is_done())
+    });
+    wait_for_text(&mut window, "Nothing to do");
+    window.run_steps(5);
+    picture(&mut window, "seventh");
+    // The line for now is where it was, with the new one in front of it.
+    assert_eq!(left(&window, "Seven"), last);
+    // Dragging beside the clips shows what is further back.
+    let start = egui::pos2(1100.0, 230.0);
+    window.drag_at(start);
+    window.run_steps(1);
+    window.hover_at(start + egui::vec2(150.0, 0.0));
+    window.run_steps(2);
+    window.drop_at(start + egui::vec2(150.0, 0.0));
+    window.run_steps(3);
+    assert!(left(&window, "Seven") > last + 100.0);
+    picture(&mut window, "scrolled");
     stop(&mut window, server);
 }
 
