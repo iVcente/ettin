@@ -27,17 +27,16 @@ impl Dashboard {
     fn show_computer_settings(&self, ui: &mut Ui, commands: &mut Vec<Command>) {
         let options = &self.options;
         let preferences = &options.preferences;
-        ui.add_enabled_ui(options.starts_with_windows.is_some(), |ui| {
-            let hint = if options.starts_with_windows.is_some() {
-                "Agents can then add work even if you never opened this window."
-            } else {
-                "Only an installed ettin can do this."
-            };
-            let value = options.starts_with_windows.unwrap_or_default();
-            if let Some(value) = theme::switch(ui, "Start with Windows", hint, value) {
-                commands.push(Command::StartWithWindows(value));
-            }
-        });
+        let possible = options.starts_with_windows.is_some();
+        let hint = if possible {
+            "Agents can then add work even if you never opened this window."
+        } else {
+            "Only an installed ettin can do this."
+        };
+        let title = "Start with Windows";
+        let value = options.starts_with_windows.unwrap_or_default();
+        let started = theme::switch_if(ui, possible, title, hint, value);
+        commands.extend(started.map(Command::StartWithWindows));
         let hint = "Closing the window leaves an icon next to the clock. Right-click it to quit, with or \
             without stopping the agents.";
         let title = "Keep in tray when closed";

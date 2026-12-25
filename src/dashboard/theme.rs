@@ -318,6 +318,29 @@ pub fn choice(ui: &mut Ui, text: &str, chosen: bool) -> bool {
     button(ui, text, 16.0, vec2(0.0, 40.0), looks).clicked()
 }
 
+/// Draws a switch between `tabs`, the last of which is on the left if `ui` begins at the right. Returns
+/// the one that is open afterwards.
+pub fn tabs<T: Copy + PartialEq, const N: usize>(ui: &mut Ui, tabs: [(&str, T); N], open: T) -> T {
+    let mut next = open;
+    let frame = Frame::new()
+        .fill(DEEP)
+        .corner_radius(12)
+        .inner_margin(Margin::same(4));
+    frame.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (name, tab) in tabs {
+            let on = Look::filled(PAPER, INK);
+            let off = Look::filled(DEEP, PAPER);
+            let below = Look::filled(VIOLET, PAPER);
+            let looks = if tab == open { [on, on] } else { [off, below] };
+            if button(ui, name, 16.0, vec2(84.0, 42.0), looks).clicked() {
+                next = tab;
+            }
+        }
+    });
+    next
+}
+
 /// Returns true if the pointer is on the widget that `ui` draws next.
 fn is_next_hovered(ui: &Ui) -> bool {
     let known = ui.ctx().read_response(ui.next_auto_id());
@@ -345,29 +368,6 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
         tint(ui, link.rect.expand2(vec2(5.0, 3.0)), 6, color);
     }
     link
-}
-
-/// Draws one of several choices next to each other or below each other, and returns true if it was
-/// clicked.
-pub fn option(ui: &mut Ui, title: &str, hint: &str, chosen: bool) -> bool {
-    let tone = Tone::of(ui);
-    let (fill, text, edge) = if chosen {
-        (PAPER, INK, PAPER)
-    } else {
-        (Color32::TRANSPARENT, tone.text(), tone.line())
-    };
-    let frame = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(2.0, edge))
-        .inner_margin(Margin::symmetric(18, 12))
-        .corner_radius(CornerRadius::same(12));
-    let shown = frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(strong(title, 18.0).color(text));
-        ui.add(Label::new(RichText::new(hint).size(15.0).color(text)).wrap());
-    });
-    clickable(ui, &shown.response, title, chosen, (12, text)).clicked()
 }
 
 /// Makes a drawn `area` a button called `name`.
@@ -414,13 +414,24 @@ pub fn list(id: impl egui::AsIdSalt, selected: &str) -> ComboBox<'static> {
 
 /// Draws a checkbox called `title` with a `hint` below. Returns the new value if it was clicked.
 pub fn switch(ui: &mut Ui, title: &str, hint: &str, value: bool) -> Option<bool> {
+    switch_if(ui, true, title, hint, value)
+}
+
+/// Draws a checkbox like switch(), which only works while it is `enabled`.
+pub fn switch_if(ui: &mut Ui, enabled: bool, title: &str, hint: &str, value: bool) -> Option<bool> {
     let mut value = value;
-    let changed = checkbox(ui, &mut value, strong(title, 17.0)).changed();
-    if !hint.is_empty() {
-        note(ui, hint);
-    }
+    let changed = ui.scope(|ui| {
+        if !enabled {
+            ui.disable();
+        }
+        let changed = checkbox(ui, &mut value, strong(title, 17.0)).changed();
+        if !hint.is_empty() {
+            note(ui, hint);
+        }
+        changed
+    });
     ui.add_space(8.0);
-    changed.then_some(value)
+    changed.inner.then_some(value)
 }
 
 /// Draws a checkbox without anything else.

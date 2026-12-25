@@ -8,7 +8,7 @@ use crate::adapter::{self, Job, Session};
 use crate::claim::{self, Claim};
 use crate::clock::{Clock, minutes};
 use crate::config::{ConfigError, Home, Preferences, Provider, Settings};
-use crate::engine::{self, EngineError};
+use crate::engine::{self, Arrangement, EngineError};
 use crate::evidence;
 use crate::files;
 use crate::handoff::{self, Plan, Refused};
@@ -702,12 +702,33 @@ impl Scheduler {
                 )
             }
             // The pipe only lets the dashboard through with this one.
-            Request::Arrange { run, place } => {
+            Request::Add { text, place } => return self.add(text, place),
+            // The pipe only lets the dashboard through with this one.
+            Request::Arrange {
+                run,
+                provider,
+                place,
+            } => {
+                let known = provider.map(|name| {
+                    let known = self.settings.providers.get(&name);
+                    (known.map(Provider::default_choice), name)
+                });
+                if let Some((None, name)) = &known {
+                    let problem = format!("there is no provider '{name}'");
+                    return Ok(Reply::error(ErrorCode::NotFound, problem));
+                }
                 let message = format!("Handoff '{run}' has a new place.");
-                (
-                    self.commit(|state| engine::arrange(state, &run, place))?,
-                    message,
-                )
+                let place = |state: &mut State| {
+                    // Both happen or none, and it can't start in between.
+                    let mut after = state.clone();
+                    if let Some((Some(default), name)) = known {
+                        engine::move_to(&mut after, &run, &name, default, &limits)?;
+                    }
+                    engine::arrange(&mut after, &run, place)?;
+                    *state = after;
+                    Ok(())
+                };
+                (self.commit(place)?, message)
             }
             // The pipe only lets the dashboard through with this one.
             Request::Revise {
@@ -878,6 +899,28 @@ impl Scheduler {
         }
         let view = |plan: &Plan| report::view(&after, &after.runs[&plan.run.id], now);
         Ok(Ok((created, plans.iter().map(view).collect())))
+    }
+
+    /// Submits the handoff in `text` for the person in front of the window, who also approves it.
+    fn add(&mut self, text: String, mut place: Arrangement) -> Result<Reply, StoreError> {
+        let now = self.clock.now();
+        let run = match self.submit(&[text], "you", false)? {
+            Ok((_, mut runs)) => runs.remove(0),
+            Err(reply) => return Ok(reply),
+        };
+        place.name(&run.id);
+        let choices = BTreeMap::new();
+        let done = self.commit(|state| {
+            engine::arrange(state, &run.id, place)?;
+            engine::approve(state, &run.id, &run.digest, &choices, now)
+        })?;
+        Ok(match done {
+            Ok(()) => Reply::Submitted {
+                created: true,
+                run: report::view(&self.state, &self.state.runs[&run.id], now),
+            },
+            Err(error) => refusal(&error),
+        })
     }
 
     /// Reads several handoffs and returns their plans, each one after those that it waits for.

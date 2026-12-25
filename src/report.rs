@@ -402,20 +402,12 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
     text
 }
 
-/// Tells an agent which other runs change the same folders as `task`, or as the work it reviews.
+/// Tells an agent which other runs change the same folders as `task`.
 fn describe_neighbors(state: &State, run: &Run, task: &Task) -> String {
     let own = format!("{}/{}", run.id, task.spec.id);
-    let reviewed = task.spec.reviews.as_ref().map(|name| {
-        if name.contains('/') {
-            name.clone()
-        } else {
-            format!("{}/{name}", run.id)
-        }
-    });
     let concerned = |attempt: &&Attempt| {
         let name = format!("{}/{}", attempt.run, attempt.task);
-        // Earlier attempts of the reviewed work left their files behind too.
-        (name == own && attempt.is_open()) || Some(name) == reviewed
+        name == own && attempt.is_open()
     };
     let attempts = state.attempts.values().filter(concerned);
     let runs = attempts.flat_map(|attempt| engine::neighbors(state, attempt).into_keys());
@@ -425,19 +417,12 @@ fn describe_neighbors(state: &State, run: &Run, task: &Task) -> String {
     }
     let title = |id: &String| state.runs.get(id).map(|run| format!("- {}", run.title));
     let titles: Vec<String> = runs.iter().filter_map(title).collect();
-    let mut text = format!(
+    format!(
         "The user lets these handoffs change the same folders at the same time:\n\n{}\n\nChanges that \
         don't belong to your task are theirs, even if they look unfinished. Don't undo or fix them. Read \
         a file again right before you edit it, and keep edits small.",
         titles.join("\n")
-    );
-    if reviewed.is_some() {
-        text.push_str(
-            " Judge only the work that you review. A problem in the work of another handoff is `minor`, \
-            and the description says whose it is.",
-        );
-    }
-    text
+    )
 }
 
 /// Returns the instructions for a fresh agent that works on `task`.
@@ -481,15 +466,6 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
         section("Decided since then", format!("{rule}\n\n{directions}"));
     }
     section("Acceptance criteria", list(spec.criteria.clone()));
-    if let Some(reviewed) = &spec.reviews {
-        let rule = format!(
-            "This task reviews the work of the task `{reviewed}`. Don't fix anything yourself. Report \
-            every problem that has to be fixed as a finding with the severity `blocking`, and the work \
-            goes back with it. The status is about the review: `done` once you looked at everything, \
-            also when you reject the work."
-        );
-        section("Review", rule);
-    }
     section("Other agents", describe_neighbors(state, run, task));
     if !spec.checks.is_empty() {
         let names = spec.checks.keys().map(|name| format!("`{name}`")).collect();

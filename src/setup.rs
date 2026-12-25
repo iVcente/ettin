@@ -7,7 +7,6 @@ use crate::config::{AdapterKind, Home, Project};
 use crate::files;
 use crate::handoff::{self, Handoff, HandoffTask};
 use crate::model::{Ending, Machine, ModelChoice};
-use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -200,12 +199,6 @@ pub struct Wish {
     pub provider: String,
     /// The runs that have to succeed first.
     pub after: Vec<String>,
-    /// The time before which it doesn't start.
-    pub start_at: Option<Timestamp>,
-    /// Whether it runs next to others.
-    pub parallel: bool,
-    /// The task whose work it checks, as `run/task`.
-    pub checks: Option<String>,
     /// The model, as far as the person chose one.
     pub choice: ModelChoice,
 }
@@ -213,21 +206,15 @@ pub struct Wish {
 impl Wish {
     /// Returns the handoff called `id` that does this in `project`.
     ///
-    /// The agent may use every folder of the project, but one that checks other work only reads.
+    /// The agent may use every folder of the project.
     pub fn handoff(&self, id: String, project: &Project) -> Handoff {
-        let folders: Vec<String> = project.workspaces.keys().cloned().collect();
-        let (read, write) = if self.checks.is_some() {
-            (folders, Vec::new())
-        } else {
-            (Vec::new(), folders)
-        };
         let task = HandoffTask {
             id: "work".to_owned(),
             provider: self.provider.clone(),
             brief: self.brief.clone(),
             depends_on: Vec::new(),
-            read,
-            write,
+            read: Vec::new(),
+            write: project.workspaces.keys().cloned().collect(),
             // Checks are mostly builds and tests.
             machine: if project.checks.is_empty() {
                 Machine::Light
@@ -236,7 +223,6 @@ impl Wish {
             },
             criteria: Vec::new(),
             checks: project.checks.keys().cloned().collect(),
-            reviews: self.checks.clone(),
             model: self.choice.model.clone(),
             effort: self.choice.effort.clone(),
         };
@@ -247,8 +233,8 @@ impl Wish {
             window_hours: None,
             documents: Vec::new(),
             after: self.after.clone(),
-            start_at: self.start_at.map(|time| time.to_string()),
-            parallel: self.parallel,
+            start_at: None,
+            parallel: false,
             snapshot: Vec::new(),
             tasks: vec![task],
         }
@@ -300,9 +286,6 @@ pub fn practice(providers: &[String], id: impl Fn(&str) -> String) -> Vec<(Strin
         brief: brief.to_owned(),
         provider: provider.clone(),
         after: Vec::new(),
-        start_at: None,
-        parallel: false,
-        checks: None,
         choice: ModelChoice::default(),
     };
     let write = wish(
@@ -313,11 +296,10 @@ pub fn practice(providers: &[String], id: impl Fn(&str) -> String) -> Vec<(Strin
     );
     let look = Wish {
         after: vec![poem.clone()],
-        checks: Some(format!("{poem}/work")),
         ..wish(
             "Check the poem",
-            "Read poem.txt. It has to have exactly four lines, and both heads have to appear. Report \
-            what is wrong and change nothing.",
+            "Read poem.txt. It has to have exactly four lines, and both heads have to appear. Correct \
+            what is wrong.",
             providers.get(1).unwrap_or(first),
         )
     };

@@ -40,9 +40,6 @@ pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoi
     if !spec.depends_on.is_empty() {
         line("Starts after", spec.depends_on.join(", "));
     }
-    if let Some(target) = &spec.reviews {
-        line("Reviews", format!("{target}, and can reopen it once"));
-    }
     for workspace in &spec.workspaces {
         let access = match workspace.access {
             Access::Read => "May read",

@@ -1,6 +1,6 @@
 //! The settings of one project: how its handoffs start, its group, and how to remove it.
 
-use super::{Dashboard, Page, theme};
+use super::{Dashboard, theme};
 use crate::engine;
 use crate::ipc::Request;
 use egui::{Id, Modal, TextEdit, Ui};
@@ -146,9 +146,8 @@ impl Dashboard {
             self.removing = None;
             if confirmed {
                 // The backend must not hold files that are about to move.
-                if matches!(self.page, Page::Handoff(_)) {
-                    self.page = Page::Project;
-                }
+                self.selected = None;
+                self.shown = None;
                 self.watch_selection();
                 self.send(Request::RemoveProject { project });
             }

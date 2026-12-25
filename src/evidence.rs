@@ -247,7 +247,7 @@ pub fn gaps(
             ));
         }
     }
-    if result.status != ClaimedStatus::Done || result.is_rejection(spec) {
+    if result.status != ClaimedStatus::Done {
         return Ok(gaps);
     }
     for criterion in &spec.criteria {

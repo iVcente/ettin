@@ -6,6 +6,7 @@
 use crate::adapter::{self, Model, Step};
 use crate::config::{Home, Preferences, Provider};
 use crate::desktop::Desktop;
+use crate::engine::Arrangement;
 use crate::evidence::{self, CheckRecord};
 use crate::files;
 use crate::host;
@@ -37,7 +38,7 @@ pub enum Command {
     /// Send several requests that belong together, up to the first one that fails.
     Change(Vec<Request>),
     /// Add what a person described, and approve it at once.
-    Add(Wish),
+    Add(Wish, Arrangement),
     /// Add a complete handoff, which still needs an approval.
     AddText(String),
     /// Add the project and the handoffs for a first try.
@@ -628,19 +629,11 @@ impl Worker {
     }
 
     /// Submits what a person described. That person also approves it with this.
-    fn add(&self, wish: &Wish) -> Result<Update, String> {
+    fn add(&self, wish: &Wish, place: Arrangement) -> Result<Update, String> {
         let text = self.write_handoff(self.free_id(&wish.title)?, wish)?;
-        let by = "you".to_owned();
-        let Reply::Submitted { run, .. } = self.ask(&Request::Submit { text, by })? else {
+        let Reply::Submitted { run, .. } = self.ask(&Request::Add { text, place })? else {
             return Err("The scheduler gave an unexpected answer.".to_owned());
         };
-        if run.approved_at.is_none() {
-            self.ask(&Request::Approve {
-                run: run.id,
-                digest: run.digest,
-                choices: BTreeMap::new(),
-            })?;
-        }
         Ok(Update::Added(run.project, None))
     }
 
@@ -750,7 +743,7 @@ impl Worker {
                     .try_for_each(|request| self.ask(request).map(|_| ()));
                 sent.map_or_else(Update::Failure, |()| Update::Saved)
             }
-            Command::Add(wish) => self.add(&wish).unwrap_or_else(Update::Failure),
+            Command::Add(wish, place) => self.add(&wish, place).unwrap_or_else(Update::Failure),
             Command::AddText(text) => self.add_text(text).unwrap_or_else(Update::Failure),
             Command::Practice => self.add_practice().unwrap_or_else(Update::Failure),
             Command::StartScheduler => {

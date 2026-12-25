@@ -42,12 +42,12 @@ A night without you looks like this:
 `ettin-ui.exe` shows one project at a time. The programs call a handoff that was added a run.
 
 - **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
-- **A violet page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, what the agent did and a report for each handoff.
-- **"Add a handoff"** asks for a name, a description, who does it, with which model, and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too.
-- **"Check this work"** on a handoff adds a second one that only reads and compares the result with the instructions. If it finds a problem, the work goes back once to be fixed.
-- **"Run at the same time as others"** lets a handoff start without waiting, even with the same agent and in the same folder. ettin doesn't keep such handoffs apart, so plan them for different files. Checks in the same folder still run one after the other.
+- **A violet page doesn't.** It shows the timeline of the project, with attempts, checks, what the agent did and a report for each handoff.
+- **"Add a handoff"** asks for a name, a description, who does it and with which model. Then you drag it to its place on the timeline. The description can be pasted or come from a file. A complete handoff in TOML works too.
+- **The timeline** has a lane for each agent, with finished handoffs left of "Now". Drag a handoff to change the order or the agent. Drag it to the row below and it runs at the same time, even with the same agent and in the same folder. ettin doesn't keep such handoffs apart, so plan them for different files. Checks in the same folder still run one after the other. It shows the order, not how long something takes.
+- **"Add a time"** puts a line on the timeline. What you drag behind it waits until then.
+- **A click on a handoff** opens it below the timeline, with a tab for everything about it and one to change it as long as it hasn't started.
 - **The model and the effort** come from the first of these that says something: the handoff, your choice when you let it start, `config.toml`, and the settings of Claude Code or Codex.
-- **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
 
 **Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (keep agents working)" and "Quit (stop all agents)". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
 
@@ -166,7 +166,7 @@ title = "Fix the loader"
 window_hours = 10            # optional, counted from the start of the first task
 after = ["example-000"]      # optional, runs that have to succeed first
 start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
-snapshot = ["code"]          # optional, saves the uncommitted state right before the run for reviewers
+snapshot = ["code"]          # optional, saves the uncommitted state right before the run, to compare with
 documents = ["planning/loader.md"] # optional, copied into the run and readable by every task
 
 [[task]]
@@ -182,10 +182,9 @@ checks = ["build"]
 [[task]]
 id = "review"
 provider = "codex"
-brief = "Review the fix."
+brief = "Review the fix and correct what is wrong."
 depends_on = ["fix"]
-reviews = "fix"              # blocking technical findings send the work back once
-read = ["code"]
+write = ["code"]
 ```
 
 Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.

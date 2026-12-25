@@ -34,7 +34,7 @@ start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
 parallel = true              # optional, only if the user wants it, see "Order"
 window_hours = 10            # optional, no new work starts later than this after the run began
 documents = ["planning/loader.md"] # optional, every task can read a copy
-snapshot = ["code"]          # optional, saves the state before the run for reviewers
+snapshot = ["code"]          # optional, saves the state before the run, to compare with
 
 [[task]]
 id = "fix"
@@ -53,26 +53,26 @@ What to do, what to leave alone, and which documents to read first.
 id = "review"
 provider = "codex"
 depends_on = ["fix"]
-reviews = "fix"              # blocking findings send the work back once, "run/task" for an earlier run
-read = ["code"]
+write = ["code"]
 brief = '''
-Review the fix. Compare with before/code.diff in the workspace "documents".
+Review the fix and correct what is wrong. Compare with before/code.diff in the workspace "documents".
 '''
 ```
 
 - **Brief**: nobody can answer questions while an agent works. Write down every decision, the scope, and what is out of scope.
 - **What agents can do**: Claude Code reads, searches, edits and creates files. It has no shell, so it can't delete, rename or run anything except the checks of its task. Give such work to Codex, which has a shell without network.
 - **Checks** may write files. What a check changes doesn't count as work, but anything the agent edits after a check makes that check run again.
+- **Reviews** are ordinary tasks or runs. Say in the brief what to look at, and whether the agent fixes what it finds or only reports it. Give it `write` or `read` to match. Nothing goes back to the first agent by itself.
 - **Machine**: `heavy` for builds, editors and tests, one at a time. `quiet` for measurements that need the computer alone. `light` for everything else.
 - **Documents** are copied when you submit. Later edits change nothing, so submit when they are final. Name them as `name` or `name/path/to/file`, with the names listed below. The agents find them in the workspace `documents` under the same path.
-- **Snapshot** needs a Git repository. Right before the run begins ettin saves `before/<workspace>.diff` with the uncommitted changes, `before/<workspace>-status.txt`, and new text files in `before/<workspace>-new`. Use it whenever a later task reviews the work.
+- **Snapshot** needs a Git repository. Right before the run begins ettin saves `before/<workspace>.diff` with the uncommitted changes, `before/<workspace>-status.txt`, and new text files in `before/<workspace>-new`. Use it whenever a later task checks the work.
 - A changed handoff needs a new `id`. Submitting the same one again finds the existing run.
 
 ## Order: what may run at the same time
 
 - Runs without `after` may work at the same time and in any order. ettin only keeps two agents from using the same workspace while one of them edits it, runs one session per provider, and one heavy task at a time.
 - `parallel = true` lets a run start without waiting for others that use the same provider or workspace. **Only set it when the user asks for parallel work.** ettin doesn't keep such runs apart, so give each one its own files and name them in the brief, together with those that belong to the others. Their checks in the same folder take turns, but see the unfinished work of the others. `quiet` tasks still get the machine for themselves.
-- **If a run builds on another, or edits the same workspace, chain them with `after`.** Otherwise the second can edit files between the work of the first and its review.
+- **If a run builds on another, or edits the same workspace, chain them with `after`.** The second can then also check the work of the first, if its brief says so.
 - Without `parallel`, only runs with separate workspaces and providers work side by side, such as code for one agent and art for another.
 - `after` can name runs of the same batch or older ones. If a run fails, those that wait for it stay in the queue until it is fixed. Unrelated runs go on.
 - A task gets the summary of the runs in `after`, but only sees their files if it has the workspace.

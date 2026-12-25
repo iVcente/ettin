@@ -1,19 +1,21 @@
 //! The timeline: one lane per agent, one clip per handoff, in the order in which they start.
 //!
-//! It shows an order and not a scale, since nobody knows how long an agent will take. Handoffs that run
-//! at the same time stand below each other.
+//! It shows an order and not a scale, since nobody knows how long an agent will take. What is over
+//! stands left of the line for now. The clips of one row take turns, and rows run at the same time.
 
+use super::mentions::quoted;
 use super::needs::Need;
 use super::project::{color_of, step_of};
-use super::{Command, Dashboard, Mood, View, current_task, duration, moment, name_of, theme};
+use super::{Command, Dashboard, Mood, Notice, current_task, duration, moment, name_of, theme};
 use crate::engine::Arrangement;
 use crate::ipc::Request;
-use crate::model::TaskStatus;
+use crate::model::{Phase, Run, RunControl, TaskStatus};
 use egui::{
-    Align2, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Label, Margin, Pos2, Rect,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Align2, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use jiff::Timestamp;
+use std::collections::{BTreeMap, BTreeSet};
 use theme::Tone;
 
 /// The size of a clip.
@@ -22,28 +24,43 @@ const CLIP: egui::Vec2 = vec2(188.0, 104.0);
 const GAP: f32 = 16.0;
 /// The extra room for the line of a time.
 const MARK: f32 = 18.0;
-/// The height of a lane with one row.
-const LANE: f32 = 140.0;
-/// The height that every further row adds to a lane.
+/// The height from one row to the next.
 const ROW: f32 = CLIP.y + 12.0;
+/// The room above the first row of a lane.
+const ABOVE: f32 = 18.0;
+/// The room below the last row of a lane, where a clip can be dropped to get a row of its own.
+const BELOW: f32 = 46.0;
 /// The height above the lanes, for the times.
 const TOP: f32 = 40.0;
 /// The width of the heads on the left.
 const HEADS: f32 = 128.0;
+/// Where the line for now stands at first, as a part of the width.
+const CENTER: f32 = 0.4;
+/// How many finished clips stand below each other at most.
+const STACK: usize = 3;
+/// How close to the edge a clip has to be dragged to scroll.
+const EDGE: f32 = 36.0;
 
-/// The handoff in the form while a person picks what comes before it.
+/// The new handoff that a person puts on the timeline.
 #[derive(Debug, Clone)]
-pub(super) struct Extra {
-    /// The run that is changed, or `None` for a new one.
-    pub run: Option<String>,
+pub(super) struct Draft {
     /// Its name.
     pub title: String,
     /// Who does it.
     pub provider: String,
-    /// The runs that were picked.
-    pub after: Vec<String>,
-    /// Whether it runs next to others.
-    pub parallel: bool,
+    /// Its place, in which an empty ID stands for it.
+    pub place: Arrangement,
+}
+
+/// What the timeline is used for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Use<'a> {
+    /// To look at handoffs and to move them.
+    Plan,
+    /// To find a place for a new handoff.
+    Place(&'a Draft),
+    /// To pick what comes before this run.
+    Pick(&'a str),
 }
 
 /// What a person did on the timeline.
@@ -51,14 +68,54 @@ pub(super) struct Extra {
 pub(super) enum Click {
     /// A clip was clicked.
     Clip(String),
-    /// A clip was dragged to a lane and a place in it.
+    /// A clip was dragged to the lane of a provider and a place in it.
     Drop(String, String, Arrangement),
+    /// The flag of a time was clicked.
+    Time(Timestamp),
+    /// A new time is wanted.
+    NewTime,
+}
+
+/// What should come into view.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Reveal {
+    /// The clip of a run.
+    Clip(String),
+    /// The line of a time.
+    Time(Timestamp),
+}
+
+/// Which part of the timeline is in view.
+#[derive(Debug, Default)]
+pub(super) struct Scroll {
+    /// The project that it belongs to.
+    project: String,
+    /// Where the line for now was.
+    now: f32,
+    /// How far it is scrolled to the right.
+    offset: f32,
+    /// Where it should scroll to instead.
+    wanted: Option<f32>,
+}
+
+/// How far the handoff of a clip is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    /// Nothing of it was started.
+    #[default]
+    Waiting,
+    /// Work on it was started, but no agent is on it.
+    Started,
+    /// An agent works on it.
+    Active,
+    /// It is done or was cancelled.
+    Over,
 }
 
 /// A clip on the timeline.
 #[derive(Debug, Clone, Default)]
 struct Item {
-    /// The run. Empty for a handoff that is still in the form.
+    /// The run. Empty for a handoff that has no place yet.
     run: String,
     /// Its name.
     title: String,
@@ -66,20 +123,18 @@ struct Item {
     text: String,
     /// The index of its lane.
     lane: usize,
-    /// Whether work on it was started, so that its place is fixed.
-    started: bool,
-    /// Whether an agent works on it.
-    active: bool,
-    /// Whether it runs next to others.
-    parallel: bool,
+    /// How far it is.
+    stage: Stage,
+    /// The row that it shares with others, or `None` if it has one of its own.
+    row: Option<u32>,
     /// Whether a person has to say yes first.
     asks: bool,
     /// The runs that come first.
     after: Vec<String>,
     /// The time before which it doesn't start, if that is still ahead.
     start_at: Option<Timestamp>,
-    /// The run whose work it checks.
-    checks: Option<String>,
+    /// When the first work on it began and the last one ended, if it is over.
+    time: Option<(Timestamp, Timestamp)>,
 }
 
 /// Where everything is on the timeline, counted in clips from the left.
@@ -98,22 +153,22 @@ struct Places {
 }
 
 impl Places {
-    /// Puts the item at `index` into the first free row of `column` in `lane`.
-    fn put(&mut self, items: &[Item], index: usize, column: usize, placed: &mut Vec<usize>) {
-        let lane = items[index].lane;
-        let above = |other: &&usize| items[**other].lane == lane && self.columns[**other] == column;
-        // Rows of one column are filled from the top without gaps.
-        let row = placed.iter().filter(above).count();
-        self.columns[index] = column;
-        self.rows[index] = row;
-        self.heights[lane] = self.heights[lane].max(row + 1);
-        placed.push(index);
-    }
-
     /// Returns the upper edge of `lane` below the times, or the lower edge of the last one.
     fn top(&self, lane: usize) -> f32 {
         let above = self.heights.iter().take(lane);
-        above.map(|rows| LANE + ROW * (rows - 1) as f32).sum()
+        above
+            .map(|rows| ABOVE + ROW * (rows - 1) as f32 + CLIP.y + BELOW)
+            .sum()
+    }
+
+    /// Returns the lane and the row at the height `y` below the times. Below the last row is a new one.
+    fn at(&self, y: f32) -> (usize, usize) {
+        let below = (1..self.heights.len()).filter(|lane| self.top(*lane) <= y);
+        let lane = below.count();
+        // The border between two rows is in the middle of the room between them.
+        let inside = y - self.top(lane) - ABOVE + (ROW - CLIP.y) / 2.0;
+        let row = (inside / ROW).max(0.0) as usize;
+        (lane, row.min(self.heights[lane]))
     }
 
     /// Returns the left edge of `column`.
@@ -132,7 +187,7 @@ impl Places {
 /// Returns the latest of the times that `item` and everything before it wait for.
 fn waits_until(items: &[Item], item: &Item, depth: usize) -> Option<Timestamp> {
     let earlier = items.iter().filter(|other| item.after.contains(&other.run));
-    // The scheduler refuses circles, but a form can hold one for a moment.
+    // The scheduler refuses circles, but nothing here may depend on that.
     let inner = earlier.filter_map(|other| {
         let deeper = depth.checked_sub(1)?;
         waits_until(items, other, deeper)
@@ -140,105 +195,219 @@ fn waits_until(items: &[Item], item: &Item, depth: usize) -> Option<Timestamp> {
     inner.chain(item.start_at).max()
 }
 
-/// Finds a column for each of `items`, which are in the order of the queue.
-fn arrange(items: &[Item], lanes: usize) -> Places {
+/// Finds a row for each of `items` that isn't over. Shared rows come first and have no gaps.
+fn arrange_rows(items: &[Item], places: &mut Places) {
+    for lane in 0..places.heights.len() {
+        let own = |item: &Item| item.lane == lane && item.stage != Stage::Over;
+        let open = items.iter().filter(|item| own(item));
+        let shared: BTreeSet<u32> = open.filter_map(|item| item.row).collect();
+        let mut free = shared.len();
+        for (index, item) in items.iter().enumerate().filter(|(_, item)| own(item)) {
+            places.rows[index] = match item.row {
+                Some(row) => shared.range(..row).count(),
+                None => {
+                    free += 1;
+                    free - 1
+                }
+            };
+        }
+        places.heights[lane] = free.max(1);
+    }
+}
+
+/// Puts what is over or was started in front of the line for now.
+fn arrange_past(items: &[Item], places: &mut Places) {
+    let lanes = places.heights.len();
+    let mut started = vec![0; lanes];
+    let mut history: Vec<Vec<Vec<usize>>> = Vec::new();
+    for (lane, most) in started.iter_mut().enumerate() {
+        for row in 0..places.heights[lane] {
+            let own = |index: &usize| {
+                let item = &items[*index];
+                let begun = matches!(item.stage, Stage::Started | Stage::Active);
+                item.lane == lane && begun && places.rows[*index] == row
+            };
+            *most = (0..items.len()).filter(own).count().max(*most);
+        }
+        let over = |index: &usize| items[*index].lane == lane && items[*index].stage == Stage::Over;
+        let mut over: Vec<usize> = (0..items.len()).filter(over).collect();
+        over.sort_by_key(|index| items[*index].time);
+        let mut stacks: Vec<Vec<usize>> = Vec::new();
+        for index in over {
+            let together = |other: &usize| match (items[*other].time, items[index].time) {
+                (Some((_, end)), Some((begin, _))) => begin < end,
+                _ => false,
+            };
+            match stacks.last_mut() {
+                Some(last) if last.len() < STACK && last.iter().all(together) => last.push(index),
+                _ => stacks.push(vec![index]),
+            }
+        }
+        history.push(stacks);
+    }
+    let widths = history.iter().zip(&started);
+    let widths = widths.map(|(stacks, started)| stacks.len() + started);
+    places.now = widths.max().unwrap_or(0);
+    for (lane, stacks) in history.iter().enumerate() {
+        let first = places.now - started[lane] - stacks.len();
+        for (column, stack) in stacks.iter().enumerate() {
+            for (row, index) in stack.iter().enumerate() {
+                places.columns[*index] = first + column;
+                places.rows[*index] = row;
+            }
+            places.heights[lane] = places.heights[lane].max(stack.len());
+        }
+        // What an agent works on is closest to the line.
+        for row in 0..places.heights[lane] {
+            let mut column = places.now;
+            for stage in [Stage::Active, Stage::Started] {
+                for (index, item) in items.iter().enumerate().rev() {
+                    if item.lane == lane && item.stage == stage && places.rows[index] == row {
+                        column -= 1;
+                        places.columns[index] = column;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finds a place for each of `items`, which are in the order of the queue. There is room behind each of
+/// the `marks`, which are times that a person added.
+fn arrange(items: &[Item], lanes: usize, marks: &BTreeSet<Timestamp>) -> Places {
     let mut places = Places {
         columns: vec![0; items.len()],
         rows: vec![0; items.len()],
         heights: vec![1; lanes],
         ..Places::default()
     };
-    let mut placed = Vec::new();
-    // What an agent works on right now shares the last column before the line.
-    let started = |lane| {
-        let own = |item: &&Item| item.started && item.lane == lane;
-        let own = items.iter().filter(own);
-        let (active, rest): (Vec<_>, Vec<_>) = own.partition(|item| item.active);
-        rest.len() + usize::from(!active.is_empty())
-    };
-    places.now = (0..lanes).map(started).max().unwrap_or(0);
-    let mut free = vec![places.now; lanes];
-    let mut used: Vec<usize> = (0..lanes).map(|lane| places.now - started(lane)).collect();
-    // The first column for those that don't wait for the ones before them.
-    let mut soonest = places.now;
-    let mut open: Vec<(Option<Timestamp>, usize)> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        if item.started && item.active {
-            places.put(items, index, places.now - 1, &mut placed);
-        } else if item.started {
-            places.put(items, index, used[item.lane], &mut placed);
-            used[item.lane] += 1;
-        } else {
-            open.push((waits_until(items, item, items.len()), index));
-        }
+    arrange_rows(items, &mut places);
+    arrange_past(items, &mut places);
+    let waiting = items.iter().enumerate();
+    let waiting = waiting.filter(|(_, item)| item.stage == Stage::Waiting);
+    let mut groups: BTreeMap<Option<Timestamp>, Vec<usize>> = BTreeMap::new();
+    groups.entry(None).or_default();
+    for mark in marks {
+        groups.entry(Some(*mark)).or_default();
     }
-    // The order of the queue stays within each time.
-    open.sort_by_key(|(time, _)| *time);
-    let mut last_time = None;
-    while !open.is_empty() {
-        let waits = |item: &Item| {
-            let mut others = open.iter().map(|(_, other)| &items[*other]);
-            others.any(|other| item.after.contains(&other.run))
-        };
-        let ready = open.iter().position(|(_, index)| !waits(&items[*index]));
-        let (time, index) = open.remove(ready.unwrap_or(0));
-        let item = &items[index];
-        if let Some(time) = time.filter(|_| time > last_time) {
+    for (index, item) in waiting {
+        let time = waits_until(items, item, items.len());
+        groups.entry(time).or_default().push(index);
+    }
+    let (mut first, mut end) = (places.now, places.now);
+    for (time, mut open) in groups {
+        if let Some(time) = time {
             // There is always room before a time, so that a clip can be dragged there.
-            let ends = placed.iter().map(|other| places.columns[*other] + 1);
-            let first = ends.max().unwrap_or(0).max(places.now + 1);
-            free.fill(first);
-            soonest = first;
+            first = end.max(first + 1);
             places.times.push((first, time));
-            last_time = Some(time);
         }
-        let earlier = items.iter().zip(&places.columns);
-        let earlier = earlier.filter(|(other, _)| item.after.contains(&other.run));
-        let after = earlier.map(|(_, column)| column + 1).max().unwrap_or(0);
-        if item.parallel {
-            places.put(items, index, soonest.max(after), &mut placed);
-            continue;
+        let mut free: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        while !open.is_empty() {
+            let waits = |item: &Item| {
+                let mut others = open.iter().map(|other| &items[*other]);
+                others.any(|other| item.after.contains(&other.run))
+            };
+            let ready = open.iter().position(|index| !waits(&items[*index]));
+            let index = open.remove(ready.unwrap_or(0));
+            let earlier = items.iter().zip(&places.columns);
+            let earlier = earlier.filter(|(other, _)| items[index].after.contains(&other.run));
+            let after = earlier.map(|(_, column)| column + 1).max().unwrap_or(0);
+            let next = free.entry((items[index].lane, places.rows[index]));
+            let next = next.or_insert(first);
+            let column = after.max(*next);
+            *next = column + 1;
+            places.columns[index] = column;
+            end = end.max(column + 1);
         }
-        let column = free[item.lane].max(after);
-        places.put(items, index, column, &mut placed);
-        free[item.lane] = column + 1;
     }
     places
 }
 
-/// Returns the place that `moved` gets when its middle is dropped at `x` in `lane`.
-fn dropped(items: &[Item], places: &Places, moved: usize, lane: usize, x: f32) -> Arrangement {
+/// Returns the indices of what waits in this row, in its order and without `moved`.
+fn row_of(
+    items: &[Item],
+    places: &Places,
+    moved: usize,
+    (lane, row): (usize, usize),
+) -> Vec<usize> {
+    let own = |index: &usize| {
+        let item = &items[*index];
+        let waits = item.stage == Stage::Waiting && item.lane == lane;
+        waits && *index != moved && places.rows[*index] == row
+    };
+    let mut others: Vec<usize> = (0..items.len()).filter(own).collect();
+    others.sort_by_key(|index| places.columns[*index]);
+    others
+}
+
+/// Returns the place that `moved` gets when its middle is dropped at `x` in this lane and row.
+///
+/// The place says everything. So in another row it no longer waits for what it was planned after.
+fn dropped(
+    items: &[Item],
+    places: &Places,
+    moved: usize,
+    (lane, row): (usize, usize),
+    x: f32,
+) -> Arrangement {
     let item = &items[moved];
     let before = |index: usize| places.left(places.columns[index]) + CLIP.x / 2.0 < x;
-    let mut order: Vec<(usize, &String)> = Vec::new();
-    for (index, other) in items.iter().enumerate() {
-        if other.lane == lane && index != moved && !other.started {
-            order.push((places.columns[index], &other.run));
-        }
-    }
-    order.sort_by_key(|(column, _)| *column);
-    let mut order: Vec<String> = order.into_iter().map(|(_, run)| run.clone()).collect();
-    let place = items.iter().enumerate().filter(|(index, other)| {
-        other.lane == lane && *index != moved && !other.started && before(*index)
-    });
-    order.insert(place.count(), item.run.clone());
+    let others = row_of(items, places, moved, (lane, row));
+    let place = others.iter().filter(|index| before(**index)).count();
+    let mut order: Vec<String> = others
+        .iter()
+        .map(|index| items[*index].run.clone())
+        .collect();
+    order.insert(place, item.run.clone());
     let times = places.times.iter().rev();
     let mut times = times.filter(|(column, _)| places.line(*column) <= x);
+    let stays = item.lane == lane && places.rows[moved] == row;
     let known = |id: &&String| {
         let position = items.iter().position(|other| other.run == **id);
-        position.is_none_or(|index| items[index].started || before(index))
+        let earlier =
+            position.is_none_or(|index| items[index].stage != Stage::Waiting || before(index));
+        stays && earlier
     };
     let after: Vec<String> = item.after.iter().filter(known).cloned().collect();
+    let mut rows = BTreeMap::new();
+    // A handoff without a place needs one in any case.
+    if !stays || item.run.is_empty() {
+        let own = items.iter().zip(&places.rows);
+        let own = own.filter(|(other, _)| other.lane == lane && other.stage != Stage::Over);
+        rows.extend(own.map(|(other, row)| (other.run.clone(), *row as u32)));
+        rows.insert(item.run.clone(), row as u32);
+    }
     Arrangement {
         start_at: times.next().map(|(_, time)| *time),
-        checks: item.checks.clone().filter(|id| after.contains(id)),
         after,
         order,
+        rows,
+    }
+}
+
+/// Returns the middle of the gap that a clip would go into if it was dropped like in dropped().
+fn gap(items: &[Item], places: &Places, moved: usize, at: (usize, usize), x: f32) -> f32 {
+    let others = row_of(items, places, moved, at);
+    let left = |index: &usize| places.left(places.columns[*index]);
+    let next = others.iter().find(|index| left(index) + CLIP.x / 2.0 >= x);
+    let last = others.iter().rfind(|index| left(index) + CLIP.x / 2.0 < x);
+    let times = places.times.iter().map(|(column, _)| *column);
+    let mut lines: Vec<f32> = times.map(|column| places.line(column)).collect();
+    lines.insert(0, places.line(places.now));
+    let line = lines.iter().rfind(|line| **line <= x).unwrap_or(&lines[0]);
+    let first = line + MARK - GAP / 2.0;
+    let behind = last.map_or(first, |last| (left(last) + CLIP.x + GAP / 2.0).max(first));
+    let end = lines.iter().find(|line| **line > x);
+    match (next, end) {
+        // Something later in the row can stand behind another time.
+        (Some(next), Some(end)) if left(next) > *end => behind,
+        (Some(next), _) => (left(next) - GAP / 2.0).max(first),
+        (None, _) => behind,
     }
 }
 
 impl Dashboard {
-    /// Draws the page with the timeline of `project`.
+    /// Draws the page of `project`: its timeline and the panel of the selected handoff.
     pub(super) fn show_timeline_page(
         &mut self,
         ui: &mut Ui,
@@ -254,172 +423,220 @@ impl Dashboard {
                     bottom: 8,
                     ..Margin::symmetric(44, 32)
                 };
-                Frame::new().inner_margin(top).show(ui, |ui| {
-                    self.show_header(ui, project, View::Timeline, needs)
-                });
-                match self.show_lanes(ui, project, None, now) {
-                    Some(Click::Clip(id)) => {
-                        let open = self.selected.as_ref() == Some(&id);
-                        self.selected = (!open).then_some(id);
-                    }
+                Frame::new()
+                    .inner_margin(top)
+                    .show(ui, |ui| self.show_header(ui, project, needs));
+                let picking = self.picking.clone();
+                let mode = picking.as_deref().map_or(Use::Plan, Use::Pick);
+                match self.show_lanes(ui, project, mode, now) {
+                    Some(Click::Clip(id)) => match &picking {
+                        Some(run) => self.pick(run, id),
+                        None if self.selected.as_ref() == Some(&id) => self.selected = None,
+                        None => self.select(&id),
+                    },
                     Some(Click::Drop(id, provider, place)) => self.move_clip(id, provider, place),
+                    Some(Click::Time(time)) => self.open_time(project, Some(time)),
+                    Some(Click::NewTime) => self.open_time(project, None),
                     None => {}
                 }
                 let below = Frame::new().inner_margin(Margin::symmetric(44, 20));
-                below.show(ui, |ui| match self.selected.clone() {
-                    Some(id) => self.show_clip_card(ui, &id, now),
-                    None => {
-                        for text in [
-                            "Drag a handoff left or right to change the order.",
-                            "Drag it to the other lane to change who does it.",
-                            "Drag it past a time to make it wait until then.",
-                        ] {
-                            ui.label(theme::strong(text, 18.0));
-                        }
-                    }
-                });
+                below.show(ui, |ui| self.show_below(ui, project, now));
             });
         });
+    }
+
+    /// Draws what is below the timeline of `project`.
+    fn show_below(&mut self, ui: &mut Ui, project: &str, now: Timestamp) {
+        if let Some(id) = self.picking.clone() {
+            self.show_picking(ui, &id);
+            return;
+        }
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.state.runs.get(id));
+        if let Some(run) = selected.filter(|run| run.project == project).cloned() {
+            self.show_panel(ui, &run, now);
+            return;
+        }
+        self.selected = None;
+        if self.runs_of(project).is_empty() {
+            theme::title(ui, "Nothing to do yet.", 30.0);
+            theme::note(
+                ui,
+                "Add a handoff here, or ask Claude or Codex in one of your own sessions to write \
+                handoffs for ettin.",
+            );
+            return;
+        }
+        for text in [
+            "Click a handoff to read it or to change it.",
+            "Drag it left or right to change the order, or to the other agent.",
+            "Drag it to the row below to run it at the same time.",
+            "Drag it past a time to make it wait until then.",
+        ] {
+            ui.label(theme::strong(text, 17.0));
+        }
+    }
+
+    /// Draws the question what comes before the run called `id`, whose answers are clips.
+    fn show_picking(&mut self, ui: &mut Ui, id: &str) {
+        let Some(run) = self.state.runs.get(id).filter(|run| !run.has_started()) else {
+            self.picking = None;
+            return;
+        };
+        let names = run.after.iter().map(|id| quoted(&self.title_of(id)));
+        let names: Vec<String> = names.collect();
+        let title = format!("What has to be done before {}?", quoted(&run.title));
+        theme::title(ui, title, 26.0);
+        let text = if names.is_empty() {
+            "Click the handoffs that come first.".to_owned()
+        } else {
+            format!("It starts once {} is done.", names.join(" and "))
+        };
+        theme::note(ui, text);
+        ui.add_space(8.0);
+        if theme::action(ui, "Done").clicked() {
+            self.picking = None;
+        }
+    }
+
+    /// Lets `run` start after `other`, or no longer.
+    fn pick(&mut self, run: &str, other: String) {
+        let Some(known) = self.state.runs.get(run).filter(|_| other != run) else {
+            return;
+        };
+        let mut place = kept(known);
+        match place.after.iter().position(|id| *id == other) {
+            Some(index) => drop(place.after.remove(index)),
+            None => place.after.push(other),
+        }
+        self.command(Command::Change(vec![Request::Arrange {
+            run: run.to_owned(),
+            provider: None,
+            place,
+        }]));
     }
 
     /// Sends the new place of the run called `id`.
     fn move_clip(&mut self, id: String, provider: String, place: Arrangement) {
-        let mut requests = Vec::new();
-        let task = self.state.runs.get(&id).and_then(current_task);
-        if let Some(task) = task.filter(|task| task.spec.provider != provider) {
-            requests.push(Request::HandOver {
-                run: id.clone(),
-                task: task.spec.id.clone(),
-                provider,
-            });
-            self.choices.remove(&id);
-        }
-        requests.push(Request::Arrange { run: id, place });
-        self.command(Command::Change(requests));
-    }
-
-    /// Draws the card about the selected clip.
-    fn show_clip_card(&mut self, ui: &mut Ui, id: &str, now: Timestamp) {
-        let run = self.state.runs.get(id).filter(|run| !run.is_over());
-        let Some(run) = run.cloned() else {
-            self.selected = None;
+        let Some(run) = self.state.runs.get(&id) else {
             return;
         };
-        let online = self.is_online();
-        ui.set_max_width(620.0);
-        theme::on_card(ui, |ui| {
-            theme::title(ui, &run.title, 24.0);
-            if let Some(task) = current_task(&run) {
-                let brief: String = task.spec.brief.trim().chars().take(220).collect();
-                let dots = if brief.len() < task.spec.brief.trim().len() {
-                    "..."
-                } else {
-                    ""
-                };
-                ui.add(Label::new(format!("{brief}{dots}")).wrap());
-                let (text, named) = if task.status == TaskStatus::Pending {
-                    (self.why(&run, task, now), self.waits_for(&run, task, now))
-                } else {
-                    (task.outcome.clone(), None)
-                };
-                self.note_mentions(ui, &text, named.as_slice());
-            }
-            ui.horizontal_wrapped(|ui| {
-                self.offer_check(ui, &run);
-                if run.has_started() {
-                    if theme::link(ui, "See more").clicked() {
-                        self.open_handoff(id);
-                    }
-                    return;
-                }
-                if !online {
-                    return;
-                }
-                self.offer_start(ui, &run, now);
-                if theme::link(ui, "Change").clicked() {
-                    self.edit(&run);
-                }
-                let waits = !run.after.is_empty() || run.start_at.is_some_and(|at| at > now);
-                if waits && theme::link(ui, "Start it now").clicked() {
-                    self.send(Request::Arrange {
-                        run: run.id.clone(),
-                        place: Arrangement::default(),
-                    });
-                }
-                if theme::link(ui, "Remove").clicked() {
-                    self.cancelling = Some(run.id.clone());
-                }
-            });
-        });
+        let open = |other: &&String| {
+            let other = self.state.runs.get(*other);
+            other.is_some_and(|other| !other.is_done())
+        };
+        let lost = run.after.iter().filter(open);
+        let lost: Vec<String> = lost
+            .filter(|other| !place.after.contains(other))
+            .map(|other| quoted(&self.title_of(other)))
+            .collect();
+        if !lost.is_empty() {
+            let title = quoted(&run.title);
+            let text = format!("{title} no longer waits for {}.", lost.join(" and "));
+            self.notice = Some(Notice::new(text, false));
+        }
+        let task = current_task(run);
+        if task.is_some_and(|task| task.spec.provider != provider) {
+            self.choices.remove(&id);
+        }
+        self.command(Command::Change(vec![Request::Arrange {
+            run: id,
+            provider: Some(provider),
+            place,
+        }]));
     }
 
-    /// Returns the clips of `project` with the handoff of the form, if there is one.
-    fn items(
-        &self,
-        project: &str,
-        lanes: &[String],
-        extra: Option<&Extra>,
-        now: Timestamp,
-    ) -> Vec<Item> {
+    /// Returns when the first work on every run began and when the last one ended.
+    fn spans(&self) -> BTreeMap<&str, (Timestamp, Timestamp)> {
+        let mut spans: BTreeMap<&str, (Timestamp, Timestamp)> = BTreeMap::new();
+        for attempt in self.state.attempts.values() {
+            let end = match attempt.phase {
+                Phase::Finished { at, .. } => at,
+                Phase::Reserved | Phase::Running { .. } => attempt.reserved_at,
+            };
+            let known = spans.entry(&attempt.run);
+            let known = known.or_insert((attempt.reserved_at, end));
+            *known = (known.0.min(attempt.reserved_at), known.1.max(end));
+        }
+        spans
+    }
+
+    /// Returns the clips of `project`, with the new handoff if there is one.
+    fn items(&self, project: &str, lanes: &[String], mode: Use<'_>, now: Timestamp) -> Vec<Item> {
         let lane_of = |provider: &str| {
             let found = lanes.iter().position(|lane| lane == provider);
             found.unwrap_or_default()
         };
+        let spans = self.spans();
         let mut items = Vec::new();
-        for run in self
-            .runs_of(project)
-            .into_iter()
-            .filter(|run| !run.is_over())
-        {
+        for run in self.runs_of(project) {
             let Some(task) = current_task(run) else {
                 continue;
             };
             let active = task.status == TaskStatus::Active;
+            let stage = match (active, run.is_over(), run.has_started()) {
+                (true, ..) => Stage::Active,
+                (_, true, _) => Stage::Over,
+                (_, _, true) => Stage::Started,
+                _ => Stage::Waiting,
+            };
+            let span = spans.get(run.id.as_str()).copied();
+            if stage == Stage::Over && span.is_none() && !run.is_done() {
+                // It was removed before anything happened.
+                continue;
+            }
+            let span = span.unwrap_or((run.submitted_at, run.submitted_at));
             let text = match task.status {
+                _ if stage == Stage::Over => {
+                    let end = moment(span.1, now);
+                    if run.control == RunControl::Cancelled && !run.is_done() {
+                        format!("Cancelled. {end}")
+                    } else {
+                        end
+                    }
+                }
                 TaskStatus::Active => {
                     let attempts = self.attempts(&run.id, &task.spec.id);
                     let time = attempts.last().map(|attempt| duration(attempt, now));
-                    format!("{} in", time.unwrap_or_default())
+                    format!("{} in{}", time.unwrap_or_default(), step_of(run, task))
                 }
                 TaskStatus::Partial | TaskStatus::Blocked => "Needs you".to_owned(),
-                TaskStatus::Pending | TaskStatus::Done => self.why(run, task, now),
+                TaskStatus::Pending | TaskStatus::Done => {
+                    self.why(run, task, now) + &step_of(run, task)
+                }
             };
-            let checks = task
-                .spec
-                .reviews
-                .as_ref()
-                .and_then(|name| name.split_once('/'));
             items.push(Item {
                 run: run.id.clone(),
                 title: run.title.clone(),
-                text: text + &step_of(run, task),
+                text,
                 lane: lane_of(&task.spec.provider),
-                started: run.has_started(),
-                active,
-                parallel: run.parallel,
+                stage,
+                row: run.shared_row(),
                 asks: run.approved_at.is_none(),
                 after: run.after.clone(),
                 start_at: run.start_at.filter(|at| *at > now),
-                checks: checks.map(|(id, _)| id.to_owned()),
+                time: (stage == Stage::Over).then_some(span),
             });
         }
-        if let Some(extra) = extra {
+        if let Use::Place(draft) = mode {
+            let place = &draft.place;
+            for item in &mut items {
+                item.row = place.rows.get(&item.run).copied().or(item.row);
+            }
             let own = Item {
-                run: extra.run.clone().unwrap_or_default(),
-                title: extra.title.clone(),
-                text: "This one".to_owned(),
-                lane: lane_of(&extra.provider),
-                after: extra.after.clone(),
-                parallel: extra.parallel,
+                title: draft.title.clone(),
+                text: "Drag it to its place".to_owned(),
+                lane: lane_of(&draft.provider),
+                row: place.rows.get("").copied(),
+                after: place.after.clone(),
+                start_at: place.start_at,
                 ..Item::default()
             };
-            match items
-                .iter_mut()
-                .find(|item| Some(&item.run) == extra.run.as_ref())
-            {
-                Some(item) => *item = own,
-                None => items.push(own),
-            }
+            let mut later = place.order.iter().skip_while(|id| !id.is_empty()).skip(1);
+            let next = later.find_map(|id| items.iter().position(|item| item.run == *id));
+            items.insert(next.unwrap_or(items.len()), own);
         }
         items
     }
@@ -427,31 +644,52 @@ impl Dashboard {
     /// Returns the providers that get a lane.
     fn lanes(&self, project: &str) -> Vec<String> {
         let mut lanes = self.options.providers.clone();
-        for run in self
-            .runs_of(project)
-            .into_iter()
-            .filter(|run| !run.is_over())
-        {
-            for task in &run.tasks {
-                if !lanes.contains(&task.spec.provider) {
-                    lanes.push(task.spec.provider.clone());
-                }
+        for run in self.runs_of(project) {
+            let task = current_task(run);
+            if let Some(task) = task.filter(|task| !lanes.contains(&task.spec.provider)) {
+                lanes.push(task.spec.provider.clone());
             }
         }
         lanes
     }
 
-    /// Draws the lanes. With an `extra` handoff clips can be picked, otherwise they can be moved.
+    /// Returns the times that a person added to the timeline of `project` and that are still ahead.
+    fn marks(&self, project: &str, now: Timestamp) -> BTreeSet<Timestamp> {
+        let own = self.times.get(project).into_iter().flatten();
+        own.copied().filter(|time| *time > now).collect()
+    }
+
+    /// Returns the place at the end of the first row of `provider` for a new handoff, where it only runs
+    /// next to others if a person drags it away.
+    pub(super) fn last_place(&self, project: &str, provider: &str, now: Timestamp) -> Arrangement {
+        let lanes = self.lanes(project);
+        let mut items = self.items(project, &lanes, Use::Plan, now);
+        let lane = lanes.iter().position(|lane| lane == provider);
+        let lane = lane.unwrap_or_default();
+        items.push(Item {
+            lane,
+            ..Item::default()
+        });
+        let places = arrange(&items, lanes.len(), &BTreeSet::new());
+        let last = places.columns.iter().max().map_or(0, |last| last + 1);
+        let end = places.left(last) + CLIP.x / 2.0;
+        let mut place = dropped(&items, &places, items.len() - 1, (lane, 0), end);
+        // Being the last one is no reason to wait for the time of another one.
+        place.start_at = None;
+        place
+    }
+
+    /// Draws the lanes and returns what a person did with them.
     pub(super) fn show_lanes(
         &mut self,
         ui: &mut Ui,
         project: &str,
-        extra: Option<&Extra>,
+        mode: Use<'_>,
         now: Timestamp,
     ) -> Option<Click> {
         let lanes = self.lanes(project);
-        let items = self.items(project, &lanes, extra, now);
-        let places = arrange(&items, lanes.len());
+        let items = self.items(project, &lanes, mode, now);
+        let places = arrange(&items, lanes.len(), &self.marks(project, now));
         let height = TOP + places.top(lanes.len());
         let full = vec2(ui.available_width(), height);
         let (all, _) = ui.allocate_exact_size(full, Sense::hover());
@@ -460,7 +698,7 @@ impl Dashboard {
             let top = all.top() + TOP + places.top(index);
             let line = Stroke::new(1.0, theme::LINE.gamma_multiply(0.6));
             ui.painter().hline(all.x_range(), top, line);
-            let own = |item: &&Item| item.lane == index && item.active;
+            let own = |item: &&Item| item.lane == index && item.stage == Stage::Active;
             let busy = items.iter().any(|item| own(&item));
             let mood = if busy { Mood::Busy } else { Mood::Asleep };
             let head = Rect::from_min_size(pos2(all.left() + 28.0, top + 20.0), vec2(74.0, 72.4));
@@ -473,137 +711,245 @@ impl Dashboard {
                 theme::PAPER,
             );
         }
-        let columns = places.columns.iter().max().map_or(1, |last| last + 1);
-        let width = places.left(columns.max(places.now + 1)) + GAP;
+        let mut click = None;
+        if !matches!(mode, Use::Pick(_)) && self.is_online() {
+            let corner = Rect::from_min_size(all.min, vec2(HEADS, TOP));
+            let builder = UiBuilder::new().max_rect(corner.shrink2(vec2(24.0, 8.0)));
+            ui.scope_builder(builder, |ui| {
+                let hint = "Adds a line for a time. Handoffs behind it wait until then.";
+                if theme::link(ui, "+ Time").on_hover_text(hint).clicked() {
+                    click = Some(Click::NewTime);
+                }
+            });
+        }
         let inside = Rect::from_min_max(pos2(all.left() + HEADS, all.top()), all.max);
+        let pad = (inside.width() * CENTER - places.line(places.now)).max(0.0);
+        let line = pad + places.line(places.now);
+        self.follow(project, line, line - inside.width() * CENTER);
+        self.scroll_to_wanted(&items, &places, pad, inside.width());
+        let columns = places.columns.iter().max().map_or(0, |last| last + 1);
+        let columns = places
+            .times
+            .iter()
+            .map(|(first, _)| first + 1)
+            .fold(columns, usize::max);
+        let width = pad + places.left(columns) + GAP;
+        // The line for now can always come to its usual place.
+        let width = width.max(line + inside.width() * (1.0 - CENTER));
         let builder = UiBuilder::new().max_rect(inside);
-        ui.scope_builder(builder, |ui| {
-            let area = ScrollArea::horizontal()
+        let found = ui.scope_builder(builder, |ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let mut area = ScrollArea::horizontal()
                 .id_salt("lanes")
                 .auto_shrink(false)
-                // Finished handoffs are on the left, and the newest ones matter most.
-                .stick_to_right(extra.is_some())
-                // Dragging moves clips, so the wheel and the bar have to do for scrolling.
+                // Dragging moves clips, and beside them it is handled below.
                 .scroll_source(egui::containers::scroll_area::ScrollSource {
                     drag: egui::containers::scroll_area::DragScroll::Never,
                     ..Default::default()
                 });
-            area.show(ui, |ui| {
-                let size = vec2(width.max(inside.width()), height);
-                let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-                paint_times(ui, &places, area, now);
-                self.show_clips(ui, &items, &places, &lanes, area, extra)
-            })
-            .inner
-        })
-        .inner
+            if let Some(wanted) = self.scroll.wanted.take() {
+                area = area.horizontal_scroll_offset(wanted.max(0.0));
+            }
+            let shown = area.show(ui, |ui| {
+                let (area, back) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
+                if back.dragged() {
+                    self.scroll.wanted = Some(self.scroll.offset - back.drag_delta().x);
+                }
+                let area = Rect::from_min_max(area.min + vec2(pad, 0.0), area.max);
+                let time = paint_times(ui, &places, area, now, !matches!(mode, Use::Pick(_)));
+                let clip = self.show_clips(ui, &items, &places, &lanes, area, mode);
+                clip.or(time.map(Click::Time))
+            });
+            self.scroll.offset = shown.state.clamped_offset().x;
+            shown.inner
+        });
+        click.or(found.inner)
+    }
+
+    /// Keeps the line for now, which is at `line`, where it was, also if more is in front of it by now.
+    /// A project that wasn't shown before begins at `first`.
+    fn follow(&mut self, project: &str, line: f32, first: f32) {
+        if self.scroll.project != project {
+            self.scroll = Scroll {
+                project: project.to_owned(),
+                now: line,
+                offset: first,
+                wanted: Some(first),
+            };
+        } else if self.scroll.now != line {
+            let offset = self.scroll.wanted.unwrap_or(self.scroll.offset);
+            self.scroll.wanted = Some(offset + line - self.scroll.now);
+            self.scroll.now = line;
+        }
+    }
+
+    /// Scrolls to what should come into view, unless it is there already.
+    fn scroll_to_wanted(&mut self, items: &[Item], places: &Places, pad: f32, width: f32) {
+        let Some(wanted) = self.reveal.take() else {
+            return;
+        };
+        let column = match &wanted {
+            Reveal::Clip(id) => {
+                let index = items.iter().position(|item| item.run == *id);
+                index.map(|index| places.columns[index])
+            }
+            Reveal::Time(time) => {
+                let found = places.times.iter().find(|(_, own)| own == time);
+                found.map(|(column, _)| *column)
+            }
+        };
+        let Some(column) = column else {
+            return;
+        };
+        let left = pad + places.line(column);
+        let right = pad + places.left(column) + CLIP.x + GAP;
+        let offset = self.scroll.wanted.unwrap_or(self.scroll.offset);
+        if left < offset || right > offset + width {
+            self.scroll.wanted = Some((left + right - width) / 2.0);
+        }
     }
 
     /// Draws the clips into `area` and returns what a person did with them.
     fn show_clips(
-        &self,
+        &mut self,
         ui: &mut Ui,
         items: &[Item],
         places: &Places,
         lanes: &[String],
         area: Rect,
-        extra: Option<&Extra>,
+        mode: Use<'_>,
     ) -> Option<Click> {
         let rects: Vec<Rect> = items
             .iter()
             .zip(places.columns.iter().zip(&places.rows))
             .map(|(item, (column, row))| {
                 let lane = area.top() + TOP + places.top(item.lane);
-                let top = lane + (LANE - CLIP.y) / 2.0 + ROW * *row as f32;
+                let top = lane + ABOVE + ROW * *row as f32;
                 let left = area.left() + places.left(*column);
                 Rect::from_min_size(pos2(left, top), CLIP)
             })
             .collect();
-        paint_arrows(ui, items, &rects);
+        paint_arrows(ui, items, places, &rects);
+        let picked: Vec<String> = match mode {
+            Use::Pick(id) => self
+                .state
+                .runs
+                .get(id)
+                .map_or_else(Vec::new, |run| run.after.clone()),
+            Use::Plan | Use::Place(_) => Vec::new(),
+        };
         let mut click = None;
         let mut lifted = None;
         for (index, (item, rect)) in items.iter().zip(&rects).enumerate() {
-            let own = extra.is_some_and(|extra| extra.run.as_deref().unwrap_or("") == item.run);
-            let fixed = extra.is_some() || item.started || !self.is_online();
-            let sense = match (own, fixed) {
-                (true, _) => Sense::hover(),
-                (_, true) => Sense::click(),
-                _ => Sense::click_and_drag(),
+            let own = match mode {
+                Use::Plan => false,
+                Use::Place(_) => item.run.is_empty(),
+                Use::Pick(id) => item.run == id,
             };
-            let picked = extra.is_some_and(|extra| extra.after.contains(&item.run));
-            let chosen = picked || (extra.is_none() && self.selected.as_ref() == Some(&item.run));
+            let sense = match mode {
+                Use::Plan if item.stage == Stage::Waiting && self.is_online() => {
+                    Sense::click_and_drag()
+                }
+                Use::Place(_) if own => Sense::drag(),
+                Use::Place(_) => Sense::hover(),
+                Use::Pick(_) if own || item.stage == Stage::Over => Sense::hover(),
+                Use::Plan | Use::Pick(_) => Sense::click(),
+            };
+            let picked = picked.contains(&item.run);
+            let selected = matches!(mode, Use::Plan) && self.selected.as_ref() == Some(&item.run);
+            let chosen = picked || selected;
             let response = ui.interact(*rect, ui.scope_id().with(("clip", &item.run)), sense);
             response.widget_info(|| {
                 let role = egui::Role::Button;
-                egui::WidgetInfo::selected(role, !own, chosen, &item.title)
+                egui::WidgetInfo::selected(role, sense != Sense::hover(), chosen, &item.title)
+            });
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(item.text.clone());
             });
             let look = Look {
                 color: color_of(&lanes[item.lane]),
                 own,
                 picked,
                 chosen: chosen || response.has_focus(),
-                hovered: !own && response.hovered(),
+                hovered: sense != Sense::hover() && response.hovered(),
             };
             if response.clicked() {
                 click = Some(Click::Clip(item.run.clone()));
             }
-            // Letting go clears where the pointer was pressed, so the way is remembered.
+            // Letting go clears where the pointer was pressed, so the way is remembered. The timeline
+            // can scroll below the clip meanwhile.
             let way = response.id.with("way");
-            if response.dragged() {
-                let moved = response.total_drag_delta().unwrap_or_default();
-                ui.data_mut(|data| data.insert_temp(way, moved));
+            if response.drag_started() {
+                let start = (egui::Vec2::ZERO, self.scroll.offset);
+                ui.data_mut(|data| data.insert_temp(way, start));
             }
-            let moved = (response.dragged() || response.drag_stopped())
-                .then(|| ui.data(|data| data.get_temp::<egui::Vec2>(way)))
-                .flatten();
-            match moved {
-                Some(moved) => {
-                    let shifted = rect.translate(moved);
-                    if response.drag_stopped() {
-                        click = drop_clip(items, places, lanes, index, area, shifted.center());
-                    }
-                    lifted = Some((item, shifted, look));
+            let start = ui.data(|data| data.get_temp::<(egui::Vec2, f32)>(way));
+            let start = start.filter(|_| response.dragged() || response.drag_stopped());
+            if let Some((mut moved, from)) = start {
+                if response.dragged() {
+                    moved = response.total_drag_delta().unwrap_or(moved);
+                    ui.data_mut(|data| data.insert_temp(way, (moved, from)));
                 }
-                None => {
-                    let cursor = if fixed {
-                        CursorIcon::PointingHand
-                    } else {
-                        CursorIcon::Grab
-                    };
-                    if !own {
-                        response.on_hover_cursor(cursor);
-                    }
+                let moved = moved + vec2(self.scroll.offset - from, 0.0);
+                let shifted = rect.translate(moved);
+                let middle = shifted.center() - area.min;
+                let at = places.at(middle.y - TOP);
+                if response.drag_stopped() {
+                    let place = dropped(items, places, index, at, middle.x);
+                    let lane = lanes[at.0].clone();
+                    click = Some(Click::Drop(item.run.clone(), lane, place));
+                }
+                self.scroll_at_edge(ui, shifted);
+                lifted = Some((index, shifted, look, at, middle.x));
+                continue;
+            }
+            if sense == Sense::hover() {
+                if ui.is_rect_visible(rect.expand(8.0)) {
                     paint_clip(ui, item, *rect, &look);
                 }
+                continue;
+            }
+            response.on_hover_cursor(if sense == Sense::click() {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Grab
+            });
+            if ui.is_rect_visible(rect.expand(8.0)) {
+                paint_clip(ui, item, *rect, &look);
             }
         }
         // The clip in the hand is above all others.
-        if let Some((item, rect, look)) = lifted {
+        if let Some((index, rect, look, at, x)) = lifted {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            paint_clip(ui, item, rect, &look);
+            paint_target(ui, items, places, index, area, (at, x));
+            paint_clip(ui, &items[index], rect, &look);
         }
         click
     }
+
+    /// Scrolls while a person holds a clip, which is at `rect`, at the edge of the timeline.
+    fn scroll_at_edge(&mut self, ui: &Ui, rect: Rect) {
+        let view = ui.clip_rect();
+        let speed = 900.0 * ui.input(|input| input.stable_dt).min(0.05);
+        let way = if rect.right() > view.right() + EDGE {
+            speed
+        } else if rect.left() < view.left() - EDGE && self.scroll.offset > 0.0 {
+            -speed
+        } else {
+            return;
+        };
+        self.scroll.wanted = Some(self.scroll.offset + way);
+        ui.ctx().request_repaint();
+    }
 }
 
-/// Returns what it means to let go of the clip at `index` with its middle at `at`.
-fn drop_clip(
-    items: &[Item],
-    places: &Places,
-    lanes: &[String],
-    index: usize,
-    area: Rect,
-    at: Pos2,
-) -> Option<Click> {
-    let y = at.y - area.top() - TOP;
-    let below = (1..lanes.len()).filter(|lane| places.top(*lane) <= y);
-    let lane = below.count();
-    let place = dropped(items, places, index, lane, at.x - area.left());
-    Some(Click::Drop(
-        items[index].run.clone(),
-        lanes[lane].clone(),
-        place,
-    ))
+/// Returns the place that `run` has now, to change only a part of it.
+pub(super) fn kept(run: &Run) -> Arrangement {
+    Arrangement {
+        after: run.after.clone(),
+        start_at: run.start_at,
+        ..Arrangement::default()
+    }
 }
 
 /// How a clip looks.
@@ -611,7 +957,7 @@ fn drop_clip(
 struct Look {
     /// The color of its agent.
     color: Color32,
-    /// Whether it is the handoff in the form.
+    /// Whether everything is about this one now.
     own: bool,
     /// Whether it was picked to come first.
     picked: bool,
@@ -625,10 +971,11 @@ struct Look {
 fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
     let painter = ui.painter();
     let round = CornerRadius::same(12);
-    let (fill, edge, color) = match (look.own, look.picked, item.started) {
+    let (fill, edge, color) = match (look.own, look.picked, item.stage) {
         (true, ..) => (theme::DEEP, theme::YELLOW, theme::PAPER),
         (_, true, _) => (theme::YELLOW, theme::YELLOW, theme::INK),
-        (_, _, true) => (look.color, look.color, theme::INK),
+        (_, _, Stage::Over) => (theme::VIOLET, theme::VIOLET, theme::PAPER),
+        (_, _, Stage::Started | Stage::Active) => (look.color, look.color, theme::INK),
         _ if item.asks => (theme::PAPER, theme::YELLOW, theme::INK),
         _ => (theme::PAPER, look.color, theme::INK),
     };
@@ -662,8 +1009,46 @@ fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
     painter.galley(place, below, color);
 }
 
-/// Paints the lines for now and for every time that something waits for.
-fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) {
+/// Paints where the clip at `index` would go if it was dropped in this lane and row with its middle at
+/// this distance from the left.
+fn paint_target(
+    ui: &Ui,
+    items: &[Item],
+    places: &Places,
+    index: usize,
+    area: Rect,
+    (at, x): ((usize, usize), f32),
+) {
+    let painter = ui.painter();
+    let top = area.top() + TOP + places.top(at.0) + ABOVE + ROW * at.1 as f32;
+    if at.1 == places.heights[at.0] {
+        let bottom = area.top() + TOP + places.top(at.0 + 1);
+        let strip = Rect::from_x_y_ranges(area.x_range(), top - 4.0..=bottom - 6.0);
+        painter.rect_filled(strip, 0.0, theme::YELLOW.gamma_multiply(0.25));
+        let left = ui.clip_rect().left().max(area.left()) + 16.0;
+        painter.text(
+            pos2(left, strip.center().y),
+            Align2::LEFT_CENTER,
+            "Runs at the same time",
+            theme::strong_font(15.0),
+            theme::PAPER,
+        );
+        return;
+    }
+    let x = area.left() + gap(items, places, index, at, x);
+    let bar = Rect::from_center_size(pos2(x, top + CLIP.y / 2.0), vec2(6.0, CLIP.y));
+    painter.rect_filled(bar, 3.0, theme::YELLOW);
+}
+
+/// Paints the lines for now and for every time that something waits for. Returns the time whose flag was
+/// clicked, if that is `possible`.
+fn paint_times(
+    ui: &Ui,
+    places: &Places,
+    area: Rect,
+    now: Timestamp,
+    possible: bool,
+) -> Option<Timestamp> {
     let line = |column: usize, text: String, fill: Color32| {
         let painter = ui.painter();
         let x = area.left() + places.line(column);
@@ -679,27 +1064,48 @@ fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) {
         };
         painter.rect_filled(flag, round, fill);
         painter.galley(flag.min + vec2(11.0, 3.0), galley, theme::INK);
+        flag
     };
     line(places.now, "Now".to_owned(), theme::PAPER);
+    let mut clicked = None;
     for (column, time) in &places.times {
-        line(*column, moment(*time, now), theme::LILAC);
+        let text = moment(*time, now);
+        let flag = line(*column, text.clone(), theme::LILAC);
+        if !possible {
+            continue;
+        }
+        let response = ui.interact(flag, ui.scope_id().with(("time", time)), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+        if response.hovered() || response.has_focus() {
+            let tint = theme::INK.gamma_multiply(0.12);
+            ui.painter().rect_filled(flag, 0.0, tint);
+        }
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        if response.on_hover_text("Change this time").clicked() {
+            clicked = Some(*time);
+        }
     }
+    clicked
 }
 
-/// Paints an arrow into every clip that waits for one in another lane.
-fn paint_arrows(ui: &Ui, items: &[Item], rects: &[Rect]) {
-    for (item, rect) in items.iter().zip(rects) {
-        for (other, from) in items.iter().zip(rects) {
-            if other.lane == item.lane || !item.after.contains(&other.run) {
+/// Paints an arrow into every clip that waits for one in another row.
+fn paint_arrows(ui: &Ui, items: &[Item], places: &Places, rects: &[Rect]) {
+    for (index, (item, rect)) in items.iter().zip(rects).enumerate() {
+        for (other_index, (other, from)) in items.iter().zip(rects).enumerate() {
+            let same_row =
+                other.lane == item.lane && places.rows[index] == places.rows[other_index];
+            let waits = item.stage != Stage::Over && other.stage != Stage::Over;
+            if same_row || !waits || !item.after.contains(&other.run) {
                 continue;
             }
             let down = from.top() < rect.top();
-            let room = LANE - CLIP.y;
+            // Rows are closer to each other than lanes.
+            let room = if other.lane == item.lane { 6.0 } else { 21.0 };
             let x = rect.left() + 22.0;
             let (start, end, turn) = if down {
-                (from.bottom(), rect.top() - 3.0, rect.top() - room * 0.6)
+                (from.bottom(), rect.top() - 3.0, rect.top() - room)
             } else {
-                (from.top(), rect.bottom() + 3.0, rect.bottom() + room * 0.6)
+                (from.top(), rect.bottom() + 3.0, rect.bottom() + room)
             };
             let back = if down { -8.0 } else { 8.0 };
             let stroke = Stroke::new(3.0, theme::PAPER);
@@ -722,9 +1128,24 @@ mod tests {
         Item {
             run: run.to_owned(),
             lane,
+            row: Some(0),
             after: after.iter().map(ToString::to_string).collect(),
             ..Item::default()
         }
+    }
+
+    /// Returns a clip like item() that is as far as `stage`, in a row of its own.
+    fn beside(run: &str, stage: Stage) -> Item {
+        Item {
+            stage,
+            row: None,
+            ..item(run, 0, &[])
+        }
+    }
+
+    /// Returns where `items` are in two lanes without any other times.
+    fn arranged(items: &[Item]) -> Places {
+        arrange(items, 2, &BTreeSet::new())
     }
 
     /// Checks that clips stand after what they wait for, and behind the time they wait for.
@@ -734,7 +1155,7 @@ mod tests {
         let mut late = item("late", 1, &[]);
         late.start_at = Some(night);
         let mut works = item("works", 0, &[]);
-        works.started = true;
+        works.stage = Stage::Active;
         let items = [
             late,
             works,
@@ -742,7 +1163,7 @@ mod tests {
             item("check", 1, &["works"]),
             item("next", 0, &["check"]),
         ];
-        let places = arrange(&items, 2);
+        let places = arranged(&items);
         assert_eq!(places.now, 1);
         assert_eq!(places.columns, [3, 0, 4, 1, 2]);
         assert_eq!(places.times, [(3, night)]);
@@ -754,73 +1175,114 @@ mod tests {
         let night: Timestamp = "2026-12-24T23:00:00Z".parse().unwrap();
         let mut late = item("late", 1, &[]);
         late.start_at = Some(night);
-        let mut check = item("check", 0, &["b"]);
-        check.checks = Some("b".to_owned());
-        let items = [item("a", 0, &[]), item("b", 0, &[]), check, late];
-        let places = arrange(&items, 2);
+        let items = [
+            item("a", 0, &[]),
+            item("b", 0, &[]),
+            item("c", 0, &["b"]),
+            late,
+        ];
+        let places = arranged(&items);
         assert_eq!(places.columns, [0, 1, 2, 3]);
 
         // Before everything, it can't wait for anything any more.
-        let first = dropped(&items, &places, 2, 0, 0.0);
-        assert_eq!(first.order, ["check", "a", "b"]);
-        assert!(first.after.is_empty() && first.checks.is_none() && first.start_at.is_none());
+        let first = dropped(&items, &places, 2, (0, 0), 0.0);
+        assert_eq!(first.order, ["c", "a", "b"]);
+        assert!(first.after.is_empty() && first.start_at.is_none() && first.rows.is_empty());
+
+        let middle = places.left(2) + CLIP.x / 2.0;
+        let same = dropped(&items, &places, 2, (0, 0), middle);
+        assert_eq!(same.after, ["b"]);
+
+        // Straight down to the other agent it is the first one there.
+        let other = dropped(&items, &places, 2, (1, 0), middle);
+        assert!(other.after.is_empty());
+        assert_eq!(other.order, ["c", "late"]);
+        assert_eq!(other.rows["c"], 0);
 
         let end = places.left(3) + CLIP.x;
-        let last = dropped(&items, &places, 0, 1, end);
+        let last = dropped(&items, &places, 0, (1, 0), end);
         assert_eq!(last.order, ["late", "a"]);
         assert_eq!(last.start_at, Some(night));
 
-        let same = dropped(&items, &places, 2, 0, places.left(2) + CLIP.x / 2.0);
-        assert_eq!(same.after, ["b"]);
-        assert_eq!(same.checks.as_deref(), Some("b"));
+        // In a row below, the rows of all others stay what a person sees.
+        let below = dropped(&items, &places, 1, (0, 1), middle);
+        assert_eq!(below.order, ["b"]);
+        let rows = [("a", 0), ("b", 1), ("c", 0)].map(|(id, row)| (id.to_owned(), row));
+        assert_eq!(below.rows, BTreeMap::from(rows));
     }
 
-    /// Checks that a clip can be dragged in front of the only time.
+    /// Checks that there is room before and behind every time, also if nothing waits for it.
     #[test]
-    fn times_leave_room_before_them() {
+    fn times_have_room_around_them() {
+        let time = |hour: u8| -> Timestamp { format!("2026-12-24T{hour}:00:00Z").parse().unwrap() };
         let mut late = item("late", 0, &[]);
-        late.start_at = Some("2026-12-24T23:00:00Z".parse().unwrap());
+        late.start_at = Some(time(23));
         let items = [late];
-        let places = arrange(&items, 1);
-        assert_eq!((places.now, places.columns[0]), (0, 1));
-        let place = dropped(&items, &places, 0, 0, places.left(0) + CLIP.x / 2.0);
-        assert_eq!(place.start_at, None);
+        let marks = BTreeSet::from([time(21), time(22)]);
+        let places = arrange(&items, 1, &marks);
+        assert_eq!((places.now, places.columns[0]), (0, 3));
+        assert_eq!(places.times, [(1, time(21)), (2, time(22)), (3, time(23))]);
+        let at = |column| {
+            let x = places.left(column) + CLIP.x / 2.0;
+            dropped(&items, &places, 0, (0, 0), x).start_at
+        };
+        assert_eq!(
+            [at(0), at(1), at(2)],
+            [None, Some(time(21)), Some(time(22))]
+        );
     }
 
-    /// Checks that clips that run at the same time stand below each other.
+    /// Checks that clips that run at the same time stand below each other and rows stay in order.
     #[test]
     fn parallel_clips_share_a_column() {
-        let working = |run: &str, active| {
-            let mut item = item(run, 0, &[]);
-            (item.started, item.active, item.parallel) = (true, active, true);
-            item
-        };
-        let mut beside = item("beside", 0, &[]);
-        beside.parallel = true;
-        let mut later = item("later", 0, &["queued"]);
-        later.parallel = true;
+        let mut second = item("second", 0, &[]);
+        second.row = Some(4);
+        let mut third = item("third", 0, &[]);
+        third.row = Some(4);
         let items = [
-            working("a", true),
-            working("stuck", false),
-            working("b", true),
+            beside("a", Stage::Active),
+            beside("stuck", Stage::Started),
             item("queued", 0, &[]),
-            item("second", 0, &[]),
-            beside,
-            later,
+            second,
+            third,
             item("other", 1, &[]),
         ];
-        let places = arrange(&items, 2);
-        assert_eq!(places.now, 2);
-        assert_eq!(places.columns, [1, 0, 1, 2, 3, 2, 3, 2]);
-        assert_eq!(places.rows, [0, 0, 1, 0, 0, 1, 1, 0]);
-        assert_eq!(places.heights, [2, 1]);
-        assert_eq!(places.top(2), 2.0 * LANE + ROW);
+        let places = arranged(&items);
+        assert_eq!(places.now, 1);
+        assert_eq!(places.rows, [2, 3, 0, 1, 1, 0]);
+        assert_eq!(places.columns, [0, 0, 1, 1, 2, 1]);
+        assert_eq!(places.heights, [4, 1]);
+        assert_eq!(places.at(ABOVE), (0, 0));
+        assert_eq!(places.at(ABOVE + ROW), (0, 1));
+        assert_eq!(places.at(places.top(1) - 5.0), (0, 4));
+        assert_eq!(places.at(places.top(1) + ABOVE), (1, 0));
     }
 
-    /// Checks that a circle in the form doesn't hang the window.
+    /// Checks that what is over stands in front of what runs, and below each other if it overlapped.
+    #[test]
+    fn history_is_on_the_left() {
+        let time = |minute: i64| Timestamp::from_second(60 * minute).unwrap();
+        let over = |run: &str, from, to| Item {
+            time: Some((time(from), time(to))),
+            ..beside(run, Stage::Over)
+        };
+        let items = [
+            over("last", 20, 30),
+            over("first", 0, 5),
+            over("beside", 2, 9),
+            beside("works", Stage::Active),
+            item("next", 0, &[]),
+        ];
+        let places = arranged(&items);
+        assert_eq!(places.now, 3);
+        assert_eq!(places.columns, [1, 0, 0, 2, 3]);
+        assert_eq!(places.rows, [0, 0, 1, 1, 0]);
+    }
+
+    /// Checks that a circle doesn't hang the window.
     #[test]
     fn circles_end() {
         let items = [item("a", 0, &["b"]), item("b", 1, &["a"])];
-        assert_eq!(arrange(&items, 2).columns.len(), 2);
+        assert_eq!(arranged(&items).columns.len(), 2);
     }
 }

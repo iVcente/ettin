@@ -1,6 +1,6 @@
 [package]
 name = "ettin"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Coordinates coding agents across local projects."
 default-run = "ettin"

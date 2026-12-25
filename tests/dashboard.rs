@@ -48,18 +48,39 @@ fn open_with(fixture: &Fixture, desktop: Option<Desktop>) -> Harness<'static, Da
     builder.build_eframe(move |creation| Dashboard::new(&creation.egui_ctx, home, programs, clock))
 }
 
+/// Returns whether `text` is part of the window, or below the name of something on the timeline.
+fn shows(harness: &Harness<'_, Dashboard>, text: &str) -> bool {
+    let says = |node: &egui_kittest::kittest::AccessKitNode<'_>| {
+        node.description().is_some_and(|below| below.contains(text))
+    };
+    let below = harness.query_all(egui_kittest::kittest::By::new().predicate(says));
+    harness.query_all_by_label_contains(text).next().is_some() || below.count() > 0
+}
+
 /// Draws the window again and again until `text` is part of it.
+#[track_caller]
 fn wait_for_text(harness: &mut Harness<'_, Dashboard>, text: &str) {
     let started = Instant::now();
-    while harness.query_all_by_label_contains(text).next().is_none() {
-        assert!(started.elapsed() < PATIENCE, "'{text}' never appeared");
+    while !shows(harness, text) {
+        if started.elapsed() > PATIENCE {
+            give_up(harness, &format!("'{text}' never appeared"));
+        }
         thread::sleep(Duration::from_millis(20));
         harness.step();
     }
     harness.run_steps(2);
 }
 
+/// Ends the test because of `problem`, with a picture of the window.
+#[track_caller]
+fn give_up(harness: &mut Harness<'_, Dashboard>, problem: &str) -> ! {
+    let test = thread::current().name().unwrap_or_default().to_owned();
+    picture(harness, &format!("missing-{test}"));
+    panic!("{problem}");
+}
+
 /// Clicks the first element that is called exactly `label`.
+#[track_caller]
 fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
     wait_for_text(harness, label);
     // What is below the edge of the window can't be clicked before it is scrolled there.
@@ -130,6 +151,7 @@ fn named(run: &str, title: &str, tasks: &str) -> String {
 }
 
 /// Types `text` into the field called `label`.
+#[track_caller]
 fn type_into(harness: &mut Harness<'_, Dashboard>, role: Role, label: &str, text: &str) {
     harness.get_by_role_and_label(role, label).focus();
     harness.run_steps(2);
@@ -138,6 +160,7 @@ fn type_into(harness: &mut Harness<'_, Dashboard>, role: Role, label: &str, text
 }
 
 /// Draws the window until the saved state fits `condition`.
+#[track_caller]
 fn wait_for_state(
     harness: &mut Harness<'_, Dashboard>,
     fixture: &Fixture,
@@ -145,7 +168,9 @@ fn wait_for_state(
 ) {
     let started = Instant::now();
     while !condition(&saved(fixture)) {
-        assert!(started.elapsed() < PATIENCE, "the state never fit");
+        if started.elapsed() > PATIENCE {
+            give_up(harness, "the state never fit");
+        }
         thread::sleep(Duration::from_millis(20));
         harness.step();
     }
@@ -154,6 +179,13 @@ fn wait_for_state(
 
 /// Drags the clip called `title` on the timeline by the given distance.
 fn drag(harness: &mut Harness<'_, Dashboard>, title: &str, x: f32, y: f32) {
+    let end = lift(harness, title, x, y);
+    harness.drop_at(end);
+    harness.run_steps(3);
+}
+
+/// Begins to drag the clip like drag(), and returns where the pointer still holds it.
+fn lift(harness: &mut Harness<'_, Dashboard>, title: &str, x: f32, y: f32) -> egui::Pos2 {
     let button = harness.get_by_role_and_label(Role::Button, title);
     let start = button.rect().center();
     let end = start + egui::vec2(x, y);
@@ -163,8 +195,7 @@ fn drag(harness: &mut Harness<'_, Dashboard>, title: &str, x: f32, y: f32) {
         harness.hover_at(start + (end - start) * f32::from(step) / 4.0);
         harness.run_steps(1);
     }
-    harness.drop_at(end);
-    harness.run_steps(3);
+    end
 }
 
 /// Lets the scheduler end, so that its thread can be joined.
@@ -192,7 +223,7 @@ fn both_clients_share_a_run() {
     ) + &task(
         "review",
         "codex",
-        "depends_on = ['build']\nreviews = 'build'\nread = ['code']",
+        "depends_on = ['build']\nread = ['code']",
         "",
     );
     let file = fixture.path("alpha", "handoff.toml");
@@ -249,8 +280,7 @@ fn both_clients_share_a_run() {
     wait_for_state(&mut window, &fixture, |state| state.runs["night"].is_done());
     let report = client(&fixture, &["report", "night"]).1;
     assert!(report.contains("2 of 2 tasks done"));
-    click(&mut window, "Back to alpha");
-    wait_for_text(&mut window, "Finished");
+    click(&mut window, "Close");
     wait_for_text(&mut window, "Nothing to do");
     picture(&mut window, "finished");
     stop(&mut window, server);
@@ -400,6 +430,7 @@ fn credit_can_run_out() {
     wait_for_text(&mut window, "On hold");
     let runs = saved(&fixture).runs;
     assert!(runs.values().all(|run| run.control == RunControl::Paused));
+    click(&mut window, "Write the usage guide");
     click(&mut window, "Continue");
     wait_for_text(&mut window, "Claude is out of credit until");
     picture(&mut window, "credit");
@@ -426,6 +457,7 @@ fn people_can_add_and_move_handoffs() {
     drop(scheduler);
     let server = serve(&fixture);
     let mut window = open(&fixture);
+    wait_until_online(&mut window);
     wait_for_text(&mut window, "1 working");
     let add = |window: &mut Harness<'_, Dashboard>, title: &str, brief: &str| {
         click(window, "Add a handoff");
@@ -433,9 +465,13 @@ fn people_can_add_and_move_handoffs() {
         type_into(window, Role::MultilineTextInput, "Description", brief);
     };
 
-    add(&mut window, "Shorten the readme", "Half as long.");
+    let script = "```script\n[[attempt]]\ncheck = ['build']\n```\n\n";
+    let shorten = format!("{script}Half as long.");
+    add(&mut window, "Shorten the readme", &shorten);
     picture(&mut window, "form");
-    click(&mut window, "Add to the queue");
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    click(&mut window, "Add it here");
     wait_for_text(&mut window, "1 working");
     wait_for_state(&mut window, &fixture, |state| {
         let run = state.runs.get("shorten-the-readme");
@@ -444,38 +480,44 @@ fn people_can_add_and_move_handoffs() {
     let runs = saved(&fixture).runs;
     let readme = &runs["shorten-the-readme"];
     assert!(readme.after.is_empty());
-    assert_eq!(readme.tasks[0].spec.brief, "Half as long.");
+    assert_eq!(readme.tasks[0].spec.brief, shorten);
+
+    // Nothing starts while everything gets its place.
+    click(&mut window, "Stop alpha");
 
     add(
         &mut window,
         "Check the usage guide",
-        "Read it as a beginner.",
+        &format!("{script}Read it as a beginner."),
     );
     pick(&mut window, "Model", "small");
     click(&mut window, "Codex");
     pick(&mut window, "Model", "large");
     pick(&mut window, "Effort", "medium");
-    click(&mut window, "After other handoffs");
-    click(&mut window, "Pick on the timeline");
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    picture(&mut window, "placing");
+    click(&mut window, "Add it here");
+    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
+    // Work can also wait for the other agent.
+    click(&mut window, "Check the usage guide");
+    click(&mut window, "Wait for others");
     wait_for_text(&mut window, "What has to be done before");
     click(&mut window, "Write the usage guide");
     wait_for_text(&mut window, "It starts once");
     picture(&mut window, "picking");
-    click(&mut window, "Add to the queue");
-    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
+    click(&mut window, "Done");
     let check = saved(&fixture).runs["check-the-usage-guide"].clone();
     assert_eq!(check.after, ["guide"]);
-    assert_eq!(check.tasks[0].spec.reviews, None);
     assert_eq!(check.tasks[0].spec.provider, "codex");
     assert_eq!(check.tasks[0].choice.to_string(), "large, medium effort");
 
     // The name of another handoff leads to it.
     click(&mut window, "\u{201c}Write the usage guide\u{201d}");
-    click(&mut window, "Back to alpha");
+    wait_for_text(&mut window, "Cancel this handoff");
+    click(&mut window, "Close");
 
-    // Two in the morning is always ahead of the clock of the simulation, whatever the time zone.
-    add(&mut window, "Update the packages", "Only the small ones.");
-    click(&mut window, "At a time");
+    click(&mut window, "+ Time");
     let field = window.get_by_role_and_label(Role::TextInput, "at");
     field.focus();
     window.run_steps(2);
@@ -493,32 +535,51 @@ fn people_can_add_and_move_handoffs() {
         .type_text("23:59");
     window.run_steps(3);
     picture(&mut window, "time");
-    click(&mut window, "Add to the queue");
+    click(&mut window, "Add it");
+    // The last place is in front of the time, and a drag puts it behind.
+    let update = format!("{script}Only the small ones.");
+    add(&mut window, "Update the packages", &update);
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    drag(&mut window, "Update the packages", 330.0, 0.0);
+    picture(&mut window, "placed");
+    click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 4);
-    let start = saved(&fixture).runs["update-the-packages"]
-        .start_at
-        .unwrap();
-    assert!(start > fixture.clock.now());
-
-    click(&mut window, "Timeline");
-    wait_for_text(&mut window, "Drag a handoff left or right");
+    let start = saved(&fixture).runs["update-the-packages"].start_at;
+    assert!(start.is_some_and(|start| start > fixture.clock.now()));
     picture(&mut window, "timeline");
-    // To the front of the other lane, which changes the agent.
-    drag(&mut window, "Shorten the readme", -60.0, 140.0);
+
+    // To the front of the other lane, where it doesn't wait for anything.
+    let end = lift(&mut window, "Shorten the readme", -60.0, 140.0);
+    picture(&mut window, "lifted");
+    window.drop_at(end);
+    window.run_steps(3);
     wait_for_state(&mut window, &fixture, |state| {
         state.runs["shorten-the-readme"].tasks[0].spec.provider == "codex"
     });
     // Behind the time, which makes it wait as long.
-    drag(&mut window, "Shorten the readme", 700.0, 0.0);
+    drag(&mut window, "Shorten the readme", 900.0, 0.0);
     wait_for_state(&mut window, &fixture, |state| {
-        state.runs.get("shorten-the-readme").unwrap().start_at == Some(start)
+        state.runs["shorten-the-readme"].start_at == start
     });
     click(&mut window, "Shorten the readme");
     picture(&mut window, "clip");
+    click(&mut window, "Start alpha");
     click(&mut window, "Start it now");
     wait_for_state(&mut window, &fixture, |state| {
         state.runs["shorten-the-readme"].start_at.is_none()
     });
+
+    // The flag of a time changes it for everything behind it.
+    click(&mut window, "alpha");
+    let flag = egui_kittest::kittest::By::new().role(Role::Button);
+    window.get(flag.label_contains("23:59")).click();
+    window.run_steps(3);
+    click(&mut window, "Remove the time");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["update-the-packages"].start_at.is_none()
+    });
+
     click(&mut window, "Update the packages");
     click(&mut window, "Change");
     type_into(
@@ -527,15 +588,30 @@ fn people_can_add_and_move_handoffs() {
         "Description",
         " Really.",
     );
-    click(&mut window, "As soon as possible");
     pick(&mut window, "Model", "small");
+    picture(&mut window, "change");
+    // What was typed is still there after a look at the details.
+    click(&mut window, "Details");
+    click(&mut window, "Change");
     click(&mut window, "Save");
     wait_for_state(&mut window, &fixture, |state| {
         let run = &state.runs["update-the-packages"];
-        run.start_at.is_none() && run.tasks[0].spec.brief.contains("Really.")
+        run.tasks[0].spec.brief.contains("Really.")
     });
     let packages = saved(&fixture).runs["update-the-packages"].clone();
     assert_eq!(packages.tasks[0].choice.model.as_deref(), Some("small"));
+
+    // To the row below, which runs at the same time as the first one.
+    click(&mut window, "alpha");
+    let end = lift(&mut window, "Update the packages", 20.0, 90.0);
+    picture(&mut window, "lifted-below");
+    window.drop_at(end);
+    window.run_steps(3);
+    wait_for_state(&mut window, &fixture, |state| {
+        let packages = &state.runs["update-the-packages"];
+        packages.row == Some(1) && packages.has_started()
+    });
+    picture(&mut window, "row-below");
 
     // A whole handoff in the description brings everything with it, and still needs a yes.
     click(&mut window, "Add a handoff");
@@ -548,25 +624,14 @@ fn people_can_add_and_move_handoffs() {
     });
     assert!(saved(&fixture).runs["whole"].approved_at.is_none());
 
-    // Finished work can still be checked.
+    // Finished work stays on the timeline.
     fs::write(gate, "").unwrap();
     wait_for_state(&mut window, &fixture, |state| state.runs["guide"].is_done());
-    click(&mut window, "List");
-    wait_for_text(&mut window, "Finished");
+    click(&mut window, "Timeline");
     window.set_size(egui::vec2(1280.0, 1500.0));
     click(&mut window, "Write the usage guide");
-    picture(&mut window, "neighbors");
-    click(&mut window, "Check this work");
-    wait_for_text(&mut window, "It only reads");
-    picture(&mut window, "check");
-    click(&mut window, "Add to the queue");
-    let id = "check-write-the-usage-guide";
-    wait_for_state(&mut window, &fixture, |state| state.runs.contains_key(id));
-    let task = saved(&fixture).runs[id].tasks[0].clone();
-    assert_eq!(task.spec.reviews.as_deref(), Some("guide/a"));
-    assert_eq!(task.spec.provider, "codex");
-    let writes = |space: &ettin::model::Workspace| space.access == ettin::model::Access::Write;
-    assert!(!task.spec.workspaces.iter().any(writes));
+    wait_for_text(&mut window, "The plan");
+    picture(&mut window, "history");
     stop(&mut window, server);
 }
 
@@ -593,8 +658,6 @@ fn the_guide_offers_a_first_try() {
     let mut runs = saved(&fixture).runs;
     runs.remove("old");
     assert_eq!(runs["practice-check"].after, ["practice-poem"]);
-    let check = &runs["practice-check"].tasks[0].spec;
-    assert_eq!(check.reviews.as_deref(), Some("practice-poem/work"));
     assert!(runs.values().all(|run| run.approved_at.is_none()));
     click(&mut window, "Start all");
     wait_for_state(&mut window, &fixture, |state| {
@@ -719,7 +782,7 @@ fn settings_can_be_switched() {
     assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
     wait_for_state(&mut window, &fixture, |state| state.runs["alone"].is_done());
     click(&mut window, "beta");
-    click(&mut window, "See more");
+    click(&mut window, "Simulated night");
     wait_for_text(&mut window, "Started without asking");
     picture(&mut window, "automatic");
 
@@ -736,6 +799,7 @@ fn automatic_start_can_be_taken_back() {
     let fixture = Fixture::new();
     let server = serve(&fixture);
     let mut window = open(&fixture);
+    wait_until_online(&mut window);
     click(&mut window, "beta");
     menu(&mut window, "beta", "Project settings");
     for wanted in [true, false, true, false] {
@@ -905,7 +969,7 @@ fn details_are_readable() {
     let server = serve(&fixture);
     let mut window = open(&fixture);
     window.set_size(egui::vec2(1280.0, 1700.0));
-    click(&mut window, "See more");
+    click(&mut window, "Simulated night");
     wait_for_text(&mut window, "What Claude did");
     wait_for_text(&mut window, "Old files load");
     wait_for_text(&mut window, "Step 12 changes");
@@ -961,13 +1025,7 @@ fn buttons_keep_their_size() {
         let buttons = window.query_all_by_role(Role::Button);
         buttons.map(|button| button.rect()).collect::<Vec<_>>()
     };
-    for page in [
-        "alpha",
-        "All handoffs",
-        "Timeline",
-        "Settings",
-        "How ettin works",
-    ] {
+    for page in ["alpha", "Timeline", "Settings", "How ettin works"] {
         click(&mut window, page);
         window.hover_at(egui::pos2(1270.0, 5.0));
         window.run_steps(3);
@@ -1029,7 +1087,7 @@ fn handoffs_can_run_side_by_side() {
     picture(&mut window, "together");
     click(&mut window, "Start all at the same time");
     wait_for_text(&mut window, "3 working");
-    picture(&mut window, "parallel-list");
+    picture(&mut window, "parallel");
     assert!(saved(&fixture).runs.values().all(|run| run.parallel));
 
     let add = |window: &mut Harness<'_, Dashboard>, title: &str| {
@@ -1039,9 +1097,12 @@ fn handoffs_can_run_side_by_side() {
         type_into(window, Role::MultilineTextInput, "Description", brief);
     };
     add(&mut window, "Write the credits");
-    click(&mut window, "Run at the same time as others");
-    picture(&mut window, "parallel-form");
-    click(&mut window, "Add to the queue");
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    // Three rows are in use, and it needs another one to start at once.
+    drag(&mut window, "Write the credits", 0.0, 348.0);
+    picture(&mut window, "parallel-place");
+    click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| {
         let run = state.runs.get("write-the-credits");
         run.is_some_and(|run| run.is_done())
@@ -1056,9 +1117,7 @@ fn handoffs_can_run_side_by_side() {
     picture(&mut window, "together-one");
     click(&mut window, "Start it next to the others");
     wait_for_text(&mut window, "4 working");
-    click(&mut window, "Timeline");
     picture(&mut window, "parallel-timeline");
-    click(&mut window, "List");
     click(&mut window, "Add the sounds");
     wait_for_text(&mut window, "It runs at the same time as others.");
     wait_for_text(&mut window, "The same folder was also in use by");

@@ -175,9 +175,6 @@ impl Dashboard {
                 if theme::link(ui, "Timeline").clicked() {
                     self.view = Some(View::Timeline);
                 }
-                if theme::link(ui, "All handoffs").clicked() {
-                    self.view = Some(View::List);
-                }
             });
         });
         match need {

@@ -122,10 +122,20 @@ pub enum Request {
         /// Whether it does.
         parallel: bool,
     },
+    /// Submit a handoff, give it a place and approve it. Refused like an approval.
+    Add {
+        /// The handoff as TOML.
+        text: String,
+        /// Its place, in which an empty ID stands for the new run.
+        place: Arrangement,
+    },
     /// Change what a run waits for. Refused like an approval.
     Arrange {
         /// The run.
         run: String,
+        /// Who does its current task from now on, or `None` to keep that.
+        #[serde(default)]
+        provider: Option<String>,
         /// Its new place.
         place: Arrangement,
     },
@@ -185,6 +195,7 @@ impl Request {
             self,
             Self::Approve { .. }
                 | Self::Accept { .. }
+                | Self::Add { .. }
                 | Self::Arrange { .. }
                 | Self::SetParallel { .. }
                 | Self::Revise { .. }

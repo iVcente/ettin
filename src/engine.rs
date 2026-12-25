@@ -6,9 +6,8 @@
 use crate::clock::{local, minutes};
 use crate::config::Limits;
 use crate::model::{
-    Access, Attempt, ClaimedStatus, Ending, FailureKind, Finding, Machine, ModelChoice, Phase,
-    ProcessIdentity, Run, RunControl, State, StopReason, Task, TaskSpec, TaskStatus, WorkerResult,
-    Workspace,
+    Access, Attempt, ClaimedStatus, Ending, FailureKind, Machine, ModelChoice, Phase,
+    ProcessIdentity, Run, RunControl, State, StopReason, Task, TaskSpec, TaskStatus, Workspace,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -361,8 +360,7 @@ pub fn accept(state: &mut State, run: &str, task: &str) -> Result<(), EngineErro
 
 /// Lets a task that ended without success try again, up to the limit per task.
 ///
-/// The `answer` is passed on to the agent, which may have stopped to ask for a decision. A review
-/// that rejected the work sends it back first, together with the answer.
+/// The `answer` is passed on to the agent, which may have stopped to ask for a decision.
 ///
 /// # Errors
 ///
@@ -376,7 +374,6 @@ pub fn retry(
     limits: &Limits,
 ) -> Result<(), EngineError> {
     open_run_mut(state, run)?;
-    let rejection = last_rejection(state, run, task);
     let task = task_mut(state, run, task)?;
     if !matches!(task.status, TaskStatus::Partial | TaskStatus::Blocked) {
         return Err(EngineError::NotRetryable {
@@ -392,19 +389,12 @@ pub fn retry(
     task.status = TaskStatus::Pending;
     let answer = answer.map(str::trim).filter(|answer| !answer.is_empty());
     let answer = answer.map(|answer| format!("The owner decided: {answer}"));
-    task.directions.extend(answer.clone());
+    task.directions.extend(answer);
     task.resume_note = Some(format!(
         "A retry was requested. The previous attempt ended like this: {}",
         task.outcome
     ));
     task.outcome = "Retry requested.".to_owned();
-    if let (Some(list), Some(target)) = (rejection, task.spec.reviews.clone()) {
-        task.resume_note = Some(review_again(&list));
-        let (run, target) = target.split_once('/').unwrap_or((run, &target));
-        let target = task_mut(state, run, target)?;
-        reopen(target, &list);
-        target.directions.extend(answer);
-    }
     Ok(())
 }
 
@@ -414,7 +404,10 @@ pub fn retry(
 ///
 /// Returns an error if the run doesn't exist or was cancelled.
 pub fn set_parallel(state: &mut State, run: &str, parallel: bool) -> Result<(), EngineError> {
-    open_run_mut(state, run)?.parallel = parallel;
+    let run = open_run_mut(state, run)?;
+    run.parallel = parallel;
+    // In the row of another run it would still wait for that one.
+    run.row = None;
     Ok(())
 }
 
@@ -426,10 +419,24 @@ pub struct Arrangement {
     pub after: Vec<String>,
     /// The time before which nothing starts.
     pub start_at: Option<Timestamp>,
-    /// The run in `after` whose work this one checks, if it does. Problems send that work back once.
-    pub checks: Option<String>,
     /// Runs that take each other's places in the queue, in their new order. Empty changes nothing.
     pub order: Vec<String>,
+    /// The rows of all runs of its agent the way a person sees them. Empty changes nothing.
+    ///
+    /// A run that gets a row like this only waits for others in the same row.
+    pub rows: BTreeMap<String, u32>,
+}
+
+impl Arrangement {
+    /// Puts `id` in the place of the empty ID, which stands for a run that isn't there yet.
+    pub fn name(&mut self, id: &str) {
+        for own in self.order.iter_mut().filter(|own| own.is_empty()) {
+            id.clone_into(own);
+        }
+        if let Some(row) = self.rows.remove("") {
+            self.rows.insert(id.to_owned(), row);
+        }
+    }
 }
 
 /// Changes what `run` waits for and when its turn comes, as long as nothing of it was started.
@@ -451,43 +458,33 @@ pub fn arrange(state: &mut State, run: &str, wanted: Arrangement) -> Result<(), 
             open.extend(&other.after);
         }
     }
-    let checked = wanted.checks.filter(|id| wanted.after.contains(id));
-    let checked = checked.and_then(|id| {
-        let last = state.runs.get(&id)?.tasks.last()?;
-        Some(format!("{id}/{}", last.spec.id))
-    });
     let run = unstarted_run_mut(state, run)?;
-    if let [only] = run.tasks.as_mut_slice() {
-        only.spec.reviews = checked;
-    } else {
-        for task in &mut run.tasks {
-            let earlier = task
-                .spec
-                .reviews
-                .as_ref()
-                .and_then(|name| name.split_once('/'));
-            if earlier.is_some_and(|(id, _)| !wanted.after.iter().any(|other| other == id)) {
-                task.spec.reviews = None;
-            }
-        }
-    }
     run.after = wanted.after;
     run.start_at = wanted.start_at;
+    if wanted.rows.contains_key(&run.id) {
+        run.parallel = true;
+    }
+    for (id, row) in &wanted.rows {
+        if let Some(run) = state.runs.get_mut(id).filter(|run| !run.is_over()) {
+            run.row = Some(*row);
+        }
+    }
     reorder(state, &wanted.order);
     Ok(())
 }
 
 /// Lets the runs in `order` take each other's places in the queue.
 fn reorder(state: &mut State, order: &[String]) {
-    let runs = order.iter().filter_map(|id| state.runs.get(id));
-    let mut places: Vec<Timestamp> = runs.filter_map(|run| run.place().0).collect();
+    let ids = order.iter().filter(|id| state.runs.contains_key(*id));
+    let ids: Vec<&String> = ids.collect();
+    // Without an approval a run is as far back as it would be if that came with it.
+    let place = |id: &&String| {
+        let run = &state.runs[*id];
+        run.place().0.unwrap_or(run.submitted_at)
+    };
+    let mut places: Vec<Timestamp> = ids.iter().map(place).collect();
     places.sort();
     let mut last = Timestamp::MIN;
-    let approved = |run: &Run| run.place().0.is_some();
-    let ids = order
-        .iter()
-        .filter(|id| state.runs.get(*id).is_some_and(approved));
-    let ids: Vec<&String> = ids.collect();
     for (id, place) in ids.into_iter().zip(places) {
         // Runs that were approved together share a time, which would leave their order open.
         let place = place.max(last + jiff::SignedDuration::from_nanos(1));
@@ -574,7 +571,33 @@ pub fn hand_over(
     task.launch_failures = 0;
     task.transient_failures = 0;
     task.outcome = format!("Handed over to {provider}.");
+    // The rows of its old agent mean nothing for the new one.
+    run_mut(state, run)?.row = None;
     Ok(())
+}
+
+/// Gives the first task of `run` that isn't done to `provider`, like hand_over(). Nothing changes if it
+/// has that one already.
+///
+/// # Errors
+///
+/// Returns the errors of hand_over().
+pub fn move_to(
+    state: &mut State,
+    run: &str,
+    provider: &str,
+    default: ModelChoice,
+    limits: &Limits,
+) -> Result<(), EngineError> {
+    let mut tasks = run_mut(state, run)?.tasks.iter();
+    let open = tasks.find(|task| task.status != TaskStatus::Done);
+    match open.filter(|task| task.spec.provider != provider) {
+        Some(task) => {
+            let task = task.spec.id.clone();
+            hand_over(state, run, &task, provider, default, limits)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Lets a halted or paused provider be used again.
@@ -717,8 +740,9 @@ pub fn needs_free_machine(state: &State) -> bool {
 
 /// Returns why `task` of `run` can't run next to `attempt`, if it can't.
 ///
-/// A person who lets a run work in parallel takes care of what it shares with others. Only work that
-/// needs the machine for itself still gets it.
+/// Runs in one row of an agent always take turns. Apart from that, a person who lets a run work in
+/// parallel takes care of what it shares with others. Only work that needs the machine for itself still
+/// gets it.
 fn conflict(state: &State, run: &Run, task: &Task, attempt: &Attempt) -> Option<Wait> {
     let holder = attempt.id();
     let alone = |machine| machine == Machine::Quiet;
@@ -726,7 +750,15 @@ fn conflict(state: &State, run: &Run, task: &Task, attempt: &Attempt) -> Option<
         return Some(Wait::Machine { holder });
     }
     let other = state.runs.get(&attempt.run);
-    if attempt.run != run.id && (run.parallel || other.is_some_and(|other| other.parallel)) {
+    let takes_turns = other.is_some_and(|other| {
+        let row = run.shared_row();
+        attempt.provider == task.spec.provider
+            && other.project == run.project
+            && row.is_some()
+            && row == other.shared_row()
+    });
+    let parallel = run.parallel || other.is_some_and(|other| other.parallel);
+    if attempt.run != run.id && parallel && !takes_turns {
         return None;
     }
     if attempt.provider == task.spec.provider {
@@ -918,9 +950,6 @@ pub fn finish(
     {
         apply_to_task(task, ending, &gaps, provider_note, limits, now);
     }
-    if let Some(result) = &result {
-        settle_review(state, &attempt, result);
-    }
     let verdict = state
         .runs
         .get(&attempt.run)
@@ -1012,10 +1041,7 @@ fn apply_to_task(
     }
     task.not_before = None;
     match ending {
-        Ending::Report(result)
-            if gaps.is_empty()
-                && (result.status == ClaimedStatus::Done || result.is_rejection(&task.spec)) =>
-        {
+        Ending::Report(result) if gaps.is_empty() && result.status == ClaimedStatus::Done => {
             task.status = TaskStatus::Done;
             task.resume_note = None;
             task.outcome = result.summary;
@@ -1104,94 +1130,6 @@ fn repair_or_end(task: &mut Task, reason: &str, repairable: bool, end: TaskStatu
     } else {
         task.status = end;
         task.outcome = reason.to_owned();
-    }
-}
-
-/// Acts on the blocking findings of an accepted review.
-///
-/// Technical problems reopen the reviewed task once. Anything else needs a person.
-fn settle_review(state: &mut State, attempt: &Attempt, result: &WorkerResult) {
-    let Some(run) = state.runs.get(&attempt.run) else {
-        return;
-    };
-    let Some(review) = run.task(&attempt.task) else {
-        return;
-    };
-    let Some(target_id) = review.spec.reviews.clone() else {
-        return;
-    };
-    let blocking = result.blocking_findings();
-    if review.status != TaskStatus::Done || blocking.is_empty() {
-        return;
-    }
-    let first_cycle = review.review_cycles == 0;
-    let list = describe(&blocking);
-    let technical = blocking
-        .iter()
-        .all(|finding| finding.kind == FailureKind::Technical);
-    let (target_run, target) = target_id
-        .split_once('/')
-        .unwrap_or((&attempt.run, &target_id));
-    let reopened = open_run_mut(state, target_run).is_ok_and(|run| {
-        let Some(target) = run.task_mut(target).filter(|_| technical && first_cycle) else {
-            return false;
-        };
-        reopen(target, &list);
-        true
-    });
-    if let Ok(review) = task_mut(state, &attempt.run, &attempt.task) {
-        if reopened {
-            review.review_cycles += 1;
-            review.status = TaskStatus::Pending;
-            review.resume_note = Some(review_again(&list));
-            review.outcome = format!("Found blocking problems and reopened '{target_id}'.");
-        } else {
-            review.status = TaskStatus::Blocked;
-            review.outcome = format!("Blocking findings need a decision: {list}");
-        }
-    }
-}
-
-/// Returns the descriptions of `findings` in one line.
-fn describe(findings: &[&Finding]) -> String {
-    let descriptions: Vec<&str> = findings
-        .iter()
-        .map(|finding| finding.description.as_str())
-        .collect();
-    descriptions.join(" / ")
-}
-
-/// Sends `task` back to work on the problems in `list`, which a review found.
-fn reopen(task: &mut Task, list: &str) {
-    task.status = TaskStatus::Pending;
-    task.resume_note = Some("A review sent the finished work back. Fix only that.".to_owned());
-    task.directions.push(format!(
-        "A review found this, and it has to be fixed: {list}"
-    ));
-    task.outcome = "Sent back by a review.".to_owned();
-}
-
-/// Returns the note for a reviewer that already found the problems in `list` once.
-fn review_again(list: &str) -> String {
-    format!("The work was sent back once. Check these earlier findings first: {list}")
-}
-
-/// Returns the blocking problems that made the last attempt of `task` in `run` reject other work.
-fn last_rejection(state: &State, run: &str, task: &str) -> Option<String> {
-    let spec = &state.runs.get(run)?.task(task)?.spec;
-    let attempts = state.attempts.values();
-    let last = attempts
-        .filter(|attempt| attempt.run == run && attempt.task == task)
-        .max_by_key(|attempt| attempt.number)?;
-    match &last.phase {
-        Phase::Finished {
-            result: Some(result),
-            gaps,
-            ..
-        } if gaps.is_empty() && result.is_rejection(spec) => {
-            Some(describe(&result.blocking_findings()))
-        }
-        _ => None,
     }
 }
 

@@ -10,24 +10,37 @@ const STEPS: [(&str, Mood, &str, &str); 6] = [
         Mood::Asking,
         "You write a handoff",
         "A handoff is a piece of work with everything an agent has to know: what to do, what to leave \
-        alone, and how to tell that it's done. You can also ask Claude or Codex in one of your own \
-        sessions to write handoffs for ettin.",
+        alone, and how to tell that it's done. It can also be to check what another handoff did. You can \
+        ask Claude or Codex in one of your own sessions to write handoffs for ettin.",
+    ),
+    (
+        "codex",
+        Mood::Awake,
+        "You put it on the timeline",
+        "Every agent has a lane, and a row of handoffs runs from left to right. Drag a handoff to change \
+        the order or the agent. Add a time and drag handoffs behind it to make them wait until then.",
+    ),
+    (
+        "claude",
+        Mood::Busy,
+        "A row below runs at the same time",
+        "Drag a handoff to the row below and it doesn't wait for the ones above. Then several Claudes can \
+        work side by side, also in the same folder. ettin doesn't keep them apart, so give each one its \
+        own files to change.",
     ),
     (
         "codex",
         Mood::Busy,
         "An agent does it alone",
-        "ettin starts Claude Code or Codex with your subscription. Nobody has to watch, and finished \
-        work waits for you in the list.",
+        "ettin starts Claude Code or Codex with your subscription, and nobody has to watch. Finished work \
+        is on the left of \"Now\". Click a handoff to see what the agent did.",
     ),
     (
         "claude",
-        Mood::Busy,
-        "In turn, or all at the same time",
-        "Usually an agent does one handoff after the other, and two agents don't edit the same folder at \
-        once. Tick \"Run at the same time as others\" in a handoff and it starts without waiting. Then \
-        several Claudes can work side by side, also in the same folder. ettin doesn't keep them apart, so \
-        give each one its own files to change.",
+        Mood::Asleep,
+        "The page turns yellow when it needs you",
+        "An agent has a question, ran out of credit, or something wants to start. When the page is violet, \
+        you can leave it alone.",
     ),
     (
         "codex",
@@ -36,20 +49,6 @@ const STEPS: [(&str, Mood, &str, &str); 6] = [
         "A model or an effort that is written in the handoff always wins. If it says nothing, ettin takes \
         what you choose when you let it start, then what you chose when you set up ettin, and in the end \
         the default of Claude Code or Codex.",
-    ),
-    (
-        "codex",
-        Mood::Awake,
-        "Another one can check it",
-        "Open a handoff and press \"Check this work\". That adds a second handoff, which only reads. If \
-        it finds a problem, the first one goes back once to be fixed.",
-    ),
-    (
-        "claude",
-        Mood::Asleep,
-        "The page turns yellow when it needs you",
-        "An agent has a question, ran out of credit, or something wants to start. When the page is violet, \
-        you can leave it alone.",
     ),
 ];
 

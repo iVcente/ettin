@@ -43,7 +43,7 @@ function New-DemoTask([string]$Id, [string]$Provider, [string]$Fields, [string]$
 
 $game = "id = 'loader-fix'`nproject = 'game'`ntitle = 'Fix the asset loader'`nwindow_hours = 10`n"
 $game += New-DemoTask 'fix' 'claude' "write = ['code']`nmachine = 'heavy'`nchecks = ['build']`ncriteria = ['loads-old-files']" "[[attempt]]`nedit = ['loader.txt']`ncheck = ['build']`nseconds = 20"
-$game += New-DemoTask 'review' 'codex' "depends_on = ['fix']`nreviews = 'fix'`nread = ['code']" "[[attempt]]`nseconds = 10`nfindings = [{ severity = 'blocking', kind = 'technical', description = 'Files without a version crash the loader.' }]`n[[attempt]]`nseconds = 10"
+$game += New-DemoTask 'review' 'codex' "depends_on = ['fix']`nread = ['code']" "[[attempt]]`nseconds = 10`nfindings = [{ severity = 'blocking', kind = 'technical', description = 'Files without a version crash the loader.' }]`n[[attempt]]`nseconds = 10"
 $game += New-DemoTask 'license' 'claude' "read = ['docs']" "[[attempt]]`nseconds = 5`nstatus = 'blocked'`nfailure = 'decision'`nsummary = 'Two licenses would work. Please choose one.'`n[[attempt]]`nseconds = 5"
 $site = "id = 'site-refresh'`nproject = 'website'`ntitle = 'Refresh the website'`n"
 $site += New-DemoTask 'pages' 'codex' "write = ['code']`nmachine = 'heavy'`nchecks = ['build']" "[[attempt]]`nedit = ['index.txt']`ncheck = ['build']`nseconds = 15"

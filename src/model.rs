@@ -74,9 +74,6 @@ pub struct TaskSpec {
     pub criteria: Vec<String>,
     /// Checks that must have passed on the final files, by name.
     pub checks: BTreeMap<String, CheckCommand>,
-    /// The task whose work this one reviews, if it is a review. A task of an earlier run is written
-    /// as `run/task`.
-    pub reviews: Option<String>,
     /// What the handoff says about the model. It wins over every other choice.
     #[serde(default, skip_serializing_if = "ModelChoice::is_empty")]
     pub wanted: ModelChoice,
@@ -175,13 +172,11 @@ pub struct Task {
     pub transient_failures: u32,
     /// Attempts in a row that ended before the agent started.
     pub launch_failures: u32,
-    /// Times this review reopened the task it reviews.
-    pub review_cycles: u32,
     /// The earliest time of the next attempt, when it has to wait.
     pub not_before: Option<Timestamp>,
     /// What the next attempt should know about the previous one.
     pub resume_note: Option<String>,
-    /// What a person or a review decided after the brief was written. Every later attempt gets it.
+    /// What a person decided after the brief was written. Every later attempt gets it.
     #[serde(default)]
     pub directions: Vec<String>,
     /// One sentence about the latest change, for people.
@@ -229,13 +224,16 @@ pub struct Run {
     /// Whether it runs next to other runs, even with the same provider or in the same folder.
     #[serde(default)]
     pub parallel: bool,
+    /// The row on the timeline that a person gave it. Runs of one agent in the same row take turns.
+    #[serde(default)]
+    pub row: Option<u32>,
     /// Its place in the queue, if a person moved it. Otherwise the approval decides.
     #[serde(default)]
     pub queued_at: Option<Timestamp>,
     /// When the time window opened, which is the start of the first attempt or a later approval.
     #[serde(default)]
     pub window_from: Option<Timestamp>,
-    /// The workspaces whose state is saved for reviewers right before the first attempt.
+    /// The workspaces whose state is saved right before the first attempt.
     #[serde(default)]
     pub snapshot: BTreeMap<String, PathBuf>,
     /// How many hours after the first start new attempts may still start.
@@ -261,6 +259,11 @@ impl Run {
     pub fn place(&self) -> (Option<Timestamp>, Timestamp, &str) {
         let since = self.queued_at.or(self.approved_at);
         (since, self.submitted_at, &self.id)
+    }
+
+    /// Returns the row that it shares with others, or `None` if it has one of its own.
+    pub fn shared_row(&self) -> Option<u32> {
+        self.row.or((!self.parallel).then_some(0))
     }
 
     /// Returns true if nothing of it will ever start again.
@@ -515,23 +518,6 @@ pub struct WorkerResult {
     /// Facts that later tasks need.
     #[serde(default)]
     pub carry_forward: Vec<String>,
-}
-
-impl WorkerResult {
-    /// Returns the problems that must be fixed before the work can go on.
-    pub fn blocking_findings(&self) -> Vec<&Finding> {
-        let is_blocking = |finding: &&Finding| finding.severity == Severity::Blocking;
-        self.findings.iter().filter(is_blocking).collect()
-    }
-
-    /// Returns true if this is the result of a finished review that rejects the reviewed work.
-    ///
-    /// Agents often call such a review blocked, although the review itself was completed.
-    pub fn is_rejection(&self, spec: &TaskSpec) -> bool {
-        spec.reviews.is_some()
-            && matches!(self.failure, FailureKind::None | FailureKind::Technical)
-            && !self.blocking_findings().is_empty()
-    }
 }
 
 /// How an agent session ended, in terms every provider shares.

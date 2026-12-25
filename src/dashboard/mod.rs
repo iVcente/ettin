@@ -19,6 +19,7 @@ mod settings;
 mod setup;
 mod theme;
 mod timeline;
+mod times;
 
 pub use backend::{Backend, Command, Connection, Programs};
 
@@ -40,6 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::Tone;
+use timeline::{Reveal, Scroll};
+use times::TimeDialog;
 
 /// How long a message about something that worked stays.
 const NOTICE_TIME: Duration = Duration::from_secs(8);
@@ -49,9 +52,7 @@ const NOTICE_TIME: Duration = Duration::from_secs(8);
 enum Page {
     /// The selected project.
     Project,
-    /// Everything about one run.
-    Handoff(String),
-    /// The form for a new handoff or a change.
+    /// The form for a new handoff.
     Form,
     /// What ettin is and how to try it.
     Guide,
@@ -66,10 +67,17 @@ enum Page {
 enum View {
     /// What needs a person, one thing at a time.
     Needs,
-    /// All handoffs below each other.
-    List,
-    /// The queue of every agent.
+    /// The queue of every agent, with everything about the selected handoff below.
     Timeline,
+}
+
+/// What the panel of a handoff shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Everything about it.
+    Details,
+    /// The form that changes it.
+    Change,
 }
 
 /// A message at the bottom of the window.
@@ -173,12 +181,30 @@ pub struct Dashboard {
     all_steps: bool,
     /// The attempt that the backend watches.
     watched: Option<Watched>,
-    /// The run whose card is open on the timeline.
+    /// The run whose panel is open below the timeline.
     selected: Option<String>,
+    /// Whether that panel was opened just now and should come into view.
+    unfolded: bool,
+    /// What that panel shows.
+    tab: Tab,
+    /// The run whose details are on the screen right now.
+    shown: Option<String>,
+    /// The run for which a person picks on the timeline what comes first.
+    picking: Option<String>,
+    /// The part of the timeline that is in view.
+    scroll: Scroll,
+    /// What the timeline has to bring into view.
+    reveal: Option<Reveal>,
+    /// The times that a person added to the timeline of each project.
+    times: BTreeMap<String, BTreeSet<Timestamp>>,
+    /// The dialog about such a time, while it is open.
+    timing: Option<TimeDialog>,
     /// What a person writes to the agent before a retry, by run and task.
     answers: BTreeMap<(String, String), String>,
-    /// The form for a handoff, while it is open.
+    /// The form for a new handoff, while it is open.
     form: Option<Form>,
+    /// The forms that change handoffs, by run. They stay until they are saved.
+    drafts: BTreeMap<String, Form>,
     /// The run that is about to be cancelled, while the dialog asks about it.
     cancelling: Option<String>,
     /// The project that is about to be removed, while the dialog asks about it.
@@ -238,8 +264,17 @@ impl Dashboard {
             all_steps: false,
             watched: None,
             selected: None,
+            unfolded: false,
+            tab: Tab::Details,
+            shown: None,
+            picking: None,
+            scroll: Scroll::default(),
+            reveal: None,
+            times: BTreeMap::new(),
+            timing: None,
             answers: BTreeMap::new(),
             form: None,
+            drafts: BTreeMap::new(),
             cancelling: None,
             removing: None,
             new_group: String::new(),
@@ -346,7 +381,7 @@ impl Dashboard {
                     }
                 }
                 Update::Failure(text) => {
-                    if let Some(form) = &mut self.form {
+                    for form in self.form.iter_mut().chain(self.drafts.values_mut()) {
                         form.saving = false;
                     }
                     self.notice = Some(Notice::new(text, true));
@@ -378,11 +413,17 @@ impl Dashboard {
         }
     }
 
-    /// Closes the form after it was saved.
+    /// Closes the forms that were saved.
     fn close_form(&mut self) {
-        if self.form.take().is_some() && self.page == Page::Form {
+        if self.form.take_if(|form| form.saving).is_some() && self.page == Page::Form {
             self.page = Page::Project;
         }
+        let selected = self.selected.as_ref();
+        let saved = selected.and_then(|id| self.drafts.get(id));
+        if saved.is_some_and(|form| form.saving) {
+            self.tab = Tab::Details;
+        }
+        self.drafts.retain(|_, form| !form.saving);
     }
 
     /// Returns the names of all projects.
@@ -433,8 +474,8 @@ impl Dashboard {
 
     /// Tells the backend which attempt is on the screen.
     fn watch_selection(&mut self) {
-        let selected = match (&self.page, &self.task) {
-            (Page::Handoff(run), Some(task)) => {
+        let selected = match (&self.shown, &self.task) {
+            (Some(run), Some(task)) => {
                 let attempts = self.attempts(run, task);
                 let chosen = attempts
                     .iter()
@@ -462,25 +503,39 @@ impl Dashboard {
         self.view = None;
         self.need = 0;
         self.selected = None;
+        self.picking = None;
         self.reading = None;
     }
 
-    /// Shows everything about the run called `id`.
+    /// Opens the panel of the run called `id`.
+    fn select(&mut self, id: &str) {
+        let run = self.state.runs.get(id);
+        self.task = run.and_then(current_task).map(|task| task.spec.id.clone());
+        self.attempt = None;
+        self.all_steps = false;
+        self.tab = Tab::Details;
+        self.selected = Some(id.to_owned());
+        self.unfolded = true;
+    }
+
+    /// Shows the run called `id` on the timeline, with everything about it.
     fn open_handoff(&mut self, id: &str) {
         let Some(run) = self.state.runs.get(id) else {
             return;
         };
-        self.task = current_task(run).map(|task| task.spec.id.clone());
         // A link can lead to another project.
         self.project = Some(run.project.clone());
-        self.attempt = None;
-        self.all_steps = false;
-        self.page = Page::Handoff(id.to_owned());
+        self.page = Page::Project;
+        self.view = Some(View::Timeline);
+        self.picking = None;
+        self.reveal = Some(Reveal::Clip(id.to_owned()));
+        self.select(id);
     }
 
     /// Draws the whole window.
     pub fn show(&mut self, ui: &mut Ui) {
         let now = self.clock.now();
+        self.shown = None;
         self.show_notice(ui);
         if self.needs_setup {
             self.paper_page(ui, Tone::Loud, Self::show_setup);
@@ -499,12 +554,6 @@ impl Dashboard {
         self.show_connection(ui);
         match self.page.clone() {
             Page::Project => self.show_project(ui, now),
-            Page::Handoff(id) => match self.state.runs.get(&id).cloned() {
-                Some(run) => self.paper_page(ui, Tone::Calm, |own, ui| {
-                    own.show_handoff(ui, &run, now);
-                }),
-                None => self.page = Page::Project,
-            },
             Page::Form => self.show_form(ui, now),
             Page::Guide => self.paper_page(ui, Tone::Quiet, Self::show_guide),
             Page::Settings => self.paper_page(ui, Tone::Quiet, Self::show_settings),
@@ -518,6 +567,7 @@ impl Dashboard {
         self.show_cancelling(ui.ctx());
         self.show_removing(ui.ctx());
         self.show_project_dialog(ui.ctx());
+        self.show_time_dialog(ui.ctx(), now);
         self.watch_selection();
         // Elapsed times and waiting times change without any news.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -776,7 +826,10 @@ impl Dashboard {
         if let Some(confirmed) = decided {
             self.cancelling = None;
             if confirmed {
-                self.selected = None;
+                // What never started leaves the timeline, and the rest says what happened to it.
+                if !started {
+                    self.selected = None;
+                }
                 self.send(Request::Cancel { run: id });
             }
         }

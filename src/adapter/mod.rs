@@ -358,7 +358,6 @@ mod tests {
                 .then(|| ("build".to_owned(), command))
                 .into_iter()
                 .collect(),
-            reviews: None,
             wanted: Default::default(),
         };
         let provider = Provider {

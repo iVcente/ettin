@@ -1,12 +1,13 @@
-//! The page about one run: its steps, every attempt and what proves the work.
+//! The panel about one run: its steps, every attempt and what proves the work, or a way to change it.
 
 use super::mentions::quoted;
 use super::project::color_of;
 use super::{
-    Dashboard, Mood, current_task, duration, markdown, moment, name_of, plan, sentence, theme,
+    Command, Dashboard, Mood, Tab, current_task, duration, markdown, moment, name_of, plan,
+    sentence, theme,
 };
 use crate::adapter::Step;
-use crate::engine::{self, Wait};
+use crate::engine::{self, Arrangement, Wait};
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, Severity, Task, TaskStatus, WorkerResult};
 use crate::report;
@@ -30,13 +31,42 @@ const WORDS: f32 = 84.0;
 const WIDTH: f32 = 1000.0;
 
 impl Dashboard {
-    /// Draws the page of `run`.
-    pub(super) fn show_handoff(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
+    /// Draws the panel of `run` below the timeline.
+    pub(super) fn show_panel(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         ui.set_max_width(WIDTH.min(ui.available_width()));
-        let hint = format!("Back to {}", run.project);
-        if theme::title_with_back(ui, &run.title, 42.0, &hint) {
-            self.go_back();
+        if std::mem::take(&mut self.unfolded) {
+            // Its beginning is enough, so that the clip stays in view if there is room for both.
+            let start =
+                egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(1.0, 240.0));
+            ui.scroll_to_rect(start, None);
         }
+        let changeable = !run.has_started() && !run.is_over();
+        if !changeable {
+            self.tab = Tab::Details;
+            self.drafts.remove(&run.id);
+        }
+        ui.horizontal(|ui| {
+            ui.set_min_height(50.0);
+            theme::from_right(ui, |ui| {
+                if theme::link(ui, "Close").clicked() {
+                    self.selected = None;
+                }
+                if changeable {
+                    let tabs = [("Change", Tab::Change), ("Details", Tab::Details)];
+                    self.tab = theme::tabs(ui, tabs, self.tab);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = theme::strong(&run.title, 32.0);
+                    ui.add(Label::new(title).truncate());
+                });
+            });
+        });
+        ui.add_space(6.0);
+        if self.tab == Tab::Change {
+            self.show_change(ui, run, now);
+            return;
+        }
+        self.shown = Some(run.id.clone());
         let how = match (run.approved_at, run.automatic) {
             (None, _) => "It waits for your OK.".to_owned(),
             (Some(at), true) => format!("Started without asking: {}.", moment(at, now)),
@@ -52,26 +82,10 @@ impl Dashboard {
         }
     }
 
-    /// Says which other runs come before `run`, are checked by it or check it.
+    /// Says which other runs come before `run` or worked next to it.
     fn show_neighbors(&mut self, ui: &mut Ui, run: &Run) {
-        let checked = |run: &Run| {
-            let mut names = run
-                .tasks
-                .iter()
-                .filter_map(|task| task.spec.reviews.as_ref());
-            names.find_map(|name| Some(name.split_once('/')?.0.to_owned()))
-        };
-        let own = checked(run);
         let known = |id: &&String| self.state.runs.contains_key(*id);
-        let before = run.after.iter().filter(known);
-        let before: Vec<String> = before
-            .filter(|id| own.as_ref() != Some(id))
-            .cloned()
-            .collect();
-        let runs = self.state.runs.values();
-        let checks = runs.filter(|other| checked(other).as_ref() == Some(&run.id));
-        let checks: Vec<String> = checks.map(|other| other.id.clone()).collect();
-        let own: Vec<String> = own.iter().filter(known).cloned().collect();
+        let before: Vec<String> = run.after.iter().filter(known).cloned().collect();
         let attempts = self.state.attempts.values();
         let attempts = attempts.filter(|attempt| attempt.run == run.id);
         let near: BTreeSet<String> = attempts
@@ -79,13 +93,11 @@ impl Dashboard {
             .collect();
         let near: Vec<String> = near.into_iter().collect();
         let mut sentences = Vec::new();
-        if run.parallel {
+        if run.parallel && run.row.is_none() && !run.is_over() {
             sentences.push("It runs at the same time as others.".to_owned());
         }
         for (words, ids) in [
             ("It comes after", &before),
-            ("It checks the work of", &own),
-            ("Its work is checked by", &checks),
             ("The same folder was also in use by", &near),
         ] {
             if !ids.is_empty() {
@@ -94,60 +106,48 @@ impl Dashboard {
             }
         }
         if !sentences.is_empty() {
-            let all = [before, own, checks, near].concat();
+            let all = [before, near].concat();
             self.note_mentions(ui, &sentences.join(" "), &all);
         }
     }
 
-    /// Draws the button that adds a check of `run`, unless that is a check itself or was cancelled.
-    pub(super) fn offer_check(&mut self, ui: &mut Ui, run: &Run) {
-        let is_check = |task: &Task| {
-            task.spec
-                .reviews
-                .as_ref()
-                .is_some_and(|name| name.contains('/'))
-        };
-        if run.control == RunControl::Cancelled || run.tasks.iter().any(is_check) {
-            return;
-        }
-        let hint = "Adds a handoff that only reads. If it finds a problem, this one goes back once to be \
-            fixed.";
-        if theme::link(ui, "Check this work")
-            .on_hover_text(hint)
-            .clicked()
-        {
-            self.open_check(run);
-        }
-    }
-
-    /// Draws the button that starts `run` now, if it only waits for others to finish.
-    pub(super) fn offer_start(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
+    /// Draws the button that starts `run` now, if it only waits for its turn or its time.
+    fn offer_start(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         let pending = current_task(run).filter(|task| task.status == TaskStatus::Pending);
         let wait = pending.and_then(|task| engine::waiting_reason(&self.state, run, task, now));
-        let waits_for_turn = matches!(
-            wait,
-            Some(Wait::ProviderBusy { .. } | Wait::Workspace { .. } | Wait::Machine { .. })
-        );
-        // Work that needs the machine for itself waits in any case.
-        if run.parallel || !waits_for_turn {
-            return;
-        }
-        let hint = "Runs it at the same time as the others. If they change the same files, they can get in \
+        let place = match wait {
+            Some(Wait::Run { .. } | Wait::Start(_)) if !run.has_started() => {
+                Some(Arrangement::default())
+            }
+            Some(Wait::ProviderBusy { .. } | Wait::Workspace { .. }) => None,
+            // Work that needs the machine for itself waits in any case.
+            Some(Wait::Machine { .. }) if !run.parallel => None,
+            _ => return,
+        };
+        let hint = "Runs it at the same time as others. If they change the same files, they can get in \
             each other's way.";
         if theme::link(ui, "Start it now")
             .on_hover_text(hint)
             .clicked()
         {
-            self.send(Request::SetParallel {
+            let mut requests = Vec::new();
+            if let Some(place) = place {
+                requests.push(Request::Arrange {
+                    run: run.id.clone(),
+                    provider: None,
+                    place,
+                });
+            }
+            requests.push(Request::SetParallel {
                 run: run.id.clone(),
                 parallel: true,
             });
+            self.command(Command::Change(requests));
         }
     }
 
     /// Draws what a person can do with `run` as a whole.
     fn show_actions(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        self.offer_check(ui, run);
         if self.is_online() && !run.is_over() {
             self.offer_start(ui, run, now);
             let id = run.id.clone();
@@ -165,8 +165,12 @@ impl Dashboard {
                     }
                 }
             }
-            if !run.has_started() && theme::link(ui, "Change").clicked() {
-                self.edit(run);
+            if !run.has_started() {
+                let hint = "Pick handoffs on the timeline that have to be done first.";
+                let pick = theme::link(ui, "Wait for others").on_hover_text(hint);
+                if pick.clicked() {
+                    self.picking = Some(run.id.clone());
+                }
             }
             if theme::link(ui, "Cancel this handoff").clicked() {
                 self.cancelling = Some(run.id.clone());

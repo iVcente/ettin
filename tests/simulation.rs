@@ -359,6 +359,7 @@ fn runs_can_be_arranged() {
     fixture.start(&mut scheduler, "second", &quick);
     let arrange = |run: &str, after: &[&str], start_at| Request::Arrange {
         run: run.to_owned(),
+        provider: None,
         place: Arrangement {
             after: after.iter().map(ToString::to_string).collect(),
             start_at,
@@ -412,7 +413,14 @@ fn the_queue_can_be_reordered() {
         ..Arrangement::default()
     };
     let run = "three".to_owned();
-    let reply = request(&mut scheduler, Request::Arrange { run, place });
+    let reply = request(
+        &mut scheduler,
+        Request::Arrange {
+            run,
+            provider: None,
+            place,
+        },
+    );
     assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
     let revise = |run: &str| Request::Revise {
         run: run.to_owned(),
@@ -437,52 +445,100 @@ fn the_queue_can_be_reordered() {
     assert!(matches!(reply, Reply::Error { .. }));
 }
 
-/// Checks that a run can check the work of an earlier one and send it back once.
+/// Checks that a review is a task like any other, also for what an older ettin saved.
 #[test]
-fn a_run_can_check_another_one() {
+fn reviews_are_ordinary_work() {
     let fixture = Fixture::new();
     let mut scheduler = fixture.open();
-    fixture.start(
-        &mut scheduler,
-        "work",
-        &task(
-            "do",
-            "claude",
-            "write = ['code']",
-            "[[attempt]]\n[[attempt]]",
-        ),
+    let finding = "[[attempt]]\nfindings = [{ severity = 'blocking', kind = 'technical', \
+        description = 'It leaks.' }]";
+    let tasks = task("do", "claude", "write = ['code']", "")
+        + &task(
+            "look",
+            "codex",
+            "depends_on = ['do']\nread = ['code']",
+            finding,
+        );
+    fixture.start(&mut scheduler, "work", &tasks);
+    fixture.finish(&mut scheduler);
+    // What it found is there to read, and nothing goes back.
+    assert_eq!(progress(&scheduler, "work", "do"), (TaskStatus::Done, 1));
+    assert_eq!(progress(&scheduler, "work", "look"), (TaskStatus::Done, 1));
+
+    let look = task("look", "codex", "reviews = 'work/do'\nread = ['code']", "");
+    let texts = vec![handoff("check", "alpha", &look)];
+    let reply = request(&mut scheduler, Request::Check { texts });
+    assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+
+    let run = &scheduler.state().runs["work"];
+    let mut old = serde_json::to_value(run).unwrap();
+    old["tasks"][1]["spec"]["reviews"] = "earlier/do".into();
+    old["tasks"][1]["review_cycles"] = 1.into();
+    assert_eq!(
+        &serde_json::from_value::<ettin::model::Run>(old).unwrap(),
+        run
     );
-    let finding = "[[attempt]]\nfindings = [{ severity = 'blocking', kind = 'technical', description = 'The title is wrong.' }]\n[[attempt]]";
-    let check = task("look", "codex", "read = ['code']", finding);
-    fixture.start(
-        &mut scheduler,
-        "check",
-        &format!("after = ['work']\n{check}"),
-    );
+}
+
+/// Checks that the runs of one row take turns, while the rows of a person don't wait for each other.
+#[test]
+fn rows_take_turns() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let work = task("a", "claude", "write = ['code']", "");
+    for run in ["one", "two", "three"] {
+        fixture.start(&mut scheduler, run, &work);
+    }
+    let rows = |rows: &[(&str, u32)]| {
+        let rows = rows.iter().map(|(id, row)| ((*id).to_owned(), *row));
+        rows.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let arrange = |run: &str, provider: &str, place| Request::Arrange {
+        run: run.to_owned(),
+        provider: Some(provider.to_owned()),
+        place,
+    };
+    // Two of them share the row below the first one.
+    for run in ["two", "three"] {
+        let place = Arrangement {
+            rows: rows(&[("one", 0), (run, 1)]),
+            ..Arrangement::default()
+        };
+        let reply = request(&mut scheduler, arrange(run, "claude", place));
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    }
+    // A new one goes in front of the last one, without any moment in which it could start elsewhere.
     let place = Arrangement {
-        after: vec!["work".to_owned()],
-        checks: Some("work".to_owned()),
+        order: ["two", "", "three"].map(str::to_owned).to_vec(),
+        rows: rows(&[("one", 0), ("two", 1), ("three", 1), ("", 1)]),
         ..Arrangement::default()
     };
-    let run = "check".to_owned();
-    let reply = request(&mut scheduler, Request::Arrange { run, place });
-    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
-    fixture.finish(&mut scheduler);
-    assert_eq!(progress(&scheduler, "work", "do"), (TaskStatus::Done, 2));
-    assert_eq!(progress(&scheduler, "check", "look"), (TaskStatus::Done, 2));
-    let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt("work/do/2"))).unwrap();
-    assert!(prompt.contains("The title is wrong."));
-
-    // Handoffs can say the same, but only about a run that they wait for.
-    let written = |after: &str| {
-        let tasks = task("look", "codex", "reviews = 'work/do'\nread = ['code']", "");
-        handoff("again", "alpha", &format!("{after}\n{tasks}"))
+    let text = handoff("new", "alpha", &work);
+    let reply = request(&mut scheduler, Request::Add { text, place });
+    assert!(matches!(reply, Reply::Submitted { .. }), "{reply:?}");
+    let state = scheduler.state();
+    let task = &state.runs["new"].tasks[0];
+    assert_eq!(
+        engine::waiting_reason(state, &state.runs["new"], task, fixture.clock.now()),
+        None
+    );
+    assert_eq!(scheduler.reserve().unwrap(), ["one/a/1", "two/a/1"]);
+    // The other agent doesn't wait for the folder either if a person put the work there.
+    let place = Arrangement {
+        rows: rows(&[("three", 0)]),
+        ..Arrangement::default()
     };
-    for (after, fits) in [("", false), ("after = ['work']", true)] {
-        let texts = vec![written(after)];
-        let reply = request(&mut scheduler, Request::Check { texts });
-        assert_eq!(matches!(reply, Reply::Batch { .. }), fits, "{reply:?}");
+    let reply = request(&mut scheduler, arrange("three", "codex", place));
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    assert_eq!(scheduler.reserve().unwrap(), ["three/a/1"]);
+    assert_eq!(find(&scheduler, "three", "a").spec.provider, "codex");
+    for id in ["one/a/1", "two/a/1", "three/a/1"] {
+        scheduler.launch(id).unwrap();
     }
+    // The new one is behind another one of its row, although it could work next to the first.
+    assert!(scheduler.reserve().unwrap().is_empty());
+    fixture.finish(&mut scheduler);
+    assert!(scheduler.state().runs["new"].is_done());
 }
 
 /// Checks the growing waits without a reported reset, and that a person is needed in the end.
@@ -768,7 +824,7 @@ fn output_of_checks_does_not_count() {
     ) + &task(
         "review",
         "codex",
-        &format!("depends_on = ['work']\nreviews = 'work'\nread = ['code']\n{both}"),
+        &format!("depends_on = ['work']\nread = ['code']\n{both}"),
         script,
     );
     fixture.start(&mut scheduler, "night", &tasks);
@@ -912,88 +968,6 @@ fn cancelled_runs_end_for_good() {
             request(&mut scheduler, refused),
             Reply::Error { .. }
         ));
-    }
-}
-
-/// Checks that blocking review findings reopen the work once, and need a person the second time.
-#[test]
-fn reviews_reopen_once() {
-    let finding =
-        "findings = [{ severity = 'blocking', kind = 'technical', description = 'It leaks.' }]";
-    for (script, end) in [
-        (
-            format!("[[attempt]]\n{finding}\n[[attempt]]"),
-            TaskStatus::Done,
-        ),
-        (format!("[[attempt]]\n{finding}"), TaskStatus::Blocked),
-    ] {
-        let fixture = Fixture::new();
-        let mut scheduler = fixture.open();
-        let tasks = task("work", "claude", "write = ['code']", "")
-            + &task(
-                "review",
-                "codex",
-                "depends_on = ['work']\nreviews = 'work'\nread = ['code']",
-                &script,
-            )
-            + &task("ship", "claude", "depends_on = ['review']", "");
-        fixture.start(&mut scheduler, "night", &tasks);
-        fixture.finish(&mut scheduler);
-        assert_eq!(progress(&scheduler, "night", "work"), (TaskStatus::Done, 2));
-        assert_eq!(progress(&scheduler, "night", "review"), (end, 2));
-        let shipped = if end == TaskStatus::Done {
-            (TaskStatus::Done, 1)
-        } else {
-            (TaskStatus::Pending, 0)
-        };
-        assert_eq!(progress(&scheduler, "night", "ship"), shipped);
-        let prompt =
-            fs::read_to_string(host::prompt_file(&fixture.attempt("night/work/2"))).unwrap();
-        assert!(prompt.contains("It leaks."));
-    }
-}
-
-/// Checks that a rejection counts however the reviewer words it, and that a person can send the work
-/// back again. No later attempt forgets what was decided.
-#[test]
-fn rejections_send_the_work_back() {
-    let finding =
-        "findings = [{ severity = 'blocking', kind = 'technical', description = 'It leaks.' }]";
-    let interrupted =
-        "[[attempt]]\n[[attempt]]\n[[attempt]]\nstatus = 'partial'\nfailure = 'technical'\n";
-    let rejection = format!("[[attempt]]\nstatus = 'blocked'\nfailure = 'technical'\n{finding}\n");
-    let fixture = Fixture::new();
-    let mut scheduler = fixture.open();
-    let tasks = task(
-        "work",
-        "claude",
-        "write = ['code']",
-        &format!("{interrupted}[[attempt]]"),
-    ) + &task(
-        "review",
-        "codex",
-        "depends_on = ['work']\nreviews = 'work'\nread = ['code']",
-        &format!("{rejection}{rejection}[[attempt]]"),
-    );
-    fixture.start(&mut scheduler, "night", &tasks);
-    fixture.finish(&mut scheduler);
-    assert_eq!(progress(&scheduler, "night", "work"), (TaskStatus::Done, 2));
-    let stuck = (TaskStatus::Blocked, 2);
-    assert_eq!(progress(&scheduler, "night", "review"), stuck);
-
-    let retry = Request::Retry {
-        run: "night".into(),
-        task: "review".into(),
-        answer: Some("Free the buffer.".into()),
-    };
-    assert!(matches!(request(&mut scheduler, retry), Reply::Done { .. }));
-    fixture.finish(&mut scheduler);
-    assert_eq!(progress(&scheduler, "night", "work"), (TaskStatus::Done, 4));
-    let passed = (TaskStatus::Done, 3);
-    assert_eq!(progress(&scheduler, "night", "review"), passed);
-    for attempt in ["night/work/3", "night/work/4"] {
-        let prompt = fs::read_to_string(host::prompt_file(&fixture.attempt(attempt))).unwrap();
-        assert!(prompt.contains("It leaks.") && prompt.contains("Free the buffer."));
     }
 }
 
@@ -1695,7 +1669,7 @@ fn parallel_runs_do_not_wait() {
     assert!(scheduler.state().runs.values().all(|run| run.is_done()));
 }
 
-/// Checks that the edits of a parallel run don't spoil the evidence of another one or its review.
+/// Checks that the edits of a parallel run don't spoil the evidence of another one.
 #[test]
 fn parallel_edits_are_nobody_elses_fault() {
     let fixture = Fixture::new();
@@ -1707,19 +1681,11 @@ fn parallel_edits_are_nobody_elses_fault() {
         gate.display()
     );
     let fields = "write = ['code']\nchecks = ['build']";
-    fixture.start(
-        &mut scheduler,
-        "work",
-        &task("a", "claude", fields, &script),
-    );
+    let work = task("a", "claude", fields, &script);
     let script = format!("[[attempt]]\nwait_for = '{}'", look.display());
-    let fields = "read = ['code']\nreviews = 'work/a'";
-    let review = task("a", "codex", fields, &script);
-    fixture.start(
-        &mut scheduler,
-        "review",
-        &format!("after = ['work']\n{review}"),
-    );
+    let fields = "read = ['code']\ndepends_on = ['a']";
+    let review = task("review", "codex", fields, &script);
+    fixture.start(&mut scheduler, "work", &(work + &review));
     wait_for(|| {
         scheduler.tick().unwrap();
         let folder = fixture.attempt("work/a/1");
@@ -1742,19 +1708,20 @@ fn parallel_edits_are_nobody_elses_fault() {
     has_ended(&mut scheduler, "second");
     fixture.clock.advance_to(time("2026-12-24T01:02:00Z"));
     fs::write(gate, "").unwrap();
-    has_ended(&mut scheduler, "work");
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        progress(&scheduler, "work", "review").0 == TaskStatus::Active
+    });
     assert_eq!(progress(&scheduler, "work", "a"), (TaskStatus::Done, 1));
-    scheduler.tick().unwrap();
-    let prompt = host::prompt_file(&fixture.attempt("review/a/1"));
-    let prompt = fs::read_to_string(prompt).unwrap();
-    assert!(prompt.contains("# Other agents"), "{prompt}");
-    assert!(prompt.contains("Judge only the work that you review"));
     fixture.clock.advance_to(time("2026-12-24T01:03:00Z"));
     meddle(&mut scheduler, "third");
     has_ended(&mut scheduler, "third");
     fs::write(look, "").unwrap();
     fixture.settle(&mut scheduler);
-    assert_eq!(progress(&scheduler, "review", "a"), (TaskStatus::Done, 1));
+    assert_eq!(
+        progress(&scheduler, "work", "review"),
+        (TaskStatus::Done, 1)
+    );
 }
 
 /// Checks that a check waits while another one uses the same folder.
