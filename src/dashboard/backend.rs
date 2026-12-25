@@ -183,6 +183,9 @@ pub enum Update {
     Success(String),
     /// All agents are ending, and so is the scheduler.
     Ended,
+    /// The oldest [`Command::Change`] without an answer was carried out or refused, and the latest state
+    /// says what came of it.
+    Settled,
     /// What a person filled in is saved, so its page can close.
     Saved,
     /// Handoffs were added to this project.
@@ -741,6 +744,9 @@ impl Worker {
                 let sent = requests
                     .iter()
                     .try_for_each(|request| self.ask(request).map(|_| ()));
+                // A problem shows up again in the next round.
+                let _ = self.refresh_state();
+                self.send(Update::Settled);
                 sent.map_or_else(Update::Failure, |()| Update::Saved)
             }
             Command::Add(wish, place) => self.add(&wish, place).unwrap_or_else(Update::Failure),

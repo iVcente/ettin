@@ -3,8 +3,7 @@
 use super::mentions::quoted;
 use super::project::color_of;
 use super::{
-    Command, Dashboard, Mood, Tab, current_task, duration, markdown, moment, name_of, plan,
-    sentence, theme,
+    Dashboard, Mood, Tab, current_task, duration, markdown, moment, name_of, plan, sentence, theme,
 };
 use crate::adapter::Step;
 use crate::engine::{self, Arrangement, Wait};
@@ -14,6 +13,7 @@ use crate::report;
 use egui::{Color32, Label, RichText, Sense, Ui, vec2};
 use jiff::Timestamp;
 use std::collections::BTreeSet;
+use theme::Icon;
 
 /// How many steps of an agent are shown at first.
 const RECENT: usize = 8;
@@ -27,13 +27,12 @@ const LONG: usize = 60;
 /// The room for the word in front of an entry.
 const WORDS: f32 = 84.0;
 
-/// The widest that a page with text gets, because longer lines are hard to read.
-const WIDTH: f32 = 1000.0;
+/// From which width on the work and its plan stand next to each other.
+const WIDE: f32 = 900.0;
 
 impl Dashboard {
     /// Draws the panel of `run` below the timeline.
     pub(super) fn show_panel(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        ui.set_max_width(WIDTH.min(ui.available_width()));
         if std::mem::take(&mut self.unfolded) {
             // Its beginning is enough, so that the clip stays in view if there is room for both.
             let start =
@@ -48,12 +47,13 @@ impl Dashboard {
         ui.horizontal(|ui| {
             ui.set_min_height(50.0);
             theme::from_right(ui, |ui| {
-                if theme::link(ui, "Close").clicked() {
-                    self.selected = None;
-                }
                 if changeable {
                     let tabs = [("Change", Tab::Change), ("Details", Tab::Details)];
                     self.tab = theme::tabs(ui, tabs, self.tab);
+                }
+                if run.tasks.len() > 1 && self.tab == Tab::Details {
+                    // They are about all steps, so they can't stand in one of them.
+                    self.show_actions(ui, run, now);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let title = theme::strong(&run.title, 32.0);
@@ -74,10 +74,9 @@ impl Dashboard {
         };
         theme::note(ui, format!("Added by {}. {how}", run.submitted_by));
         self.show_neighbors(ui, run);
-        ui.horizontal_wrapped(|ui| self.show_actions(ui, run, now));
         ui.add_space(12.0);
         for task in &run.tasks {
-            theme::on_card(ui, |ui| self.show_step(ui, run, task, now));
+            self.show_step(ui, run, task, now);
             ui.add_space(6.0);
         }
     }
@@ -105,6 +104,14 @@ impl Dashboard {
                 sentences.push(format!("{words} {}.", names.collect::<Vec<_>>().join(", ")));
             }
         }
+        if run.is_held() && !run.is_over() {
+            sentences.push(match run.control {
+                RunControl::Barrier => {
+                    "It is on hold, and nothing behind it in its row starts.".to_owned()
+                }
+                _ => "It is on hold, and its row goes on without it.".to_owned(),
+            });
+        }
         if !sentences.is_empty() {
             let all = [before, near].concat();
             self.note_mentions(ui, &sentences.join(" "), &all);
@@ -116,7 +123,9 @@ impl Dashboard {
         let pending = current_task(run).filter(|task| task.status == TaskStatus::Pending);
         let wait = pending.and_then(|task| engine::waiting_reason(&self.state, run, task, now));
         let place = match wait {
-            Some(Wait::Run { .. } | Wait::Start(_)) if !run.has_started() => {
+            Some(Wait::Run { .. } | Wait::Start(_) | Wait::Beside(_) | Wait::Behind(_))
+                if !run.has_started() =>
+            {
                 Some(Arrangement::default())
             }
             Some(Wait::ProviderBusy { .. } | Wait::Workspace { .. }) => None,
@@ -142,47 +151,82 @@ impl Dashboard {
                 run: run.id.clone(),
                 parallel: true,
             });
-            self.command(Command::Change(requests));
+            self.change(requests);
         }
     }
 
-    /// Draws what a person can do with `run` as a whole.
+    /// Draws what a person can do with `run` as a whole, from the right to the left.
     fn show_actions(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
-        if self.is_online() && !run.is_over() {
-            self.offer_start(ui, run, now);
-            let id = run.id.clone();
-            match run.control {
-                RunControl::Active => {
-                    let hint = "Current work finishes, nothing new of this handoff starts.";
-                    let hold = theme::link(ui, "Put on hold").on_hover_text(hint);
-                    if hold.clicked() {
-                        self.send(Request::Pause { run: id });
-                    }
-                }
-                RunControl::Paused | RunControl::Cancelled => {
-                    if theme::link(ui, "Continue").clicked() {
-                        self.send(Request::Resume { run: id });
-                    }
-                }
-            }
-            if !run.has_started() {
-                let hint = "Pick handoffs on the timeline that have to be done first.";
-                let pick = theme::link(ui, "Wait for others").on_hover_text(hint);
-                if pick.clicked() {
-                    self.picking = Some(run.id.clone());
-                }
-            }
-            if theme::link(ui, "Cancel this handoff").clicked() {
-                self.cancelling = Some(run.id.clone());
-            }
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let possible = self.is_online() && !run.is_over();
+        if possible && theme::icon(ui, Icon::Bin, "Cancel this handoff").clicked() {
+            self.cancelling = Some(run.id.clone());
         }
-        if theme::link(ui, "Copy the report").clicked() {
+        if theme::icon(ui, Icon::Copy, "Copy the report").clicked() {
             ui.ctx().copy_text(report::render(&self.state, run, now));
         }
+        if !possible {
+            return;
+        }
+        if run.is_held() {
+            if theme::icon(ui, Icon::Play, "Continue").clicked() {
+                self.send(Request::Resume {
+                    run: run.id.clone(),
+                });
+            }
+            return;
+        }
+        let button = theme::icon(ui, Icon::Pause, "Put on hold");
+        if let Some(row) = show_holds(&button) {
+            self.send(Request::Pause {
+                run: run.id.clone(),
+                row,
+            });
+        }
+        ui.add_space(8.0);
+        self.offer_start(ui, run, now);
     }
 
     /// Draws one `task` of `run`, with everything about it if it is selected.
     fn show_step(&mut self, ui: &mut Ui, run: &Run, task: &Task, now: Timestamp) {
+        let open = self.task.as_ref() == Some(&task.spec.id);
+        if !open || ui.available_width() < WIDE {
+            theme::on_card(ui, |ui| {
+                self.show_work(ui, run, task, now);
+                if open {
+                    title(ui, "The plan");
+                    plan::show_task(ui, task, None);
+                }
+            });
+            return;
+        }
+        // Before there is anything to tell, the plan fills both sides.
+        let fresh = task.attempts == 0;
+        theme::columns(ui, 2, |ui, column| {
+            theme::on_card(ui, |ui| match (column, fresh) {
+                (0, _) => {
+                    self.show_work(ui, run, task, now);
+                    if fresh {
+                        ui.add_space(8.0);
+                        plan::show_facts(ui, task, None);
+                    }
+                }
+                (_, true) => {
+                    ui.label(theme::strong("Instructions", 19.0));
+                    ui.add_space(4.0);
+                    plan::show_brief(ui, task);
+                }
+                (_, false) => {
+                    ui.label(theme::strong("The plan", 19.0));
+                    ui.add_space(4.0);
+                    plan::show_task(ui, task, None);
+                }
+            });
+        });
+    }
+
+    /// Draws who works on `task`, how far that is and what came of it.
+    fn show_work(&mut self, ui: &mut Ui, run: &Run, task: &Task, now: Timestamp) {
         let id = &task.spec.id;
         let agent = name_of(&task.spec.provider);
         let own = color_of(&task.spec.provider);
@@ -210,34 +254,40 @@ impl Dashboard {
         let open = self.task.as_ref() == Some(id);
         ui.horizontal(|ui| {
             ui.set_min_height(56.0);
-            self.art.head(ui, &task.spec.provider, mood, 52.0);
-            let name = if run.tasks.len() > 1 {
-                format!("{agent}: {id}")
-            } else {
-                agent.clone()
-            };
-            ui.label(theme::strong(name, 22.0));
-            theme::chip(ui, &state, fill, color);
-            if named.is_some() {
-                let why = self.why(run, task, now);
-                ui.scope(|ui| {
-                    self.show_mentions(ui, &why, named.as_slice(), |piece| RichText::new(piece))
-                });
-            }
-            if run.tasks.len() > 1 {
-                let text = if open {
-                    "Hide the details"
+            theme::from_right(ui, |ui| {
+                if run.tasks.len() == 1 {
+                    self.show_actions(ui, run, now);
                 } else {
-                    "Show the details"
-                };
-                theme::from_right(ui, |ui| {
+                    let text = if open {
+                        "Hide the details"
+                    } else {
+                        "Show the details"
+                    };
                     if theme::link(ui, text).clicked() {
                         self.task = (!open).then(|| id.clone());
                         self.attempt = None;
                         self.all_steps = false;
                     }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    self.art.head(ui, &task.spec.provider, mood, 52.0);
+                    let name = if run.tasks.len() > 1 {
+                        format!("{agent}: {id}")
+                    } else {
+                        agent.clone()
+                    };
+                    ui.label(theme::strong(name, 22.0));
+                    theme::chip(ui, &state, fill, color);
+                    if named.is_some() {
+                        let why = self.why(run, task, now);
+                        ui.scope(|ui| {
+                            let look = |piece: &str| RichText::new(piece);
+                            self.show_mentions(ui, &why, named.as_slice(), look)
+                        });
+                    }
                 });
-            }
+            });
         });
         let says_more = match task.status {
             TaskStatus::Pending => task.attempts > 0,
@@ -272,8 +322,6 @@ impl Dashboard {
                 self.show_attempt(ui, attempt, known, now);
             }
         }
-        title(ui, "The plan");
-        plan::show_task(ui, task, None);
     }
 
     /// Draws one attempt with its evidence and what the agent did. The text `known` is on the page
@@ -394,6 +442,86 @@ impl Dashboard {
             self.all_steps = !all;
         }
     }
+}
+
+/// Shows the two ways to put a handoff on hold below its `button`, while that menu is open. Returns
+/// whether its row should wait too, once a person chose one.
+fn show_holds(button: &egui::Response) -> Option<bool> {
+    let menu = egui::Popup::menu(button).frame(
+        theme::card()
+            .inner_margin(8)
+            .corner_radius(12)
+            .stroke(egui::Stroke::new(2.0, theme::INK)),
+    );
+    let shown = menu.show(|ui| {
+        theme::Tone::Paper.apply(ui);
+        ui.set_width(380.0);
+        let mut chosen = None;
+        for (row, name, text) in [
+            (
+                false,
+                "Skip this one",
+                "The row goes on without it. When you continue it, it gets the next turn.",
+            ),
+            (
+                true,
+                "Stop the row here",
+                "Nothing behind it in its row starts until you continue it. Other rows go on.",
+            ),
+        ] {
+            let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10));
+            let entry = frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (area, _) = ui.allocate_exact_size(vec2(84.0, 40.0), Sense::hover());
+                    paint_hold(ui, area, row);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(theme::strong(name, 17.0));
+                        theme::note(ui, text);
+                    });
+                });
+            });
+            if theme::clickable(ui, &entry.response, name, false, (8, theme::INK)).clicked() {
+                chosen = Some(row);
+            }
+        }
+        chosen
+    });
+    shown.and_then(|shown| shown.inner)
+}
+
+/// Paints three small clips into `area`, the one in the middle on hold: either the row goes around it, or
+/// it stops there.
+fn paint_hold(ui: &Ui, area: egui::Rect, stops: bool) {
+    let painter = ui.painter();
+    let clip = |index: f32| {
+        let left = area.left_bottom() + vec2(index * 28.0, -20.0);
+        egui::Rect::from_min_size(left, vec2(22.0, 16.0))
+    };
+    let line = egui::Stroke::new(2.0, theme::INK);
+    painter.rect_filled(clip(0.0), 3.0, theme::VIOLET);
+    painter.rect_stroke(clip(1.0), 3.0, line, egui::StrokeKind::Inside);
+    if stops {
+        painter.rect_filled(clip(2.0), 3.0, theme::FAINT);
+        let x = clip(1.0).right() + 3.0;
+        let wall = egui::Rect::from_x_y_ranges(x - 1.5..=x + 1.5, area.y_range());
+        painter.rect_filled(wall, 1.0, theme::INK);
+        return;
+    }
+    painter.rect_filled(clip(2.0), 3.0, theme::VIOLET);
+    let (from, to) = (clip(0.0).center_top(), clip(2.0).center_top());
+    let high = area.top() + 6.0;
+    let end = to - vec2(0.0, 3.0);
+    let way = vec![
+        from - vec2(0.0, 3.0),
+        egui::pos2(from.x, high),
+        egui::pos2(to.x, high),
+        end,
+    ];
+    painter.add(egui::Shape::line(way, line));
+    let head = vec![end + vec2(-4.0, -4.0), end, end + vec2(4.0, -4.0)];
+    painter.add(egui::Shape::line(head, line));
 }
 
 /// Returns the first `most` lines of `text`, and says how many follow.

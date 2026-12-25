@@ -25,10 +25,10 @@ pub use backend::{Backend, Command, Connection, Programs};
 
 use crate::adapter::Model;
 use crate::clock::Clock;
-use crate::config::Home;
+use crate::config::{Home, Limits};
 use crate::engine::{self, Wait};
 use crate::ipc::Request;
-use crate::model::{Attempt, ModelChoice, Phase, Run, State, Task, TaskStatus};
+use crate::model::{Attempt, ModelChoice, Phase, Run, RunControl, State, Task, TaskStatus};
 use art::{Art, Mood};
 use backend::{AttemptFiles, Options, Update, UpdateStage, Watched};
 use egui::{Id, Modal, Panel, Popup, Response, ScrollArea, Sense, Ui, ViewportCommand, vec2};
@@ -37,7 +37,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use mentions::quoted;
 use setup::{ProjectDialog, SetupPage};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::Tone;
@@ -153,8 +153,12 @@ pub struct Dashboard {
     clock: Clock,
     /// The pictures of the giant.
     art: Art,
-    /// The latest saved state.
+    /// The latest saved state, with the changes that a person just made.
     state: State,
+    /// The latest saved state while there are such changes.
+    saved: State,
+    /// The changes without an answer. The window shows them at once, so that nothing jumps back.
+    changes: VecDeque<Vec<Request>>,
     /// Whether the scheduler is running.
     connection: Connection,
     /// How far an update is.
@@ -189,8 +193,6 @@ pub struct Dashboard {
     tab: Tab,
     /// The run whose details are on the screen right now.
     shown: Option<String>,
-    /// The run for which a person picks on the timeline what comes first.
-    picking: Option<String>,
     /// The part of the timeline that is in view.
     scroll: Scroll,
     /// What the timeline has to bring into view.
@@ -250,6 +252,8 @@ impl Dashboard {
             clock,
             art: Art::new(),
             state: State::default(),
+            saved: State::default(),
+            changes: VecDeque::new(),
             connection: Connection::Unknown,
             stage: UpdateStage::default(),
             files: AttemptFiles::default(),
@@ -267,7 +271,6 @@ impl Dashboard {
             unfolded: false,
             tab: Tab::Details,
             shown: None,
-            picking: None,
             scroll: Scroll::default(),
             reveal: None,
             times: BTreeMap::new(),
@@ -351,6 +354,45 @@ impl Dashboard {
         }
     }
 
+    /// Asks the scheduler for several things that belong together, and shows them at once.
+    fn change(&mut self, requests: Vec<Request>) {
+        if self.changes.is_empty() {
+            self.saved = self.state.clone();
+        }
+        self.changes.push_back(requests.clone());
+        self.replay();
+        self.command(Command::Change(requests));
+    }
+
+    /// Shows the saved state together with the changes without an answer.
+    fn replay(&mut self) {
+        self.state = self.saved.clone();
+        let limits = Limits::default();
+        for request in self.changes.iter().flatten() {
+            // What the scheduler is going to refuse just doesn't show up.
+            let _ = match request {
+                Request::Arrange {
+                    run,
+                    provider,
+                    place,
+                } => {
+                    let mut after = self.state.clone();
+                    let moved = provider.as_ref().map_or(Ok(()), |name| {
+                        let choice = self.options.defaults.get(name).cloned();
+                        engine::move_to(&mut after, run, name, choice.unwrap_or_default(), &limits)
+                    });
+                    let placed =
+                        moved.and_then(|()| engine::arrange(&mut after, run, place.clone()));
+                    placed.map(|()| self.state = after)
+                }
+                Request::SetParallel { run, parallel } => {
+                    engine::set_parallel(&mut self.state, run, *parallel)
+                }
+                _ => Ok(()),
+            };
+        }
+    }
+
     /// Asks the scheduler to do something.
     fn send(&mut self, request: Request) {
         self.command(Command::Send(request));
@@ -360,7 +402,15 @@ impl Dashboard {
     fn receive(&mut self) {
         while let Ok(update) = self.backend.updates.try_recv() {
             match update {
-                Update::State(state) => self.state = *state,
+                Update::State(state) if self.changes.is_empty() => self.state = *state,
+                Update::State(state) => {
+                    self.saved = *state;
+                    self.replay();
+                }
+                Update::Settled => {
+                    self.changes.pop_front();
+                    self.replay();
+                }
                 Update::Connection(connection) => self.connection = connection,
                 Update::Stage(stage) => self.stage = stage,
                 Update::NeedsSetup(needed) => self.needs_setup = needed,
@@ -508,7 +558,6 @@ impl Dashboard {
         self.view = None;
         self.need = 0;
         self.selected = None;
-        self.picking = None;
         self.reading = None;
     }
 
@@ -532,7 +581,6 @@ impl Dashboard {
         self.project = Some(run.project.clone());
         self.page = Page::Project;
         self.view = Some(View::Timeline);
-        self.picking = None;
         self.reveal = Some(Reveal::Clip(id.to_owned()));
         self.select(id);
     }
@@ -846,10 +894,15 @@ impl Dashboard {
         match engine::waiting_reason(&self.state, run, task, now) {
             None => "Starts in a moment".to_owned(),
             Some(Wait::Approval) => "Waits for your OK".to_owned(),
-            Some(Wait::Paused) => "On hold".to_owned(),
+            Some(Wait::Paused) if run.control == RunControl::Barrier => {
+                "On hold, stops its row".to_owned()
+            }
+            Some(Wait::Paused) => "On hold, gets skipped".to_owned(),
             Some(Wait::Cancelled) => "Cancelled".to_owned(),
             Some(Wait::ProjectStopped(project)) => format!("When you start {project}"),
             Some(Wait::Run { run, .. }) => format!("After {}", named(&run)),
+            Some(Wait::Beside(run)) => format!("With {}", named(&run)),
+            Some(Wait::Behind(run)) => format!("After {}", named(&run)),
             Some(Wait::Start(at)) => moment(at, now),
             Some(Wait::WindowClosed) => "Its time is over".to_owned(),
             Some(Wait::Dependency { task, .. }) => format!("After its step \u{201c}{task}\u{201d}"),

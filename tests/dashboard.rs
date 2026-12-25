@@ -385,7 +385,12 @@ fn people_can_decide() {
     let draw = task("draw", "codex", "", blocked);
     add(&mut window, named("draw", "Draw a logo", &draw));
     click(&mut window, "Accept as it is");
-    wait_for_state(&mut window, &fixture, |state| state.runs["draw"].is_done());
+    wait_for_state(&mut window, &fixture, |state| {
+        state
+            .runs
+            .get("draw")
+            .is_some_and(ettin::model::Run::is_done)
+    });
 
     let gate = fixture.path("alpha", "gate");
     let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
@@ -500,25 +505,11 @@ fn people_can_add_and_move_handoffs() {
     picture(&mut window, "placing");
     click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
-    // Work can also wait for the other agent.
-    click(&mut window, "Check the usage guide");
-    click(&mut window, "Wait for others");
-    wait_for_text(&mut window, "What has to be done before");
-    click(&mut window, "Write the usage guide");
-    wait_for_text(&mut window, "It starts once");
-    picture(&mut window, "picking");
-    click(&mut window, "Done");
     let check = saved(&fixture).runs["check-the-usage-guide"].clone();
-    assert_eq!(check.after, ["guide"]);
     assert_eq!(check.tasks[0].spec.provider, "codex");
     assert_eq!(check.tasks[0].choice.to_string(), "large, medium effort");
 
-    // The name of another handoff leads to it.
-    click(&mut window, "\u{201c}Write the usage guide\u{201d}");
-    wait_for_text(&mut window, "Cancel this handoff");
-    click(&mut window, "Close");
-
-    click(&mut window, "+ Time");
+    click(&mut window, "Add a time");
     let field = window.get_by_role_and_label(Role::TextInput, "at");
     field.focus();
     window.run_steps(2);
@@ -781,7 +772,13 @@ fn settings_can_be_switched() {
     )
     .unwrap();
     assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
-    wait_for_state(&mut window, &fixture, |state| state.runs["alone"].is_done());
+    wait_for_state(&mut window, &fixture, |state| {
+        // The window can show it a moment later than the command line.
+        state
+            .runs
+            .get("alone")
+            .is_some_and(ettin::model::Run::is_done)
+    });
     click(&mut window, "beta");
     click(&mut window, "Simulated night");
     wait_for_text(&mut window, "Started without asking");
@@ -837,7 +834,12 @@ fn projects_start_and_stop_on_their_own() {
         click(&mut window, project);
         click(&mut window, "Start it");
     }
-    wait_for_state(&mut window, &fixture, |state| state.runs["beta"].is_done());
+    wait_for_state(&mut window, &fixture, |state| {
+        state
+            .runs
+            .get("beta")
+            .is_some_and(ettin::model::Run::is_done)
+    });
     let state = saved(&fixture);
     assert!(state.runs["alpha"].approved_at.is_some() && !state.runs["alpha"].has_started());
     wait_for_text(&mut window, "Stopped, 1 waiting");
@@ -1209,5 +1211,208 @@ fn a_waiting_handoff_can_start_now() {
     });
     assert!(saved(&fixture).runs["sounds"].parallel);
     fs::write(gate, "").unwrap();
+    stop(&mut window, server);
+}
+
+/// Checks that the column of a clip decides when it starts, also in the lane of the other agent, and that
+/// a handoff on hold is either passed or stops its row.
+#[test]
+fn places_decide_when_work_starts() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let quick = task("a", "claude", "write = ['code']", "[[attempt]]");
+    for (run, title) in [
+        ("a", "Draw the map"),
+        ("b", "Paint the map"),
+        ("c", "Fill the map"),
+        ("d", "Test the map"),
+        ("e", "Write the story"),
+        ("f", "Check the story"),
+    ] {
+        submit(&mut scheduler, &named(run, title, &quick));
+        common::approve(&mut scheduler, run);
+        let later = fixture.clock.now() + jiff::SignedDuration::from_secs(1);
+        fixture.clock.advance_to(later);
+    }
+    let stop_project = ipc::Request::SetStopped {
+        project: "alpha".to_owned(),
+        stopped: true,
+    };
+    scheduler.handle(stop_project).unwrap();
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    window.set_size(egui::vec2(1900.0, 1000.0));
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "Stopped, 6 waiting");
+    let place = |window: &Harness<'_, Dashboard>, title: &str| {
+        window
+            .get_by_role_and_label(Role::Button, title)
+            .rect()
+            .center()
+    };
+    let column = 204.0;
+
+    // Into a new row below the third one.
+    let target = place(&window, "Fill the map");
+    let start = place(&window, "Write the story");
+    let end = lift(
+        &mut window,
+        "Write the story",
+        target.x - start.x + 10.0,
+        90.0,
+    );
+    picture(&mut window, "beside-lifted");
+    window.drop_at(end);
+    // It is there at once, without any answer yet, and stays there.
+    window.run_steps(1);
+    for _ in 0..40 {
+        window.step();
+        assert_eq!(place(&window, "Write the story").x, target.x);
+        thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["e"].beside.as_deref() == Some("c")
+    });
+    // To the other agent, below the fourth one.
+    let target = place(&window, "Test the map");
+    let start = place(&window, "Check the story");
+    let end = lift(
+        &mut window,
+        "Check the story",
+        target.x - start.x,
+        2.0 * 116.0 + 60.0,
+    );
+    picture(&mut window, "beside-codex");
+    window.drop_at(end);
+    wait_for_state(&mut window, &fixture, |state| {
+        let run = &state.runs["f"];
+        run.beside.as_deref() == Some("d") && run.provider() == Some("codex")
+    });
+    assert_eq!(place(&window, "Check the story").x, target.x);
+
+    // What stands below a place stays there when the clip above moves away.
+    drag(&mut window, "Fill the map", -column * 1.4, 0.0);
+    wait_for_state(&mut window, &fixture, |state| {
+        state.runs["e"].beside.as_deref() == Some("b")
+    });
+
+    click(&mut window, "Paint the map");
+    picture(&mut window, "wide-details");
+    click(&mut window, "Put on hold");
+    picture(&mut window, "hold");
+    click(&mut window, "Stop the row here");
+    wait_for_text(&mut window, "On hold, stops its row");
+    wait_for_text(&mut window, "nothing behind it in its row starts");
+    click(&mut window, "Fill the map");
+    click(&mut window, "Put on hold");
+    click(&mut window, "Skip this one");
+    wait_for_text(&mut window, "On hold, gets skipped");
+    picture(&mut window, "held");
+    click(&mut window, "Change");
+    picture(&mut window, "wide-change");
+
+    click(&mut window, "Start alpha");
+    wait_for_state(&mut window, &fixture, |state| state.runs["a"].is_done());
+    window.run_steps(20);
+    wait_for_text(&mut window, "After \u{201c}Paint the map\u{201d}");
+    let runs = saved(&fixture).runs;
+    assert!(
+        ["b", "c", "d", "e", "f"]
+            .iter()
+            .all(|id| !runs[*id].has_started())
+    );
+    picture(&mut window, "stopped-row");
+    click(&mut window, "Paint the map");
+    click(&mut window, "Continue");
+    wait_for_state(&mut window, &fixture, |state| {
+        ["b", "d", "e", "f"]
+            .iter()
+            .all(|id| state.runs[*id].is_done())
+    });
+    assert!(!saved(&fixture).runs["c"].has_started());
+    click(&mut window, "How ettin works");
+    picture(&mut window, "wide-guide");
+    stop(&mut window, server);
+}
+
+/// Checks that a full timeline shows where a new handoff goes, and that nothing jumps while a person holds
+/// a clip at the edge of the window.
+#[test]
+fn a_full_timeline_scrolls_smoothly() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let quick = task("a", "claude", "write = ['code']", "");
+    for number in 1..=9 {
+        let run = format!("n{number}");
+        submit(
+            &mut scheduler,
+            &named(&run, &format!("Number {number}"), &quick),
+        );
+        common::approve(&mut scheduler, &run);
+        let later = fixture.clock.now() + jiff::SignedDuration::from_secs(1);
+        fixture.clock.advance_to(later);
+    }
+    let stop_project = ipc::Request::SetStopped {
+        project: "alpha".to_owned(),
+        stopped: true,
+    };
+    scheduler.handle(stop_project).unwrap();
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "Stopped, 9 waiting");
+    let left = |window: &Harness<'_, Dashboard>, title: &str| {
+        window
+            .get_by_role_and_label(Role::Button, title)
+            .rect()
+            .left()
+    };
+
+    // Held at the right edge, the others only move to the left until the end is reached.
+    let start = left(&window, "Number 1");
+    lift(&mut window, "Number 1", 1260.0 - start, 0.0);
+    let mut last = left(&window, "Number 3");
+    for _ in 0..400 {
+        window.step();
+        let next = left(&window, "Number 3");
+        assert!(next <= last, "it went back from {last} to {next}");
+        last = next;
+    }
+    let held = left(&window, "Number 1");
+    for _ in 0..20 {
+        window.step();
+        assert_eq!(left(&window, "Number 3"), last);
+        assert_eq!(left(&window, "Number 1"), held);
+    }
+    picture(&mut window, "edge");
+    window.drop_at(egui::pos2(1260.0, 250.0));
+    wait_for_state(&mut window, &fixture, |state| {
+        let places = |id: &str| state.runs[id].place().0;
+        places("n1") > places("n9")
+    });
+    // Back to the beginning, so that the end is out of sight.
+    drag(&mut window, "Number 1", -100.0, 0.0);
+    window.run_steps(5);
+
+    click(&mut window, "Add a handoff");
+    type_into(&mut window, Role::TextInput, "Name", "Number 10");
+    type_into(
+        &mut window,
+        Role::MultilineTextInput,
+        "Description",
+        "More.",
+    );
+    click(&mut window, "Put it on the timeline");
+    wait_for_text(&mut window, "go?");
+    window.run_steps(5);
+    picture(&mut window, "placing-full");
+    let place = window
+        .get_by_role_and_label(Role::Button, "Number 10")
+        .rect();
+    assert!(place.left() > 352.0 && place.right() < 1280.0, "{place:?}");
+    click(&mut window, "Add it here");
+    wait_for_state(&mut window, &fixture, |state| state.runs.len() == 10);
     stop(&mut window, server);
 }

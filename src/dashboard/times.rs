@@ -1,7 +1,7 @@
 //! The times on the timeline, which a person adds and changes in a small dialog.
 
 use super::timeline::{Reveal, kept};
-use super::{Command, Dashboard, clock_time, theme};
+use super::{Dashboard, clock_time, theme};
 use crate::ipc::Request;
 use crate::model::Run;
 use egui::{Align2, Id, Modal, TextEdit, vec2};
@@ -164,7 +164,7 @@ impl Dashboard {
         });
         let requests: Vec<Request> = requests.collect();
         if !requests.is_empty() {
-            self.command(Command::Change(requests));
+            self.change(requests);
         }
     }
 }

@@ -3,8 +3,11 @@
 use super::{Command, Dashboard, Mood, theme};
 use egui::Ui;
 
-/// The steps of the explanation: who shows it, a title and a text.
-const STEPS: [(&str, Mood, &str, &str); 6] = [
+/// A step of the explanation: who shows it, a title and a text.
+type Step = (&'static str, Mood, &'static str, &'static str);
+
+/// The steps of the explanation.
+const STEPS: [Step; 8] = [
     (
         "claude",
         Mood::Asking,
@@ -23,69 +26,109 @@ const STEPS: [(&str, Mood, &str, &str); 6] = [
     (
         "claude",
         Mood::Busy,
-        "A row below runs at the same time",
-        "Drag a handoff to the row below and it doesn't wait for the ones above. Then several Claudes can \
-        work side by side, also in the same folder. ettin doesn't keep them apart, so give each one its \
-        own files to change.",
+        "Its place says when it starts",
+        "The handoffs of a row run one after the other. In a row below, a handoff starts together with the \
+        one above it, also between Claude and Codex. Nothing keeps handoffs apart that run at the same \
+        time, so give each one its own files to change.",
     ),
     (
         "codex",
+        Mood::Asleep,
+        "On hold, in two ways",
+        "Skip a handoff and its row goes on without it. Or stop the row there: nothing behind it starts \
+        until you continue it, and a white wall shows that. What stands below \
+        that handoff waits too.",
+    ),
+    (
+        "claude",
         Mood::Busy,
         "An agent does it alone",
         "ettin starts Claude Code or Codex with your subscription, and nobody has to watch. Finished work \
         is on the left of \"Now\". Click a handoff to see what the agent did.",
     ),
     (
-        "claude",
-        Mood::Asleep,
+        "codex",
+        Mood::Asking,
         "The page turns yellow when it needs you",
         "An agent has a question, ran out of credit, or something wants to start. When the page is violet, \
         you can leave it alone.",
     ),
     (
-        "codex",
-        Mood::Asking,
+        "claude",
+        Mood::Awake,
         "The handoff decides about the model",
         "A model or an effort that is written in the handoff always wins. If it says nothing, ettin takes \
         what you choose when you let it start, then what you chose when you set up ettin, and in the end \
         the default of Claude Code or Codex.",
     ),
+    (
+        "codex",
+        Mood::Awake,
+        "Every project starts and stops",
+        "The round button next to a project lets its handoffs start, or stops it once the current work is \
+        done. You can close the window meanwhile, and ettin goes on.",
+    ),
 ];
+
+/// From which width on the steps stand in two columns.
+const WIDE: f32 = 1100.0;
 
 impl Dashboard {
     /// Draws the page.
     pub(super) fn show_guide(&mut self, ui: &mut Ui) {
         theme::title(ui, "How ettin works", 46.0);
-        ui.add_space(16.0);
-        for (provider, mood, title, text) in STEPS {
-            ui.horizontal_top(|ui| {
-                self.art.head(ui, provider, mood, 72.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(640.0);
-                    theme::title(ui, title, 22.0);
-                    theme::note(ui, text);
-                });
+        ui.add_space(8.0);
+        theme::on_card(ui, |ui| self.show_first_try(ui));
+        ui.add_space(20.0);
+        let count = if ui.available_width() > WIDE { 2 } else { 1 };
+        for row in STEPS.chunks(count) {
+            theme::columns(ui, count, |ui, column| {
+                if let Some(step) = row.get(column) {
+                    self.show_guide_step(ui, step);
+                }
             });
             ui.add_space(14.0);
         }
-        theme::on_card(ui, |ui| {
-            theme::title(ui, "Try it with a small handoff", 24.0);
-            theme::note(
-                ui,
-                "One agent writes a short poem, another one checks it. It happens in a folder of its own, \
-                takes a few minutes and uses a little of your subscription. Nothing starts before you say \
-                yes.",
-            );
-            ui.add_space(6.0);
-            let online = self.is_online();
-            ui.add_enabled_ui(online, |ui| {
-                if theme::action(ui, "Try it").clicked() {
-                    self.command(Command::Practice);
-                }
+    }
+
+    /// Draws one step of the explanation.
+    fn show_guide_step(&self, ui: &mut Ui, (provider, mood, title, text): &Step) {
+        ui.horizontal_top(|ui| {
+            self.art.head(ui, provider, *mood, 72.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(640.0_f32.min(ui.available_width()));
+                theme::title(ui, *title, 22.0);
+                theme::note(ui, *text);
             });
-            if !online {
-                theme::note(ui, "Turn ettin on first.");
-            }
+        });
+    }
+
+    /// Draws the offer of a first try, with its button on the right.
+    fn show_first_try(&mut self, ui: &mut Ui) {
+        let online = self.is_online();
+        ui.horizontal(|ui| {
+            // The row gets its height first, so that the button stands in its middle.
+            ui.set_min_height(84.0);
+            theme::from_right(ui, |ui| {
+                ui.add_enabled_ui(online, |ui| {
+                    if theme::action(ui, "Try it").clicked() {
+                        self.command(Command::Practice);
+                    }
+                });
+                ui.add_space(20.0);
+                let below = egui::Layout::top_down(egui::Align::LEFT);
+                ui.with_layout(below, |ui| {
+                    ui.set_max_width(780.0_f32.min(ui.available_width()));
+                    theme::title(ui, "Try it with a small handoff", 24.0);
+                    let text = "One agent writes a short poem, another one checks it. It happens in a \
+                        folder of its own, takes a few minutes and uses a little of your subscription. \
+                        Nothing starts before you say yes.";
+                    theme::note(ui, text);
+                    if !online {
+                        theme::note(ui, "Turn ettin on first.");
+                    }
+                });
+            });
         });
     }
 }

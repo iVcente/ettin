@@ -189,8 +189,10 @@ pub struct Task {
 pub enum RunControl {
     /// New attempts may start.
     Active,
-    /// Current attempts finish, but no new one starts.
+    /// Current attempts finish, but no new one starts. Its row goes on without it.
     Paused,
+    /// Like `Paused`, but what is behind it in its row waits too.
+    Barrier,
     /// Current attempts are ended and nothing starts again. This is final.
     Cancelled,
 }
@@ -227,6 +229,9 @@ pub struct Run {
     /// The row on the timeline that a person gave it. Runs of one agent in the same row take turns.
     #[serde(default)]
     pub row: Option<u32>,
+    /// The run that it stands below on the timeline. It doesn't start before that one does.
+    #[serde(default)]
+    pub beside: Option<String>,
     /// Its place in the queue, if a person moved it. Otherwise the approval decides.
     #[serde(default)]
     pub queued_at: Option<Timestamp>,
@@ -264,6 +269,19 @@ impl Run {
     /// Returns the row that it shares with others, or `None` if it has one of its own.
     pub fn shared_row(&self) -> Option<u32> {
         self.row.or((!self.parallel).then_some(0))
+    }
+
+    /// Returns the provider of its first task that isn't done, or of the last one.
+    pub fn provider(&self) -> Option<&str> {
+        let mut tasks = self.tasks.iter();
+        let open = tasks.find(|task| task.status != TaskStatus::Done);
+        let task = open.or(self.tasks.last());
+        task.map(|task| task.spec.provider.as_str())
+    }
+
+    /// Returns true if a person put it on hold.
+    pub fn is_held(&self) -> bool {
+        matches!(self.control, RunControl::Paused | RunControl::Barrier)
     }
 
     /// Returns true if nothing of it will ever start again.

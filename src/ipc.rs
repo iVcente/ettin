@@ -66,6 +66,9 @@ pub enum Request {
     Pause {
         /// The run.
         run: String,
+        /// Whether everything behind it in its row waits too.
+        #[serde(default)]
+        row: bool,
     },
     /// Continue a paused run.
     Resume {

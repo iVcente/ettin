@@ -654,10 +654,15 @@ impl Scheduler {
             }
             // The pipe only lets the dashboard through with this one.
             Request::RemoveProject { project } => return self.remove_project(&project),
-            Request::Pause { run } => {
-                let message = format!("Handoff '{run}' is paused. Current attempts finish first.");
+            Request::Pause { run, row } => {
+                let (control, more) = if row {
+                    (RunControl::Barrier, "Nothing behind it in its row starts.")
+                } else {
+                    (RunControl::Paused, "Its row goes on without it.")
+                };
+                let message = format!("Handoff '{run}' is on hold. {more}");
                 (
-                    self.commit(|state| engine::control(state, &run, RunControl::Paused))?,
+                    self.commit(|state| engine::control(state, &run, control))?,
                     message,
                 )
             }

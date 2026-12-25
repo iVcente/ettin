@@ -81,6 +81,9 @@ pub enum EngineError {
     Circle(String),
 }
 
+/// How many runs that stand below each other are followed, which ends every circle.
+const DEPTH: usize = 8;
+
 /// What keeps a pending task from starting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wait {
@@ -99,6 +102,10 @@ pub enum Wait {
         /// Where it stands, for people.
         stage: &'static str,
     },
+    /// The run stands below another one on the timeline, which hasn't started.
+    Beside(String),
+    /// A run in front of it in its row lets nothing pass.
+    Behind(String),
     /// The run starts later.
     Start(Timestamp),
     /// The time window of the run is over.
@@ -159,6 +166,8 @@ impl fmt::Display for Wait {
                 write!(f, "the user stopped the project '{project}'")
             }
             Self::Run { run, stage } => write!(f, "waiting for handoff '{run}', which {stage}"),
+            Self::Beside(run) => write!(f, "starts together with handoff '{run}'"),
+            Self::Behind(run) => write!(f, "waiting behind handoff '{run}'"),
             Self::Start(at) => write!(f, "starts at {}", local(*at)),
             Self::WindowClosed => {
                 write!(f, "the time window is over, a new approval opens it again")
@@ -334,8 +343,10 @@ pub fn control(state: &mut State, run: &str, control: RunControl) -> Result<(), 
 ///
 /// Returns an error if the run doesn't exist.
 pub fn cancel(state: &mut State, run: &str) -> Result<(), EngineError> {
-    run_mut(state, run)?.control = RunControl::Cancelled;
-    Ok(())
+    keep_columns(state, run, |state| {
+        run_mut(state, run)?.control = RunControl::Cancelled;
+        Ok(())
+    })
 }
 
 /// Records that a person takes the work of a task as it is, so that everything after it can go on.
@@ -404,11 +415,14 @@ pub fn retry(
 ///
 /// Returns an error if the run doesn't exist or was cancelled.
 pub fn set_parallel(state: &mut State, run: &str, parallel: bool) -> Result<(), EngineError> {
-    let run = open_run_mut(state, run)?;
-    run.parallel = parallel;
-    // In the row of another run it would still wait for that one.
-    run.row = None;
-    Ok(())
+    keep_columns(state, run, |state| {
+        let run = open_run_mut(state, run)?;
+        run.parallel = parallel;
+        // In the row of another run it would still wait for that one.
+        run.row = None;
+        run.beside = None;
+        Ok(())
+    })
 }
 
 /// The place of a run among the others.
@@ -425,6 +439,8 @@ pub struct Arrangement {
     ///
     /// A run that gets a row like this only waits for others in the same row.
     pub rows: BTreeMap<String, u32>,
+    /// The run that it stands below. It starts together with that one, not before.
+    pub beside: Option<String>,
 }
 
 impl Arrangement {
@@ -458,19 +474,122 @@ pub fn arrange(state: &mut State, run: &str, wanted: Arrangement) -> Result<(), 
             open.extend(&other.after);
         }
     }
-    let run = unstarted_run_mut(state, run)?;
-    run.after = wanted.after;
-    run.start_at = wanted.start_at;
-    if wanted.rows.contains_key(&run.id) {
-        run.parallel = true;
+    let beside = wanted.beside.as_ref();
+    if let Some(other) = beside.filter(|other| !state.runs.contains_key(*other)) {
+        return Err(EngineError::UnknownRun(other.clone()));
     }
-    for (id, row) in &wanted.rows {
-        if let Some(run) = state.runs.get_mut(id).filter(|run| !run.is_over()) {
-            run.row = Some(*row);
+    unstarted_run_mut(state, run)?;
+    keep_columns(state, run, |state| {
+        let own = run_mut(state, run)?;
+        own.after = wanted.after;
+        own.start_at = wanted.start_at;
+        if wanted.beside.is_some() {
+            // It runs next to that one, but still takes turns in its own row.
+            own.row = own.shared_row();
+        }
+        own.parallel |= wanted.beside.is_some() || wanted.rows.contains_key(run);
+        own.beside = wanted.beside;
+        for (id, row) in &wanted.rows {
+            if let Some(run) = state.runs.get_mut(id).filter(|run| !run.is_over()) {
+                run.row = Some(*row);
+            }
+        }
+        reorder(state, &wanted.order);
+        Ok(())
+    })?;
+    if waits_for_itself(state, run) {
+        return Err(EngineError::Circle(run.to_owned()));
+    }
+    Ok(())
+}
+
+/// Returns true if two runs take turns because of their row.
+fn is_same_row(a: &Run, b: &Run) -> bool {
+    let row = a.shared_row();
+    row.is_some() && row == b.shared_row() && a.project == b.project && a.provider() == b.provider()
+}
+
+/// Returns the runs that wait in the row of `run`, in the order of the queue.
+fn row_of(state: &State, run: &Run) -> Vec<String> {
+    let waits = |other: &&Run| !other.is_over() && !other.has_started() && is_same_row(run, other);
+    let mut row: Vec<&Run> = state.runs.values().filter(waits).collect();
+    row.sort_by_key(|run| (run.place().0.is_none(), run.place()));
+    row.into_iter().map(|run| run.id.clone()).collect()
+}
+
+/// Makes a `change` that can take `run` from its place. What stands below that place stays there, so it
+/// stands below the run that comes to it.
+fn keep_columns(
+    state: &mut State,
+    run: &str,
+    change: impl FnOnce(&mut State) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let old = run_mut(state, run)?.clone();
+    let place = row_of(state, &old).iter().position(|id| id == run);
+    change(state)?;
+    let next = match place {
+        // What was started or is alone in its row has nobody who could come to its place.
+        None if old.has_started() => return Ok(()),
+        None => None,
+        Some(place) => row_of(state, &old).into_iter().nth(place),
+    };
+    if next.as_deref() == Some(run) {
+        return Ok(());
+    }
+    let below = |other: &&Run| other.beside.as_deref() == Some(run) && !other.has_started();
+    let below = state
+        .runs
+        .values()
+        .filter(below)
+        .map(|other| other.id.clone());
+    for id in below.collect::<Vec<_>>() {
+        run_mut(state, &id)?.beside = next.clone();
+        if waits_for_itself(state, &id) {
+            run_mut(state, &id)?.beside = None;
         }
     }
-    reorder(state, &wanted.order);
     Ok(())
+}
+
+/// Returns the runs that have to start or end before `run` because of its place.
+fn earlier_places<'a>(state: &'a State, run: &'a Run) -> impl Iterator<Item = &'a str> {
+    let row = state.runs.values().filter(|other| {
+        // The others in front of it can be passed, for example while they are on hold.
+        let blocks = other.beside.is_some() || other.control == RunControl::Barrier;
+        blocks && is_ahead(other, run)
+    });
+    let named = run.after.iter().chain(&run.beside).map(String::as_str);
+    named.chain(row.map(|other| other.id.as_str()))
+}
+
+/// Returns true if `other` is approved, not over and in front of `run` in the same row.
+fn is_ahead(other: &Run, run: &Run) -> bool {
+    other.id != run.id
+        && other.approved_at.is_some()
+        && !other.is_over()
+        && is_same_row(other, run)
+        && (run.approved_at.is_none() || other.place() < run.place())
+}
+
+/// Returns true if the place of the run called `id` makes it wait for itself in the end.
+fn waits_for_itself(state: &State, id: &str) -> bool {
+    let mut open = vec![id];
+    let mut seen = BTreeSet::new();
+    while let Some(run) = open.pop().and_then(|id| state.runs.get(id)) {
+        // What was started waits for nobody.
+        if run.has_started() || run.is_over() {
+            continue;
+        }
+        for earlier in earlier_places(state, run) {
+            if earlier == id {
+                return true;
+            }
+            if seen.insert(earlier) {
+                open.push(earlier);
+            }
+        }
+    }
+    false
 }
 
 /// Lets the runs in `order` take each other's places in the queue.
@@ -563,17 +682,21 @@ pub fn hand_over(
             });
         }
     }
-    let task = task_mut(state, run, task)?;
-    task.spec.provider = provider.to_owned();
-    task.spec.wanted = ModelChoice::default();
-    task.choice = default;
-    task.not_before = None;
-    task.launch_failures = 0;
-    task.transient_failures = 0;
-    task.outcome = format!("Handed over to {provider}.");
-    // The rows of its old agent mean nothing for the new one.
-    run_mut(state, run)?.row = None;
-    Ok(())
+    keep_columns(state, run, |state| {
+        let task = task_mut(state, run, task)?;
+        task.spec.provider = provider.to_owned();
+        task.spec.wanted = ModelChoice::default();
+        task.choice = default;
+        task.not_before = None;
+        task.launch_failures = 0;
+        task.transient_failures = 0;
+        task.outcome = format!("Handed over to {provider}.");
+        // The place at its old agent means nothing for the new one.
+        let run = run_mut(state, run)?;
+        run.row = None;
+        run.beside = None;
+        Ok(())
+    })
 }
 
 /// Gives the first task of `run` that isn't done to `provider`, like hand_over(). Nothing changes if it
@@ -619,13 +742,68 @@ pub fn resume_provider(state: &mut State, provider: &str) -> Result<(), EngineEr
 ///
 /// Only meaningful for pending tasks.
 pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> Option<Wait> {
+    waiting_reason_within(state, run, task, now, DEPTH)
+}
+
+/// Returns true if what stands below `run` can start: it started, is over, or gets skipped now because
+/// it is on hold.
+fn has_come(state: &State, run: &Run, now: Timestamp, depth: usize) -> bool {
+    if run.has_started() || run.is_over() {
+        return true;
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    if run.control != RunControl::Paused {
+        return false;
+    }
+    let released = Run {
+        control: RunControl::Active,
+        ..run.clone()
+    };
+    let task = released.tasks.first();
+    task.is_some_and(|task| waiting_reason_within(state, &released, task, now, depth).is_none())
+}
+
+/// Returns what the place of `run` on the timeline makes it wait for.
+fn waiting_place(state: &State, run: &Run, now: Timestamp, depth: usize) -> Option<Wait> {
+    if run.has_started() {
+        return None;
+    }
+    let comes = |id: &String| {
+        let other = state.runs.get(id);
+        other.is_none_or(|other| has_come(state, other, now, depth))
+    };
+    if let Some(other) = run.beside.as_ref().filter(|other| !comes(other)) {
+        return Some(Wait::Beside(other.clone()));
+    }
+    let blocks = |other: &&Run| {
+        // Nothing may slip into the gap in front of a run that waits below another one.
+        let gap = other.control == RunControl::Active
+            && !other.has_started()
+            && other.beside.as_ref().is_some_and(|other| !comes(other));
+        is_ahead(other, run) && (other.control == RunControl::Barrier || gap)
+    };
+    let ahead = state.runs.values().filter(blocks);
+    let last = ahead.max_by_key(|other| other.place());
+    last.map(|other| Wait::Behind(other.id.clone()))
+}
+
+/// Does the work of waiting_reason() and follows places over at most `depth` runs on hold.
+fn waiting_reason_within(
+    state: &State,
+    run: &Run,
+    task: &Task,
+    now: Timestamp,
+    depth: usize,
+) -> Option<Wait> {
     if run.control == RunControl::Cancelled {
         return Some(Wait::Cancelled);
     }
     if run.approved_at.is_none() {
         return Some(Wait::Approval);
     }
-    if run.control == RunControl::Paused {
+    if run.is_held() {
         return Some(Wait::Paused);
     }
     if is_stopped(state, &run.project) {
@@ -644,6 +822,9 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
         && at > now
     {
         return Some(Wait::Start(at));
+    }
+    if let Some(wait) = waiting_place(state, run, now, depth) {
+        return Some(wait);
     }
     if run.deadline().is_some_and(|deadline| now >= deadline) {
         return Some(Wait::WindowClosed);
@@ -698,7 +879,7 @@ fn unfinished_stage(run: &Run) -> &'static str {
         "was cancelled"
     } else if run.approved_at.is_none() {
         "waits for approval"
-    } else if run.control == RunControl::Paused {
+    } else if run.is_held() {
         "is paused"
     } else if run.tasks.iter().any(stuck) {
         "needs attention"
@@ -837,7 +1018,18 @@ fn is_same_place(a: &Workspace, b: &Workspace) -> bool {
 /// changed their places. Within a run, the order of the handoff decides.
 pub fn reserve_ready(state: &mut State, now: Timestamp) -> Vec<String> {
     let mut order: Vec<&Run> = state.runs.values().collect();
-    order.sort_by_key(|run| run.place());
+    // What stands below another run comes after it, so that both can start at once.
+    order.sort_by_cached_key(|run| {
+        let mut above = vec![*run];
+        while let Some(next) = above.last().and_then(|run| run.beside.as_ref())
+            && let Some(next) = state.runs.get(next)
+            && above.len() < DEPTH
+        {
+            above.push(next);
+        }
+        let last = above.iter().map(|run| run.place()).max();
+        (last, above.len())
+    });
     let order: Vec<String> = order.into_iter().map(|run| run.id.clone()).collect();
     let mut reserved = Vec::new();
     for run_id in order {

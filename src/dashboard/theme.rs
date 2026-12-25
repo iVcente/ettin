@@ -215,6 +215,18 @@ pub fn card() -> Frame {
         .corner_radius(CornerRadius::same(14))
 }
 
+/// Draws `count` columns next to each other, each with its number, whose text keeps its own spaces.
+pub fn columns(ui: &mut Ui, count: usize, mut contents: impl FnMut(&mut Ui, usize)) {
+    ui.columns(count, |columns| {
+        for (index, ui) in columns.iter_mut().enumerate() {
+            // Otherwise, every line gets stretched to the whole width.
+            ui.with_layout(egui::Layout::top_down(Align::LEFT), |ui| {
+                contents(ui, index)
+            });
+        }
+    });
+}
+
 /// Draws `contents` on a white card that is as wide as there is room.
 pub fn on_card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let card = card().show(ui, |ui| {
@@ -294,6 +306,12 @@ pub fn outline(ui: &mut Ui, text: &str) -> Response {
 
 /// Draws a button that has the first of the `looks` at rest and the second one below the pointer.
 pub fn button(ui: &mut Ui, text: &str, size: f32, room: Vec2, looks: [Look; 2]) -> Response {
+    // The layout around a button also decides where its text stands, and only a row centers it.
+    if ui.layout().is_vertical() && ui.layout().horizontal_align() == Align::LEFT && room.y > 40.0 {
+        return ui
+            .horizontal(|ui| button(ui, text, size, room, looks))
+            .inner;
+    }
     let look = looks[usize::from(is_next_hovered(ui))];
     let button = Button::new(strong(text, size).color(look.text))
         .fill(look.fill)
@@ -368,6 +386,64 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
         tint(ui, link.rect.expand2(vec2(5.0, 3.0)), 6, color);
     }
     link
+}
+
+/// What the picture on a small button shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// Two bars.
+    Pause,
+    /// A triangle.
+    Play,
+    /// Two sheets.
+    Copy,
+    /// A bin.
+    Bin,
+}
+
+/// Draws a small button with a picture. Its `name` appears below the pointer.
+pub fn icon(ui: &mut Ui, icon: Icon, name: &str) -> Response {
+    let (area, response) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let color = Tone::of(ui).text();
+    if response.hovered() || response.has_focus() {
+        tint(ui, area, 10, color);
+    }
+    let center = area.center().round_to_pixels(ui.pixels_per_point());
+    let painter = ui.painter();
+    let line = Stroke::new(2.0, color);
+    let inside = egui::StrokeKind::Inside;
+    let at = |x: f32, y: f32| center + vec2(x, y);
+    match icon {
+        Icon::Pause => {
+            for x in [-4.5, 4.5] {
+                let bar = Rect::from_center_size(at(x, 0.0), vec2(4.0, 16.0));
+                painter.rect_filled(bar, 1, color);
+            }
+        }
+        Icon::Play => {
+            let points = vec![at(-5.0, -8.0), at(8.0, 0.0), at(-5.0, 8.0)];
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        Icon::Copy => {
+            let sheet = Rect::from_min_max(at(-3.0, -4.0), at(8.0, 9.0));
+            painter.rect_stroke(sheet, 2, line, inside);
+            let behind = vec![at(-5.0, 4.0), at(-7.0, 4.0), at(-7.0, -8.0), at(3.0, -8.0)];
+            painter.add(egui::Shape::line(behind, line));
+        }
+        Icon::Bin => {
+            painter.line_segment([at(-8.0, -5.0), at(8.0, -5.0)], line);
+            let handle = vec![at(-3.0, -5.0), at(-3.0, -8.0), at(3.0, -8.0), at(3.0, -5.0)];
+            painter.add(egui::Shape::line(handle, line));
+            let can = vec![at(-6.0, -5.0), at(-5.0, 8.0), at(5.0, 8.0), at(6.0, -5.0)];
+            painter.add(egui::Shape::line(can, line));
+            for x in [-2.0, 2.0] {
+                painter.line_segment([at(x, -1.5), at(x, 4.5)], Stroke::new(1.5, color));
+            }
+        }
+    }
+    response.on_hover_text(name)
 }
 
 /// Makes a drawn `area` a button called `name`.

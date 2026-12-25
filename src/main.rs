@@ -93,6 +93,9 @@ enum Action {
     Pause {
         /// The run.
         run: String,
+        /// Let everything behind it in its row on the timeline wait too.
+        #[arg(long)]
+        row: bool,
     },
     /// Continue a paused run.
     Resume {
@@ -194,7 +197,7 @@ fn run(cli: Cli) -> Result<u8, Box<dyn Error>> {
         Action::Show { run } => Request::Show { run },
         Action::Report { run } => Request::Report { run },
         Action::Attempt { id } => Request::Attempt { id },
-        Action::Pause { run } => Request::Pause { run },
+        Action::Pause { run, row } => Request::Pause { run, row },
         Action::Resume { run } => Request::Resume { run },
         Action::Retry { run, task, answer } => Request::Retry { run, task, answer },
         Action::Cancel { run } => Request::Cancel { run },

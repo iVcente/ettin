@@ -91,7 +91,7 @@ impl Dashboard {
     /// Returns the run that `task` waits for, if it does.
     pub(super) fn waits_for(&self, run: &Run, task: &Task, now: Timestamp) -> Option<String> {
         match engine::waiting_reason(&self.state, run, task, now)? {
-            Wait::Run { run, .. } => Some(run),
+            Wait::Run { run, .. } | Wait::Beside(run) | Wait::Behind(run) => Some(run),
             Wait::Workspace { holder, .. } | Wait::Machine { holder } => {
                 holder.split('/').next().map(str::to_owned)
             }

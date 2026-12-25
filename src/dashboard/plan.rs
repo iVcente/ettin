@@ -9,9 +9,16 @@ use egui::{Frame, Label, Margin, Ui};
 /// The room for the name of a fact on the left.
 const NAMES: f32 = 120.0;
 
-/// Draws what `task` is allowed to do, and lets a person change the `choice` that is still open to
-/// one of the models.
+/// Draws what `task` is allowed to do and its instructions, and lets a person change the `choice` that is
+/// still open to one of the models.
 pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
+    show_facts(ui, task, choice);
+    fact(ui, "Instructions", |_| {});
+    show_brief(ui, task);
+}
+
+/// Draws what `task` is allowed to do like show_task(), without its instructions.
+pub(super) fn show_facts(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
     let spec = &task.spec;
     ui.set_width(ui.available_width());
     let machine = match spec.machine {
@@ -55,14 +62,17 @@ pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoi
         let criteria = spec.criteria.iter().map(|id| sentence(id));
         line("Done when", criteria.collect::<Vec<_>>().join("\n"));
     }
-    fact(ui, "Instructions", |_| {});
+}
+
+/// Draws the instructions of `task`.
+pub(super) fn show_brief(ui: &mut Ui, task: &Task) {
     let frame = Frame::new()
         .fill(theme::WASH)
         .corner_radius(10)
         .inner_margin(Margin::symmetric(18, 14));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        markdown::show(ui, spec.brief.trim());
+        markdown::show(ui, task.spec.brief.trim());
     });
 }
 

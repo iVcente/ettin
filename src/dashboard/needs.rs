@@ -1,10 +1,10 @@
 //! The yellow page: what a project needs from a person, one thing at a time.
 
 use super::mentions::quoted;
-use super::{Command, Dashboard, Mood, Page, View, clock_time, name_of, plan, theme};
+use super::{Dashboard, Mood, Page, View, clock_time, name_of, plan, theme};
 use crate::engine::{self, Wait};
 use crate::ipc::Request;
-use crate::model::{FailureKind, Phase, Run, RunControl, Task, TaskStatus};
+use crate::model::{FailureKind, Phase, Run, Task, TaskStatus};
 use egui::{TextEdit, Ui};
 use jiff::Timestamp;
 
@@ -73,7 +73,7 @@ impl Dashboard {
         let mut credit: Vec<Need> = Vec::new();
         let mut fresh = Vec::new();
         for run in self.runs_of(project) {
-            if run.is_over() || run.control == RunControl::Paused {
+            if run.is_over() || run.is_held() {
                 continue;
             }
             if run.approved_at.is_none() {
@@ -394,8 +394,11 @@ impl Dashboard {
                 self.open_handoff(&run.id);
             }
             if online && theme::link(ui, "Don't continue by itself").clicked() {
-                let pause = |run: &String| Request::Pause { run: run.clone() };
-                self.command(Command::Change(runs.iter().map(pause).collect()));
+                let pause = |run: &String| Request::Pause {
+                    run: run.clone(),
+                    row: false,
+                };
+                self.change(runs.iter().map(pause).collect());
             }
         });
     }
@@ -502,7 +505,7 @@ impl Dashboard {
                     });
                 }
                 requests.extend(runs.iter().map(|run| self.approval(run)));
-                self.command(Command::Change(requests));
+                self.change(requests);
             }
         });
         ui.add_space(8.0);

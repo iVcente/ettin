@@ -82,7 +82,7 @@ pub fn stage(run: &Run) -> Stage {
         Stage::Working
     } else if any(TaskStatus::Partial) || any(TaskStatus::Blocked) {
         Stage::NeedsAttention
-    } else if run.control == RunControl::Paused {
+    } else if run.is_held() {
         Stage::Paused
     } else {
         Stage::Waiting
@@ -192,6 +192,7 @@ pub fn changes(before: &State, after: &State) -> Vec<String> {
             Some(old) if old.control != run.control => {
                 let word = match run.control {
                     RunControl::Paused => "paused",
+                    RunControl::Barrier => "paused together with its row",
                     RunControl::Active => "resumed",
                     RunControl::Cancelled => "cancelled",
                 };

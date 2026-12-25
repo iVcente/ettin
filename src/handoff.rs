@@ -296,6 +296,7 @@ pub fn resolve(
         start_at,
         parallel: handoff.parallel,
         row: None,
+        beside: None,
         queued_at: None,
         window_from: None,
         snapshot,

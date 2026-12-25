@@ -89,5 +89,5 @@ Each project has a checkbox "Start new handoffs without asking" in its settings 
 - A task that is partial or blocked needs a decision. Solve the cause, then `ettin retry <run> <task> --answer "<the decision>"`. The agent gets the answer. Ask the user first, because it uses their subscription again.
 - If the work is fine although ettin didn't accept it, the user can press "Accept as it is" in the window. You can't.
 - `ettin cancel <run>` stops its agents and ends it for good. Only do that when the user asks for it.
-- `ettin pause <run>` and `ettin resume <run>` hold a run back. Work that already started always finishes.
+- `ettin pause <run>` and `ettin resume <run>` hold a run back while the others in its row go on. With `ettin pause <run> --row`, those behind it wait too. Work that already started always finishes.
 - If the plan itself was wrong, submit a new handoff with a new `id`.

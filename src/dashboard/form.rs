@@ -2,7 +2,7 @@
 
 use super::project::color_of;
 use super::setup::{choose_effort, choose_model};
-use super::timeline::{Click, Draft, Use};
+use super::timeline::{Click, Draft, Reveal, Use};
 use super::{Command, Dashboard, Mood, Page, Tab, name_of, theme};
 use crate::engine::Arrangement;
 use crate::handoff;
@@ -239,6 +239,8 @@ impl Dashboard {
                 } else {
                     let provider = &form.fields.provider;
                     form.place = Some(self.last_place(&form.project, provider, now));
+                    // The empty ID is the one of the new clip.
+                    self.reveal = Some(Reveal::Clip(String::new()));
                 }
             });
             if theme::outline(ui, "Cancel").clicked() {
@@ -342,7 +344,7 @@ impl Dashboard {
                     Some(Click::Drop(_, provider, place)) => self.place_draft(provider, place),
                     Some(Click::Time(time)) => self.open_time(&project, Some(time)),
                     Some(Click::NewTime) => self.open_time(&project, None),
-                    Some(Click::Clip(_)) | None => {}
+                    Some(Click::Clip(_) | Click::Beside) | None => {}
                 }
                 let below = Frame::new().inner_margin(Margin::symmetric(44, 24));
                 below.show(ui, |ui| self.show_placed(ui, &draft));
@@ -367,7 +369,8 @@ impl Dashboard {
     fn show_placed(&mut self, ui: &mut Ui, draft: &Draft) {
         for text in [
             "Drag it to where it belongs. The handoffs of one row run one after the other.",
-            "Drag it to the row below to run it at the same time, or behind a time to make it wait.",
+            "Drag it to the row below to run it at the same time. Below another handoff, it starts together \
+            with that one.",
         ] {
             ui.label(theme::strong(text, 17.0));
         }
@@ -437,7 +440,7 @@ impl Dashboard {
         let id = run.id.clone();
         form.saving = true;
         self.choices.remove(&id);
-        self.command(Command::Change(requests));
+        self.change(requests);
     }
 }
 

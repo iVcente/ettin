@@ -541,6 +541,150 @@ fn rows_take_turns() {
     assert!(scheduler.state().runs["new"].is_done());
 }
 
+/// Submits and approves one short run per name in `runs`, and puts all of them into one row of Claude.
+fn row(fixture: &Fixture, scheduler: &mut Scheduler, runs: &[&str]) {
+    for run in runs {
+        fixture.start(scheduler, run, &task("a", "claude", "", ""));
+        // Runs of the same moment would be sorted by their names.
+        let later = fixture.clock.now() + jiff::SignedDuration::from_secs(1);
+        fixture.clock.advance_to(later);
+    }
+}
+
+/// Puts `run` below `beside` into the given row of `provider`.
+fn put(
+    scheduler: &mut Scheduler,
+    run: &str,
+    provider: &str,
+    row: u32,
+    beside: Option<&str>,
+) -> Reply {
+    let place = Arrangement {
+        rows: [(run.to_owned(), row)].into(),
+        beside: beside.map(str::to_owned),
+        ..Arrangement::default()
+    };
+    let request = Request::Arrange {
+        run: run.to_owned(),
+        provider: Some(provider.to_owned()),
+        place,
+    };
+    scheduler.handle(request).unwrap()
+}
+
+/// Puts `run` on hold, and with `row` also everything behind it.
+fn hold(scheduler: &mut Scheduler, run: &str, row: bool) {
+    let run = run.to_owned();
+    request(scheduler, Request::Pause { run, row });
+}
+
+/// Launches everything that can start now and returns it, without waiting for its end.
+fn next(scheduler: &mut Scheduler) -> Vec<String> {
+    let reserved = scheduler.reserve().unwrap();
+    for id in &reserved {
+        scheduler.launch(id).unwrap();
+    }
+    reserved
+}
+
+/// Checks that a run starts together with the one that it stands below, for both agents, and that nothing
+/// slips into the gap in front of it.
+#[test]
+fn columns_start_together() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    row(
+        &fixture,
+        &mut scheduler,
+        &["a", "b", "same", "behind", "other"],
+    );
+    for (run, provider, beside) in [
+        ("same", "claude", Some("b")),
+        ("behind", "claude", None),
+        ("other", "codex", Some("b")),
+    ] {
+        let reply = put(&mut scheduler, run, provider, 1, beside);
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    }
+    // A circle over the row changes nothing.
+    let reply = put(&mut scheduler, "a", "claude", 0, Some("behind"));
+    assert!(!matches!(reply, Reply::Done { .. }), "{reply:?}");
+    assert_eq!(scheduler.state().runs["a"].beside, None);
+
+    assert_eq!(next(&mut scheduler), ["a/a/1"]);
+    let wait = |scheduler: &Scheduler, id: &str| {
+        let run = &scheduler.state().runs[id];
+        engine::waiting_reason(scheduler.state(), run, &run.tasks[0], fixture.clock.now())
+    };
+    assert_eq!(
+        wait(&scheduler, "other"),
+        Some(Wait::Beside("b".to_owned()))
+    );
+    assert_eq!(
+        wait(&scheduler, "behind"),
+        Some(Wait::Behind("same".to_owned()))
+    );
+    common::wait_for(|| {
+        scheduler.observe().unwrap();
+        scheduler.state().runs["a"].is_done()
+    });
+    assert_eq!(next(&mut scheduler), ["b/a/1", "same/a/1", "other/a/1"]);
+    fixture.finish(&mut scheduler);
+    let runs = &scheduler.state().runs;
+    assert!(runs.values().all(ettin::model::Run::is_done));
+}
+
+/// Checks that one way of holding a run lets its row go on and the other one stops it, without any effect
+/// on other rows.
+#[test]
+fn rows_pass_or_stop_at_a_held_run() {
+    for stops in [false, true] {
+        let fixture = Fixture::new();
+        let mut scheduler = fixture.open();
+        row(
+            &fixture,
+            &mut scheduler,
+            &["held", "behind", "below", "free"],
+        );
+        put(&mut scheduler, "below", "codex", 0, Some("held"));
+        put(&mut scheduler, "free", "claude", 1, None);
+        hold(&mut scheduler, "held", stops);
+        fixture.finish(&mut scheduler);
+        let done = |scheduler: &Scheduler, id: &str| scheduler.state().runs[id].is_done();
+        assert!(done(&scheduler, "free") && !done(&scheduler, "held"));
+        assert_eq!(done(&scheduler, "behind"), !stops);
+        assert_eq!(done(&scheduler, "below"), !stops);
+        let run = "held".to_owned();
+        request(&mut scheduler, Request::Resume { run });
+        fixture.finish(&mut scheduler);
+        assert!(
+            ["held", "behind", "below"]
+                .iter()
+                .all(|id| done(&scheduler, id))
+        );
+    }
+}
+
+/// Checks that a run stays in its column when the one above it is cancelled or moves away.
+#[test]
+fn columns_outlive_their_runs() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    row(&fixture, &mut scheduler, &["a", "b", "c", "d", "below"]);
+    let above = |scheduler: &Scheduler| scheduler.state().runs["below"].beside.clone();
+    put(&mut scheduler, "below", "codex", 0, Some("b"));
+    let run = "b".to_owned();
+    request(&mut scheduler, Request::Cancel { run });
+    assert_eq!(above(&scheduler).as_deref(), Some("c"));
+    put(&mut scheduler, "c", "claude", 1, None);
+    assert_eq!(above(&scheduler).as_deref(), Some("d"));
+    // Nothing comes to the last place, so it is free.
+    put(&mut scheduler, "d", "codex", 1, None);
+    assert_eq!(above(&scheduler), None);
+    fixture.finish(&mut scheduler);
+    assert!(scheduler.state().runs["below"].is_done());
+}
+
 /// Checks the growing waits without a reported reset, and that a person is needed in the end.
 #[test]
 fn unknown_resets_back_off_and_halt() {
@@ -1134,6 +1278,7 @@ fn pause_and_resume() {
         &mut scheduler,
         Request::Pause {
             run: "night".to_owned(),
+            row: false,
         },
     );
     fixture.finish(&mut scheduler);

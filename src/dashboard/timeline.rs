@@ -6,7 +6,7 @@
 use super::mentions::quoted;
 use super::needs::Need;
 use super::project::{color_of, step_of};
-use super::{Command, Dashboard, Mood, Notice, current_task, duration, moment, name_of, theme};
+use super::{Dashboard, Mood, Notice, current_task, duration, moment, name_of, theme};
 use crate::engine::Arrangement;
 use crate::ipc::Request;
 use crate::model::{Phase, Run, RunControl, TaskStatus};
@@ -59,8 +59,6 @@ pub(super) enum Use<'a> {
     Plan,
     /// To find a place for a new handoff.
     Place(&'a Draft),
-    /// To pick what comes before this run.
-    Pick(&'a str),
 }
 
 /// What a person did on the timeline.
@@ -74,6 +72,8 @@ pub(super) enum Click {
     Time(Timestamp),
     /// A new time is wanted.
     NewTime,
+    /// The timeline beside the clips was clicked.
+    Beside,
 }
 
 /// What should come into view.
@@ -112,6 +112,15 @@ enum Stage {
     Over,
 }
 
+/// What a handoff on hold means for its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// The row goes on without it.
+    Skipped,
+    /// Nothing behind it starts.
+    Stops,
+}
+
 /// A clip on the timeline.
 #[derive(Debug, Clone, Default)]
 struct Item {
@@ -131,6 +140,10 @@ struct Item {
     asks: bool,
     /// The runs that come first.
     after: Vec<String>,
+    /// The run that it stands below, if that one hasn't started.
+    beside: Option<String>,
+    /// Whether it is on hold, and how.
+    hold: Option<Hold>,
     /// The time before which it doesn't start, if that is still ahead.
     start_at: Option<Timestamp>,
     /// When the first work on it began and the last one ended, if it is over.
@@ -184,15 +197,39 @@ impl Places {
     }
 }
 
-/// Returns the latest of the times that `item` and everything before it wait for.
-fn waits_until(items: &[Item], item: &Item, depth: usize) -> Option<Timestamp> {
-    let earlier = items.iter().filter(|other| item.after.contains(&other.run));
+/// Returns the indices of what waits and can't be passed by the item at `index`: what it comes after or
+/// stands below, and what is in front of it in its row and stands below something itself.
+fn earlier_than<'a>(
+    items: &'a [Item],
+    places: &'a Places,
+    index: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    let item = &items[index];
+    (0..items.len()).filter(move |other| {
+        let earlier = &items[*other];
+        let same_row = earlier.lane == item.lane && places.rows[*other] == places.rows[index];
+        let ahead = same_row && *other < index && earlier.beside.is_some();
+        let named = item.after.contains(&earlier.run) || item.beside.as_ref() == Some(&earlier.run);
+        earlier.stage == Stage::Waiting && *other != index && (ahead || named)
+    })
+}
+
+/// Returns the latest of the times that each of `items` and everything before it wait for.
+fn waits_until(items: &[Item], places: &Places) -> Vec<Option<Timestamp>> {
+    let mut times: Vec<Option<Timestamp>> = items.iter().map(|item| item.start_at).collect();
     // The scheduler refuses circles, but nothing here may depend on that.
-    let inner = earlier.filter_map(|other| {
-        let deeper = depth.checked_sub(1)?;
-        waits_until(items, other, deeper)
-    });
-    inner.chain(item.start_at).max()
+    for _ in 0..items.len() {
+        let next = |index: usize| {
+            let earlier = earlier_than(items, places, index).map(|other| times[other]);
+            earlier.chain([times[index]]).max().flatten()
+        };
+        let later: Vec<_> = (0..items.len()).map(next).collect();
+        if later == times {
+            break;
+        }
+        times = later;
+    }
+    times
 }
 
 /// Finds a row for each of `items` that isn't over. Shared rows come first and have no gaps.
@@ -290,9 +327,9 @@ fn arrange(items: &[Item], lanes: usize, marks: &BTreeSet<Timestamp>) -> Places 
     for mark in marks {
         groups.entry(Some(*mark)).or_default();
     }
-    for (index, item) in waiting {
-        let time = waits_until(items, item, items.len());
-        groups.entry(time).or_default().push(index);
+    let until = waits_until(items, &places);
+    for (index, _) in waiting {
+        groups.entry(until[index]).or_default().push(index);
     }
     let (mut first, mut end) = (places.now, places.now);
     for (time, mut open) in groups {
@@ -303,15 +340,22 @@ fn arrange(items: &[Item], lanes: usize, marks: &BTreeSet<Timestamp>) -> Places 
         }
         let mut free: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         while !open.is_empty() {
-            let waits = |item: &Item| {
-                let mut others = open.iter().map(|other| &items[*other]);
-                others.any(|other| item.after.contains(&other.run))
+            let waits = |index: usize| {
+                let mut earlier = earlier_than(items, &places, index);
+                earlier.any(|other| open.contains(&other))
             };
-            let ready = open.iter().position(|index| !waits(&items[*index]));
+            let ready = open.iter().position(|index| !waits(*index));
             let index = open.remove(ready.unwrap_or(0));
-            let earlier = items.iter().zip(&places.columns);
-            let earlier = earlier.filter(|(other, _)| items[index].after.contains(&other.run));
-            let after = earlier.map(|(_, column)| column + 1).max().unwrap_or(0);
+            let known = items.iter().zip(&places.columns);
+            let after = known.filter_map(|(other, column)| {
+                if items[index].after.contains(&other.run) {
+                    Some(column + 1)
+                } else {
+                    let above = items[index].beside.as_ref() == Some(&other.run);
+                    above.then_some(*column)
+                }
+            });
+            let after = after.max().unwrap_or(0);
             let next = free.entry((items[index].lane, places.rows[index]));
             let next = next.or_insert(first);
             let column = after.max(*next);
@@ -340,12 +384,107 @@ fn row_of(
     others
 }
 
-/// Returns the place that `moved` gets when its middle is dropped at `x` in this lane and row.
+/// Returns the column whose clips are closest to `x`.
+fn column_at(places: &Places, x: f32) -> usize {
+    let far = |column: usize| (places.left(column) + CLIP.x / 2.0 - x).abs();
+    let last = places.columns.iter().max().map_or(0, |last| last + 1);
+    let columns = places.now..=last.max(places.now);
+    let closest = columns.min_by(|a, b| far(*a).total_cmp(&far(*b)));
+    closest.unwrap_or(places.now)
+}
+
+/// Returns the index of the item that `moved` stands below or above when its middle is dropped at `x` in
+/// this lane and row. There is none if it comes right after the one in front of it, or is the first one.
+fn beside(
+    items: &[Item],
+    places: &Places,
+    marks: &BTreeSet<Timestamp>,
+    moved: usize,
+    at: (usize, usize),
+    x: f32,
+) -> Option<usize> {
+    let own = &items[moved];
+    // The others close the gap that it leaves, so their columns can change.
+    let from = (own.lane, places.rows[moved]);
+    let row = row_of(items, places, moved, from);
+    let next = row
+        .iter()
+        .find(|index| places.columns[**index] > places.columns[moved]);
+    let next = next.map(|index| items[*index].run.clone());
+    let mut others = items.to_vec();
+    others.remove(moved);
+    for other in &mut others {
+        if other.beside.as_ref() == Some(&own.run) {
+            other.beside = next.clone().filter(|next| *next != other.run);
+        }
+    }
+    let after = arrange(&others, places.heights.len(), marks);
+    let column = |index: usize| after.columns[index - usize::from(index > moved)];
+    let sections = |x: f32| {
+        let times = places.times.iter();
+        times
+            .filter(move |(first, _)| places.line(*first) <= x)
+            .count()
+    };
+    let section = sections(x);
+    let middle = |index: usize| places.left(places.columns[index]) + CLIP.x / 2.0;
+    let together = |index: &usize| sections(middle(*index)) == section;
+    let row = row_of(items, places, moved, at);
+    let ahead = row.iter().filter(|index| middle(**index) < x);
+    let last = ahead
+        .filter(|index| together(index))
+        .map(|index| column(*index) + 1);
+    let start = match section.checked_sub(1) {
+        None => after.now,
+        Some(before) => {
+            let (_, time) = places.times[before];
+            after.times.iter().find(|(_, own)| *own == time)?.0
+        }
+    };
+    let usual = last.max().unwrap_or(start);
+    // Whether it would wait for itself below the one at `index`.
+    let circle = |index: usize| {
+        let mut open = vec![index];
+        let mut seen = BTreeSet::new();
+        while let Some(index) = open.pop() {
+            let earlier = items.iter().enumerate();
+            let earlier = earlier.filter(|(_, other)| items[index].after.contains(&other.run));
+            let earlier = earlier.map(|(index, _)| index);
+            open.extend(earlier.filter(|index| seen.insert(*index)));
+        }
+        seen.contains(&moved)
+    };
+    let can = |index: &usize| {
+        let other = &items[*index];
+        let elsewhere = (other.lane, places.rows[*index]) != at;
+        elsewhere && *index != moved && other.stage == Stage::Waiting && together(index)
+    };
+    let known: Vec<usize> = (0..items.len())
+        .filter(can)
+        .filter(|index| !circle(*index))
+        .collect();
+    let wanted = column_at(places, x);
+    let far = |index: &usize| {
+        let lanes = items[*index].lane.abs_diff(at.0);
+        (lanes, places.rows[*index].abs_diff(at.1))
+    };
+    // Without a clip in the column, the closest one in front of it decides.
+    let shown = |index: &&usize| places.columns[**index] <= wanted;
+    let closest = known.iter().filter(shown).max_by_key(|index| {
+        let far = far(index);
+        (places.columns[**index], std::cmp::Reverse(far))
+    });
+    closest.copied().filter(|index| column(*index) > usual)
+}
+
+/// Returns the place that `moved` gets when its middle is dropped at `x` in this lane and row. There is
+/// room behind each of the `marks`.
 ///
 /// The place says everything. So in another row it no longer waits for what it was planned after.
 fn dropped(
     items: &[Item],
     places: &Places,
+    marks: &BTreeSet<Timestamp>,
     moved: usize,
     (lane, row): (usize, usize),
     x: f32,
@@ -377,7 +516,9 @@ fn dropped(
         rows.extend(own.map(|(other, row)| (other.run.clone(), *row as u32)));
         rows.insert(item.run.clone(), row as u32);
     }
+    let beside = beside(items, places, marks, moved, (lane, row), x);
     Arrangement {
+        beside: beside.map(|index| items[index].run.clone()),
         start_at: times.next().map(|(_, time)| *time),
         after,
         order,
@@ -426,14 +567,12 @@ impl Dashboard {
                 Frame::new()
                     .inner_margin(top)
                     .show(ui, |ui| self.show_header(ui, project, needs));
-                let picking = self.picking.clone();
-                let mode = picking.as_deref().map_or(Use::Plan, Use::Pick);
-                match self.show_lanes(ui, project, mode, now) {
-                    Some(Click::Clip(id)) => match &picking {
-                        Some(run) => self.pick(run, id),
-                        None if self.selected.as_ref() == Some(&id) => self.selected = None,
-                        None => self.select(&id),
-                    },
+                match self.show_lanes(ui, project, Use::Plan, now) {
+                    Some(Click::Clip(id)) if self.selected.as_ref() == Some(&id) => {
+                        self.selected = None;
+                    }
+                    Some(Click::Clip(id)) => self.select(&id),
+                    Some(Click::Beside) => self.selected = None,
                     Some(Click::Drop(id, provider, place)) => self.move_clip(id, provider, place),
                     Some(Click::Time(time)) => self.open_time(project, Some(time)),
                     Some(Click::NewTime) => self.open_time(project, None),
@@ -447,10 +586,6 @@ impl Dashboard {
 
     /// Draws what is below the timeline of `project`.
     fn show_below(&mut self, ui: &mut Ui, project: &str, now: Timestamp) {
-        if let Some(id) = self.picking.clone() {
-            self.show_picking(ui, &id);
-            return;
-        }
         let selected = self
             .selected
             .as_ref()
@@ -472,50 +607,11 @@ impl Dashboard {
         for text in [
             "Click a handoff to read it or to change it.",
             "Drag it left or right to change the order, or to the other agent.",
-            "Drag it to the row below to run it at the same time.",
+            "Drag it to a row below to run it at the same time. It starts together with the one above it.",
             "Drag it past a time to make it wait until then.",
         ] {
             ui.label(theme::strong(text, 17.0));
         }
-    }
-
-    /// Draws the question what comes before the run called `id`, whose answers are clips.
-    fn show_picking(&mut self, ui: &mut Ui, id: &str) {
-        let Some(run) = self.state.runs.get(id).filter(|run| !run.has_started()) else {
-            self.picking = None;
-            return;
-        };
-        let names = run.after.iter().map(|id| quoted(&self.title_of(id)));
-        let names: Vec<String> = names.collect();
-        let title = format!("What has to be done before {}?", quoted(&run.title));
-        theme::title(ui, title, 26.0);
-        let text = if names.is_empty() {
-            "Click the handoffs that come first.".to_owned()
-        } else {
-            format!("It starts once {} is done.", names.join(" and "))
-        };
-        theme::note(ui, text);
-        ui.add_space(8.0);
-        if theme::action(ui, "Done").clicked() {
-            self.picking = None;
-        }
-    }
-
-    /// Lets `run` start after `other`, or no longer.
-    fn pick(&mut self, run: &str, other: String) {
-        let Some(known) = self.state.runs.get(run).filter(|_| other != run) else {
-            return;
-        };
-        let mut place = kept(known);
-        match place.after.iter().position(|id| *id == other) {
-            Some(index) => drop(place.after.remove(index)),
-            None => place.after.push(other),
-        }
-        self.command(Command::Change(vec![Request::Arrange {
-            run: run.to_owned(),
-            provider: None,
-            place,
-        }]));
     }
 
     /// Sends the new place of the run called `id`.
@@ -541,11 +637,11 @@ impl Dashboard {
         if task.is_some_and(|task| task.spec.provider != provider) {
             self.choices.remove(&id);
         }
-        self.command(Command::Change(vec![Request::Arrange {
+        self.change(vec![Request::Arrange {
             run: id,
             provider: Some(provider),
             place,
-        }]));
+        }]);
     }
 
     /// Returns when the first work on every run began and when the last one ended.
@@ -616,6 +712,15 @@ impl Dashboard {
                 row: run.shared_row(),
                 asks: run.approved_at.is_none(),
                 after: run.after.clone(),
+                beside: run.beside.clone().filter(|other| {
+                    let other = self.state.runs.get(other);
+                    other.is_some_and(|other| !other.has_started() && !other.is_over())
+                }),
+                hold: match run.control {
+                    RunControl::Paused => Some(Hold::Skipped),
+                    RunControl::Barrier => Some(Hold::Stops),
+                    RunControl::Active | RunControl::Cancelled => None,
+                },
                 start_at: run.start_at.filter(|at| *at > now),
                 time: (stage == Stage::Over).then_some(span),
             });
@@ -631,6 +736,7 @@ impl Dashboard {
                 lane: lane_of(&draft.provider),
                 row: place.rows.get("").copied(),
                 after: place.after.clone(),
+                beside: place.beside.clone(),
                 start_at: place.start_at,
                 ..Item::default()
             };
@@ -670,12 +776,14 @@ impl Dashboard {
             lane,
             ..Item::default()
         });
-        let places = arrange(&items, lanes.len(), &BTreeSet::new());
+        let marks = BTreeSet::new();
+        let places = arrange(&items, lanes.len(), &marks);
         let last = places.columns.iter().max().map_or(0, |last| last + 1);
         let end = places.left(last) + CLIP.x / 2.0;
-        let mut place = dropped(&items, &places, items.len() - 1, (lane, 0), end);
-        // Being the last one is no reason to wait for the time of another one.
+        let mut place = dropped(&items, &places, &marks, items.len() - 1, (lane, 0), end);
+        // Being the last one is no reason to wait for the time of another one or a longer row.
         place.start_at = None;
+        place.beside = None;
         place
     }
 
@@ -689,7 +797,8 @@ impl Dashboard {
     ) -> Option<Click> {
         let lanes = self.lanes(project);
         let items = self.items(project, &lanes, mode, now);
-        let places = arrange(&items, lanes.len(), &self.marks(project, now));
+        let marks = self.marks(project, now);
+        let places = arrange(&items, lanes.len(), &marks);
         let height = TOP + places.top(lanes.len());
         let full = vec2(ui.available_width(), height);
         let (all, _) = ui.allocate_exact_size(full, Sense::hover());
@@ -712,15 +821,8 @@ impl Dashboard {
             );
         }
         let mut click = None;
-        if !matches!(mode, Use::Pick(_)) && self.is_online() {
-            let corner = Rect::from_min_size(all.min, vec2(HEADS, TOP));
-            let builder = UiBuilder::new().max_rect(corner.shrink2(vec2(24.0, 8.0)));
-            ui.scope_builder(builder, |ui| {
-                let hint = "Adds a line for a time. Handoffs behind it wait until then.";
-                if theme::link(ui, "+ Time").on_hover_text(hint).clicked() {
-                    click = Some(Click::NewTime);
-                }
-            });
+        if self.is_online() && show_new_time(ui, all.min) {
+            click = Some(Click::NewTime);
         }
         let inside = Rect::from_min_max(pos2(all.left() + HEADS, all.top()), all.max);
         let pad = (inside.width() * CENTER - places.line(places.now)).max(0.0);
@@ -728,6 +830,8 @@ impl Dashboard {
         self.follow(project, line, line - inside.width() * CENTER);
         self.scroll_to_wanted(&items, &places, pad, inside.width());
         let columns = places.columns.iter().max().map_or(0, |last| last + 1);
+        // While there is something to move, it can also go behind everything else.
+        let columns = columns + usize::from(places.columns.iter().any(|own| *own >= places.now));
         let columns = places
             .times
             .iter()
@@ -736,6 +840,13 @@ impl Dashboard {
         let width = pad + places.left(columns) + GAP;
         // The line for now can always come to its usual place.
         let width = width.max(line + inside.width() * (1.0 - CENTER));
+        // What is in view stays there, also if a clip that made the timeline longer moves away.
+        let width = width.max(self.scroll.offset + inside.width());
+        if let Some(wanted) = &mut self.scroll.wanted {
+            // Further would only come back in the next frame. The clip in the hand needs to know too.
+            *wanted = wanted.clamp(0.0, (width - inside.width()).max(0.0));
+            self.scroll.offset = *wanted;
+        }
         let builder = UiBuilder::new().max_rect(inside);
         let found = ui.scope_builder(builder, |ui| {
             ui.style_mut().always_scroll_the_only_direction = true;
@@ -750,17 +861,19 @@ impl Dashboard {
                     ..Default::default()
                 });
             if let Some(wanted) = self.scroll.wanted.take() {
-                area = area.horizontal_scroll_offset(wanted.max(0.0));
+                area = area.horizontal_scroll_offset(wanted);
             }
             let shown = area.show(ui, |ui| {
-                let (area, back) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
+                let (area, back) =
+                    ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
                 if back.dragged() {
                     self.scroll.wanted = Some(self.scroll.offset - back.drag_delta().x);
                 }
+                let beside = back.clicked().then_some(Click::Beside);
                 let area = Rect::from_min_max(area.min + vec2(pad, 0.0), area.max);
-                let time = paint_times(ui, &places, area, now, !matches!(mode, Use::Pick(_)));
-                let clip = self.show_clips(ui, &items, &places, &lanes, area, mode);
-                clip.or(time.map(Click::Time))
+                let time = paint_times(ui, &places, area, now);
+                let clip = self.show_clips(ui, &items, (&places, &marks), &lanes, area, mode);
+                clip.or(time.map(Click::Time)).or(beside)
             });
             self.scroll.offset = shown.state.clamped_offset().x;
             shown.inner
@@ -816,7 +929,7 @@ impl Dashboard {
         &mut self,
         ui: &mut Ui,
         items: &[Item],
-        places: &Places,
+        (places, marks): (&Places, &BTreeSet<Timestamp>),
         lanes: &[String],
         area: Rect,
         mode: Use<'_>,
@@ -832,21 +945,12 @@ impl Dashboard {
             })
             .collect();
         paint_arrows(ui, items, places, &rects);
-        let picked: Vec<String> = match mode {
-            Use::Pick(id) => self
-                .state
-                .runs
-                .get(id)
-                .map_or_else(Vec::new, |run| run.after.clone()),
-            Use::Plan | Use::Place(_) => Vec::new(),
-        };
         let mut click = None;
         let mut lifted = None;
         for (index, (item, rect)) in items.iter().zip(&rects).enumerate() {
             let own = match mode {
                 Use::Plan => false,
                 Use::Place(_) => item.run.is_empty(),
-                Use::Pick(id) => item.run == id,
             };
             let sense = match mode {
                 Use::Plan if item.stage == Stage::Waiting && self.is_online() => {
@@ -854,12 +958,9 @@ impl Dashboard {
                 }
                 Use::Place(_) if own => Sense::drag(),
                 Use::Place(_) => Sense::hover(),
-                Use::Pick(_) if own || item.stage == Stage::Over => Sense::hover(),
-                Use::Plan | Use::Pick(_) => Sense::click(),
+                Use::Plan => Sense::click(),
             };
-            let picked = picked.contains(&item.run);
-            let selected = matches!(mode, Use::Plan) && self.selected.as_ref() == Some(&item.run);
-            let chosen = picked || selected;
+            let chosen = matches!(mode, Use::Plan) && self.selected.as_ref() == Some(&item.run);
             let response = ui.interact(*rect, ui.scope_id().with(("clip", &item.run)), sense);
             response.widget_info(|| {
                 let role = egui::Role::Button;
@@ -871,7 +972,6 @@ impl Dashboard {
             let look = Look {
                 color: color_of(&lanes[item.lane]),
                 own,
-                picked,
                 chosen: chosen || response.has_focus(),
                 hovered: sense != Sense::hover() && response.hovered(),
             };
@@ -896,13 +996,18 @@ impl Dashboard {
                 let shifted = rect.translate(moved);
                 let middle = shifted.center() - area.min;
                 let at = places.at(middle.y - TOP);
+                let place = dropped(items, places, marks, index, at, middle.x);
+                let text = self.told(items, places, index, at, &place);
                 if response.drag_stopped() {
-                    let place = dropped(items, places, index, at, middle.x);
                     let lane = lanes[at.0].clone();
                     click = Some(Click::Drop(item.run.clone(), lane, place));
+                    // From the next frame on it is in its new place.
+                    ui.ctx().request_repaint();
+                } else {
+                    self.scroll_at_edge(ui, shifted);
+                    paint_target(ui, items, places, index, area, (at, middle.x), &place);
                 }
-                self.scroll_at_edge(ui, shifted);
-                lifted = Some((index, shifted, look, at, middle.x));
+                lifted = Some((index, shifted, look, text));
                 continue;
             }
             if sense == Sense::hover() {
@@ -921,12 +1026,36 @@ impl Dashboard {
             }
         }
         // The clip in the hand is above all others.
-        if let Some((index, rect, look, at, x)) = lifted {
+        if let Some((index, rect, look, text)) = lifted {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            paint_target(ui, items, places, index, area, (at, x));
-            paint_clip(ui, &items[index], rect, &look);
+            let item = Item {
+                text,
+                ..items[index].clone()
+            };
+            paint_clip(ui, &item, rect, &look);
         }
         click
+    }
+
+    /// Returns what it means to drop the item at `index` in this lane and row, which gives it this `place`.
+    fn told(
+        &self,
+        items: &[Item],
+        places: &Places,
+        index: usize,
+        at: (usize, usize),
+        place: &Arrangement,
+    ) -> String {
+        if let Some(above) = &place.beside {
+            return format!("With {}", quoted(&self.title_of(above)));
+        }
+        let ahead = place.order.iter().take_while(|id| **id != items[index].run);
+        match (ahead.last(), place.start_at) {
+            (Some(last), _) => format!("After {}", quoted(&self.title_of(last))),
+            (None, Some(time)) => moment(time, self.clock.now()),
+            (None, None) if at.1 == places.heights[at.0] => "Runs at the same time".to_owned(),
+            (None, None) => "First in its row".to_owned(),
+        }
     }
 
     /// Scrolls while a person holds a clip, which is at `rect`, at the edge of the timeline.
@@ -950,6 +1079,7 @@ pub(super) fn kept(run: &Run) -> Arrangement {
     Arrangement {
         after: run.after.clone(),
         start_at: run.start_at,
+        beside: run.beside.clone(),
         ..Arrangement::default()
     }
 }
@@ -961,8 +1091,6 @@ struct Look {
     color: Color32,
     /// Whether everything is about this one now.
     own: bool,
-    /// Whether it was picked to come first.
-    picked: bool,
     /// Whether it stands out.
     chosen: bool,
     /// Whether the pointer is on it.
@@ -973,11 +1101,12 @@ struct Look {
 fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
     let painter = ui.painter();
     let round = CornerRadius::same(12);
-    let (fill, edge, color) = match (look.own, look.picked, item.stage) {
-        (true, ..) => (theme::DEEP, theme::YELLOW, theme::PAPER),
-        (_, true, _) => (theme::YELLOW, theme::YELLOW, theme::INK),
-        (_, _, Stage::Over) => (theme::VIOLET, theme::VIOLET, theme::PAPER),
-        (_, _, Stage::Started | Stage::Active) => (look.color, look.color, theme::INK),
+    let (fill, edge, color) = match (look.own, item.stage) {
+        (true, _) => (theme::DEEP, theme::YELLOW, theme::PAPER),
+        (_, Stage::Over) => (theme::VIOLET, theme::VIOLET, theme::PAPER),
+        (_, Stage::Started | Stage::Active) => (look.color, look.color, theme::INK),
+        // The row passes it, so it is only an outline.
+        _ if item.hold == Some(Hold::Skipped) => (theme::DEEP, look.color, theme::PAPER),
         _ if item.asks => (theme::PAPER, theme::YELLOW, theme::INK),
         _ => (theme::PAPER, look.color, theme::INK),
     };
@@ -988,7 +1117,13 @@ fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
         Stroke::new(3.0, edge),
         StrokeKind::Inside,
     );
-    if look.chosen && !look.picked {
+    if item.hold == Some(Hold::Stops) && item.stage != Stage::Over {
+        // A wall that nothing behind it gets past.
+        let x = rect.right() + GAP / 2.0;
+        let wall = Rect::from_center_size(pos2(x, rect.center().y), vec2(6.0, CLIP.y + 8.0));
+        painter.rect_filled(wall, 3.0, theme::PAPER);
+    }
+    if look.chosen {
         let ring = Stroke::new(4.0, theme::YELLOW);
         painter.rect_stroke(rect.expand(3.0), 15.0, ring, StrokeKind::Outside);
     }
@@ -1012,7 +1147,7 @@ fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
 }
 
 /// Paints where the clip at `index` would go if it was dropped in this lane and row with its middle at
-/// this distance from the left.
+/// this distance from the left, which gives it this `place`.
 fn paint_target(
     ui: &Ui,
     items: &[Item],
@@ -1020,21 +1155,33 @@ fn paint_target(
     index: usize,
     area: Rect,
     (at, x): ((usize, usize), f32),
+    place: &Arrangement,
 ) {
     let painter = ui.painter();
     let top = area.top() + TOP + places.top(at.0) + ABOVE + ROW * at.1 as f32;
+    let above = place.beside.as_ref();
+    let above = above.and_then(|id| items.iter().position(|item| item.run == *id));
+    let others = row_of(items, places, index, at);
+    let column = above.map(|above| places.columns[above]);
+    let free = column.filter(|column| others.iter().all(|own| places.columns[*own] != *column));
+    let slot = |left: f32, height: f32| {
+        let slot = Rect::from_min_size(pos2(area.left() + left, top), vec2(CLIP.x, height));
+        let edge = Stroke::new(3.0, theme::YELLOW);
+        let fill = theme::YELLOW.gamma_multiply(0.2);
+        painter.rect(slot, 12.0, fill, edge, StrokeKind::Inside);
+    };
     if at.1 == places.heights[at.0] {
         let bottom = area.top() + TOP + places.top(at.0 + 1);
-        let strip = Rect::from_x_y_ranges(area.x_range(), top - 4.0..=bottom - 6.0);
-        painter.rect_filled(strip, 0.0, theme::YELLOW.gamma_multiply(0.25));
-        let left = ui.clip_rect().left().max(area.left()) + 16.0;
-        painter.text(
-            pos2(left, strip.center().y),
-            Align2::LEFT_CENTER,
-            "Runs at the same time",
-            theme::strong_font(15.0),
-            theme::PAPER,
-        );
+        let strip = Rect::from_x_y_ranges(ui.clip_rect().x_range(), top - 4.0..=bottom - 6.0);
+        painter.rect_filled(strip, 0.0, theme::YELLOW.gamma_multiply(0.12));
+        let times = places.times.iter().rev();
+        let mut times = times.filter(|(_, time)| Some(*time) == place.start_at);
+        let first = times.next().map_or(places.now, |(first, _)| *first);
+        slot(places.left(column.unwrap_or(first)), BELOW - 10.0);
+        return;
+    }
+    if let Some(column) = free {
+        slot(places.left(column), CLIP.y);
         return;
     }
     let x = area.left() + gap(items, places, index, at, x);
@@ -1042,15 +1189,36 @@ fn paint_target(
     painter.rect_filled(bar, 3.0, theme::YELLOW);
 }
 
+/// Draws the button for a new time in the corner at `corner`, which looks like the flags of the others.
+/// Returns true if it was clicked.
+fn show_new_time(ui: &Ui, corner: egui::Pos2) -> bool {
+    let name = "Add a time";
+    let galley = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), theme::strong_font(14.0), theme::INK);
+    let area = Rect::from_min_size(corner + vec2(8.0, 6.0), vec2(HEADS - 14.0, TOP - 12.0));
+    let response = ui.interact(area, ui.scope_id().with("new time"), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let painter = ui.painter();
+    painter.rect_filled(area, 8.0, theme::LILAC);
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(area, 8.0, theme::INK.gamma_multiply(0.12));
+    }
+    let center = area.left_center() + vec2(16.0, 0.0);
+    let line = Stroke::new(1.8, theme::INK);
+    painter.circle_stroke(center, 7.0, line);
+    let hands = vec![center + vec2(0.0, -4.0), center, center + vec2(3.0, 2.0)];
+    painter.add(Shape::line(hands, line));
+    let text = pos2(center.x + 12.0, area.center().y - galley.size().y / 2.0);
+    painter.galley(text, galley, theme::INK);
+    let hint = "Adds a line for a time. Handoffs behind it wait until then.";
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.on_hover_text(hint).clicked()
+}
+
 /// Paints the lines for now and for every time that something waits for. Returns the time whose flag was
-/// clicked, if that is `possible`.
-fn paint_times(
-    ui: &Ui,
-    places: &Places,
-    area: Rect,
-    now: Timestamp,
-    possible: bool,
-) -> Option<Timestamp> {
+/// clicked.
+fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) -> Option<Timestamp> {
     let line = |column: usize, text: String, fill: Color32| {
         let painter = ui.painter();
         let x = area.left() + places.line(column);
@@ -1073,9 +1241,6 @@ fn paint_times(
     for (column, time) in &places.times {
         let text = moment(*time, now);
         let flag = line(*column, text.clone(), theme::LILAC);
-        if !possible {
-            continue;
-        }
         let response = ui.interact(flag, ui.scope_id().with(("time", time)), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
         if response.hovered() || response.has_focus() {
@@ -1185,6 +1350,10 @@ mod tests {
         ];
         let places = arranged(&items);
         assert_eq!(places.columns, [0, 1, 2, 3]);
+        let marks = BTreeSet::new();
+        let dropped = |items: &[Item], places: &Places, moved, at, x| {
+            super::dropped(items, places, &marks, moved, at, x)
+        };
 
         // Before everything, it can't wait for anything any more.
         let first = dropped(&items, &places, 2, (0, 0), 0.0);
@@ -1213,6 +1382,49 @@ mod tests {
         assert_eq!(below.rows, BTreeMap::from(rows));
     }
 
+    /// Checks that a clip stands below the one in whose column it is dropped, and only if the order of its
+    /// row doesn't already say when it starts.
+    #[test]
+    fn columns_decide_what_a_clip_stands_below() {
+        let mut free = item("free", 0, &[]);
+        free.row = Some(1);
+        let items = [
+            item("a", 0, &[]),
+            item("b", 0, &[]),
+            item("c", 0, &[]),
+            item("d", 0, &["c"]),
+            free,
+            item("e", 0, &[]),
+        ];
+        let places = arranged(&items);
+        assert_eq!(places.columns, [0, 1, 2, 3, 0, 4]);
+        let marks = BTreeSet::new();
+        let below = |moved, at, column| {
+            let x = places.left(column) + CLIP.x / 2.0;
+            super::dropped(&items, &places, &marks, moved, at, x).beside
+        };
+        assert_eq!(below(5, (1, 0), 2).as_deref(), Some("c"));
+        assert_eq!(below(5, (0, 2), 3).as_deref(), Some("d"));
+        // The first column and the one right behind another clip need nothing.
+        assert_eq!(below(5, (1, 0), 0), None);
+        assert_eq!(below(5, (0, 1), 1), None);
+        assert_eq!(below(5, (0, 1), 2).as_deref(), Some("c"));
+        // It can't wait for what waits for it, so the one before that decides.
+        assert_eq!(below(2, (1, 0), 3).as_deref(), Some("b"));
+
+        // What stands below another clip keeps its column, and nothing passes it in its row.
+        let mut under = item("under", 1, &[]);
+        under.beside = Some("c".to_owned());
+        let all = [&items[..], &[under, item("last", 1, &[])]].concat();
+        assert_eq!(arranged(&all).columns, [0, 1, 2, 3, 0, 4, 2, 3]);
+        // Even a circle has to end.
+        let mut one = item("one", 0, &[]);
+        one.beside = Some("two".to_owned());
+        let mut two = item("two", 1, &[]);
+        two.beside = Some("one".to_owned());
+        assert_eq!(arranged(&[one, two]).columns.len(), 2);
+    }
+
     /// Checks that there is room before and behind every time, also if nothing waits for it.
     #[test]
     fn times_have_room_around_them() {
@@ -1226,7 +1438,7 @@ mod tests {
         assert_eq!(places.times, [(1, time(21)), (2, time(22)), (3, time(23))]);
         let at = |column| {
             let x = places.left(column) + CLIP.x / 2.0;
-            dropped(&items, &places, 0, (0, 0), x).start_at
+            dropped(&items, &places, &marks, 0, (0, 0), x).start_at
         };
         assert_eq!(
             [at(0), at(1), at(2)],

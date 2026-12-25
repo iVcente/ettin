@@ -44,9 +44,10 @@ A night without you looks like this:
 - **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
 - **A violet page doesn't.** It shows the timeline of the project, with attempts, checks, what the agent did and a report for each handoff.
 - **"Add a handoff"** asks for a name, a description, who does it and with which model. Then you drag it to its place on the timeline. The description can be pasted or come from a file. A complete handoff in TOML works too.
-- **The timeline** has a lane for each agent, with finished handoffs left of "Now". Drag a handoff to change the order or the agent. Drag it to the row below and it runs at the same time, even with the same agent and in the same folder. ettin doesn't keep such handoffs apart, so plan them for different files. Checks in the same folder still run one after the other. It shows the order, not how long something takes.
+- **The timeline** has a lane for each agent, with finished handoffs left of "Now". Drag a handoff to change the order or the agent. Drag it to a row below and it runs at the same time, even with the same agent and in the same folder. There it starts together with the handoff above it, also between Claude and Codex. ettin doesn't keep such handoffs apart, so plan them for different files. Checks in the same folder still run one after the other. It shows the order, not how long something takes.
 - **"Add a time"** puts a line on the timeline. What you drag behind it waits until then.
 - **A click on a handoff** opens it below the timeline, with a tab for everything about it and one to change it as long as it hasn't started.
+- **The pause button** there puts it on hold in one of two ways: skip this one, so its row goes on without it, or stop the row here, so nothing behind it starts until you continue it. The timeline shows the first as an outline and the second with a wall behind it.
 - **The model and the effort** come from the first of these that says something: the handoff, your choice when you let it start, `config.toml`, and the settings of Claude Code or Codex.
 
 **Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (keep agents working)" and "Quit (stop all agents)". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
@@ -80,7 +81,8 @@ ettin list
 ettin show <run>               # tasks, and what each one is waiting for
 ettin report <run>             # the morning report
 ettin attempt <run>/<task>/<n>
-ettin pause <run>              # current attempts finish, nothing new starts
+ettin pause <run>              # current attempts finish, nothing new starts, its row goes on
+ettin pause <run> --row        # the same, and what is behind it in its row waits too
 ettin resume <run>
 ettin retry <run> <task>       # --answer "..." tells the agent what you decided
 ettin cancel <run>             # stop its agents and end it for good
