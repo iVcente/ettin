@@ -36,7 +36,7 @@ const STEPS: [Step; 8] = [
         Mood::Asleep,
         "On hold, in two ways",
         "Skip a handoff and its row goes on without it. Or stop the row there: nothing behind it starts \
-        until you continue it, and a white wall shows that. What stands below \
+        until you continue it, and a wall shows that. What stands below \
         that handoff waits too.",
     ),
     (
@@ -78,7 +78,7 @@ impl Dashboard {
     pub(super) fn show_guide(&mut self, ui: &mut Ui) {
         theme::title(ui, "How ettin works", 46.0);
         ui.add_space(8.0);
-        theme::on_card(ui, |ui| self.show_first_try(ui));
+        theme::on_card(ui, theme::Tone::Paper, |ui| self.show_first_try(ui));
         ui.add_space(20.0);
         let count = if ui.available_width() > WIDE { 2 } else { 1 };
         for row in STEPS.chunks(count) {

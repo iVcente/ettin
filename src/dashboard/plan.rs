@@ -68,7 +68,7 @@ pub(super) fn show_rules(ui: &mut Ui, task: &Task) {
 /// Draws the instructions of `task`.
 pub(super) fn show_brief(ui: &mut Ui, task: &Task) {
     let frame = Frame::new()
-        .fill(theme::WASH)
+        .fill(theme::Tone::of(ui).sunken())
         .corner_radius(10)
         .inner_margin(Margin::symmetric(18, 14));
     frame.show(ui, |ui| {

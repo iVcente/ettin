@@ -1,12 +1,14 @@
 //! The yellow page: what a project needs from a person, one thing at a time.
 
 use super::mentions::quoted;
+use super::project::tone_of;
 use super::{Dashboard, Mood, Page, View, clock_time, name_of, plan, theme};
 use crate::engine::{self, Wait};
 use crate::ipc::Request;
 use crate::model::{FailureKind, Phase, Run, Task, TaskStatus};
 use egui::{TextEdit, Ui};
 use jiff::Timestamp;
+use theme::Tone;
 
 /// Something that doesn't go on well without a person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,7 +512,9 @@ impl Dashboard {
         });
         ui.add_space(8.0);
         for run in &runs {
-            theme::on_card(ui, |ui| {
+            let first = run.tasks.first();
+            let tone = first.map_or(Tone::Paper, |task| tone_of(&task.spec.provider));
+            theme::on_card(ui, tone, |ui| {
                 self.show_candidate(ui, run, runs.len() > 1, online)
             });
         }

@@ -985,10 +985,10 @@ impl eframe::App for Dashboard {
     }
 }
 
-/// Draws a white bar at the top. Returns true if its `action` was clicked.
+/// Draws a bright bar at the top. Returns true if its `action` was clicked.
 fn show_bar(ui: &mut Ui, text: &str, action: Option<&str>) -> bool {
     let frame = egui::Frame::new()
-        .fill(theme::PAPER)
+        .fill(theme::CARD)
         .inner_margin(egui::Margin::symmetric(44, 12));
     let bar = Panel::top("connection")
         .show_separator_line(false)
@@ -1047,7 +1047,7 @@ fn side_button(ui: &mut Ui, name: &str, chosen: bool) -> bool {
 /// Returns the fill and the text color of an entry in the side bar.
 fn side_colors(chosen: bool) -> (egui::Color32, egui::Color32) {
     if chosen {
-        (theme::PAPER, theme::INK)
+        (theme::CARD, theme::INK)
     } else {
         (theme::INK, theme::PAPER)
     }

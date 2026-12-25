@@ -199,7 +199,7 @@ impl Dashboard {
             show_text(&mut columns[0], form, whole.is_some());
             let side = columns.last_mut().expect("there is at least one column");
             match &whole {
-                Some(whole) => theme::on_card(side, |ui| {
+                Some(whole) => theme::on_card(side, Tone::Paper, |ui| {
                     theme::title(ui, "This is a complete handoff", 22.0);
                     theme::note(
                         ui,
@@ -297,11 +297,11 @@ impl Dashboard {
 
     /// Draws the button that picks `provider`. Returns true if it was clicked.
     fn show_agent_choice(&self, ui: &mut Ui, provider: &str, chosen: bool) -> bool {
+        let own = color_of(provider).light;
         let (fill, edge, color, mood) = if chosen {
-            let own = color_of(provider);
             (own, own, theme::INK, Mood::Awake)
         } else {
-            (theme::VIOLET, theme::LINE, theme::PAPER, Mood::Asleep)
+            (theme::VIOLET, own, theme::PAPER, Mood::Asleep)
         };
         let frame = Frame::new()
             .fill(fill)

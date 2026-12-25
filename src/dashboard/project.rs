@@ -117,12 +117,21 @@ impl Dashboard {
     }
 }
 
-/// Returns the color of everything that belongs to `provider`.
-pub(super) fn color_of(provider: &str) -> egui::Color32 {
+/// Returns the shades of everything that belongs to `provider`.
+pub(super) fn color_of(provider: &str) -> theme::Shades {
     if art::is_claude(provider) {
         theme::ORANGE
     } else {
-        theme::SKY
+        theme::BLUE
+    }
+}
+
+/// Returns the tone of cards about the work of `provider`.
+pub(super) fn tone_of(provider: &str) -> Tone {
+    if art::is_claude(provider) {
+        Tone::Claude
+    } else {
+        Tone::Codex
     }
 }
 

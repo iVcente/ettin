@@ -980,7 +980,7 @@ impl Dashboard {
                 node.set_description(item.text.clone());
             });
             let look = Look {
-                color: color_of(&lanes[item.lane]),
+                shades: color_of(&lanes[item.lane]),
                 own,
                 chosen: chosen || response.has_focus(),
                 hovered: sense != Sense::hover() && response.hovered(),
@@ -1097,8 +1097,8 @@ pub(super) fn kept(run: &Run) -> Arrangement {
 /// How a clip looks.
 #[derive(Debug, Clone, Copy)]
 struct Look {
-    /// The color of its agent.
-    color: Color32,
+    /// The shades of its agent.
+    shades: theme::Shades,
     /// Whether everything is about this one now.
     own: bool,
     /// Whether it stands out.
@@ -1111,14 +1111,19 @@ struct Look {
 fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
     let painter = ui.painter();
     let round = CornerRadius::same(12);
+    let theme::Shades {
+        light,
+        bright,
+        dark,
+    } = look.shades;
     let (fill, edge, color) = match (look.own, item.stage) {
         (true, _) => (theme::DEEP, theme::YELLOW, theme::PAPER),
-        (_, Stage::Over) => (theme::VIOLET, theme::VIOLET, theme::PAPER),
-        (_, Stage::Started | Stage::Active) => (look.color, look.color, theme::INK),
+        (_, Stage::Over) => (dark, dark, theme::PAPER),
+        (_, Stage::Started | Stage::Active) => (bright, bright, theme::INK),
         // The row passes it, so it is only an outline.
-        _ if item.hold == Some(Hold::Skipped) => (theme::DEEP, look.color, theme::PAPER),
-        _ if item.asks => (theme::PAPER, theme::YELLOW, theme::INK),
-        _ => (theme::PAPER, look.color, theme::INK),
+        _ if item.hold == Some(Hold::Skipped) => (theme::DEEP, light, theme::PAPER),
+        _ if item.asks => (light, theme::YELLOW, theme::INK),
+        _ => (light, light, theme::INK),
     };
     painter.rect(
         rect,
@@ -1131,7 +1136,7 @@ fn paint_clip(ui: &Ui, item: &Item, rect: Rect, look: &Look) {
         // A wall that nothing behind it gets past.
         let x = rect.right() + GAP / 2.0;
         let wall = Rect::from_center_size(pos2(x, rect.center().y), vec2(6.0, CLIP.y + 8.0));
-        painter.rect_filled(wall, 3.0, theme::PAPER);
+        painter.rect_filled(wall, 3.0, theme::CARD);
     }
     if look.chosen {
         let ring = Stroke::new(4.0, theme::YELLOW);
@@ -1246,7 +1251,7 @@ fn paint_times(ui: &Ui, places: &Places, area: Rect, now: Timestamp) -> Option<T
         painter.galley(flag.min + vec2(11.0, 3.0), galley, theme::INK);
         flag
     };
-    line(places.now, "Now".to_owned(), theme::PAPER);
+    line(places.now, "Now".to_owned(), theme::CARD);
     let mut clicked = None;
     for (column, time) in &places.times {
         let text = moment(*time, now);
@@ -1285,7 +1290,7 @@ fn paint_arrows(ui: &Ui, items: &[Item], places: &Places, rects: &[Rect]) {
                 (from.top(), rect.bottom() + 3.0, rect.bottom() + room)
             };
             let back = if down { -8.0 } else { 8.0 };
-            let stroke = Stroke::new(3.0, theme::PAPER);
+            let stroke = Stroke::new(3.0, theme::CARD);
             let tip = pos2(x, end);
             let side = from.right() - 22.0;
             let line = vec![pos2(side, start), pos2(side, turn), pos2(x, turn), tip];

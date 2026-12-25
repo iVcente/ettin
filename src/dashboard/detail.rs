@@ -1,7 +1,7 @@
 //! The panel about one run: its steps, every attempt and what proves the work, or a way to change it.
 
 use super::mentions::quoted;
-use super::project::color_of;
+use super::project::{color_of, tone_of};
 use super::{
     Dashboard, Mood, Tab, current_task, duration, markdown, moment, name_of, plan, sentence, theme,
 };
@@ -13,7 +13,7 @@ use crate::report;
 use egui::{Color32, Label, RichText, Sense, Ui, vec2};
 use jiff::Timestamp;
 use std::collections::BTreeSet;
-use theme::Icon;
+use theme::{Icon, Tone};
 
 /// How many steps of an agent are shown at first.
 const RECENT: usize = 8;
@@ -84,7 +84,7 @@ impl Dashboard {
             };
         }
         // It is always one line, so that the cards are at the same place for every handoff.
-        let color = theme::Tone::of(ui).weak();
+        let color = Tone::of(ui).weak();
         ui.add(Label::new(RichText::new(about).color(color)).truncate());
         ui.add_space(12.0);
         for task in &run.tasks {
@@ -188,8 +188,9 @@ impl Dashboard {
     /// Draws one `task` of `run`, with everything about it if it is selected.
     fn show_step(&mut self, ui: &mut Ui, run: &Run, task: &Task, now: Timestamp) {
         let open = self.task.as_ref() == Some(&task.spec.id);
+        let tone = tone_of(&task.spec.provider);
         if !open || ui.available_width() < WIDE {
-            theme::on_card(ui, |ui| {
+            theme::on_card(ui, tone, |ui| {
                 self.show_work(ui, run, task, now);
                 if open {
                     title(ui, "Instructions");
@@ -199,7 +200,8 @@ impl Dashboard {
             return;
         }
         theme::columns(ui, 2, |ui, column| {
-            theme::on_card(ui, |ui| {
+            let tone = if column == 0 { tone } else { Tone::Paper };
+            theme::on_card(ui, tone, |ui| {
                 if column == 0 {
                     self.show_work(ui, run, task, now);
                 } else {
@@ -215,7 +217,7 @@ impl Dashboard {
     fn show_work(&mut self, ui: &mut Ui, run: &Run, task: &Task, now: Timestamp) {
         let id = &task.spec.id;
         let agent = name_of(&task.spec.provider);
-        let own = color_of(&task.spec.provider);
+        let own = color_of(&task.spec.provider).bright;
         let named = Some(task).filter(|task| task.status == TaskStatus::Pending);
         let named = named.and_then(|task| self.waits_for(run, task, now));
         let (mood, state, fill, color) = match task.status {
@@ -224,7 +226,7 @@ impl Dashboard {
                     Some(_) => "Waiting".to_owned(),
                     None => self.why(run, task, now),
                 };
-                (Mood::Asleep, why, theme::WASH, theme::INK)
+                (Mood::Asleep, why, Tone::of(ui).sunken(), theme::INK)
             }
             TaskStatus::Active => (Mood::Busy, "Working".to_owned(), own, theme::INK),
             TaskStatus::Done => (Mood::Awake, "Done".to_owned(), theme::VIOLET, theme::PAPER),
@@ -410,6 +412,7 @@ impl Dashboard {
             };
             switched = theme::link(ui, text).clicked();
         }
+        let weak = Tone::of(ui).weak();
         for step in &steps[hidden..] {
             match step {
                 Step::Said(text) => markdown::show(ui, text),
@@ -419,9 +422,9 @@ impl Dashboard {
                         ui.add_space(4.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let dot = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover()).0;
-                        ui.painter().circle_filled(dot.center(), 3.0, theme::GRAY);
+                        ui.painter().circle_filled(dot.center(), 3.0, weak);
                         ui.label(theme::strong(action, 15.0));
-                        let text = RichText::new(line).monospace().color(theme::GRAY);
+                        let text = RichText::new(line).monospace().color(weak);
                         ui.add(Label::new(text).truncate());
                     });
                 }
@@ -449,7 +452,7 @@ fn show_holds(button: &egui::Response) -> Option<bool> {
             .stroke(egui::Stroke::new(2.0, theme::INK)),
     );
     let shown = menu.show(|ui| {
-        theme::Tone::Paper.apply(ui);
+        Tone::Paper.apply(ui);
         ui.set_width(380.0);
         let mut chosen = None;
         for (row, name, text) in [

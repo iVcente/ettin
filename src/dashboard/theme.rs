@@ -18,8 +18,10 @@ const FONT: &[u8] = include_bytes!("../../assets/font/InstrumentSans.ttf");
 
 /// Text on bright surfaces, and the bar with the projects.
 pub const INK: Color32 = Color32::from_rgb(0x15, 0x14, 0x0F);
-/// Text on dark surfaces, and the fill of cards and fields.
+/// Text on dark surfaces.
 pub const PAPER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+/// The fill of cards and fields.
+pub const CARD: Color32 = Color32::from_rgb(0xE6, 0xDB, 0xFF);
 /// The background when something needs a person, and the main action everywhere else.
 pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x1F);
 /// The background when nothing needs a person.
@@ -33,18 +35,37 @@ pub const LILAC: Color32 = Color32::from_rgb(0xDD, 0xCF, 0xFA);
 /// The background of pages about ettin itself.
 pub const PINK: Color32 = Color32::from_rgb(0xFF, 0xB8, 0xCE);
 /// Everything that belongs to Claude.
-pub const ORANGE: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x94);
+pub const ORANGE: Shades = Shades {
+    light: Color32::from_rgb(0xFF, 0xC8, 0x94),
+    bright: Color32::from_rgb(0xFF, 0x96, 0x3A),
+    dark: Color32::from_rgb(0x9C, 0x4F, 0x1C),
+};
 /// Everything that belongs to Codex.
-pub const SKY: Color32 = Color32::from_rgb(0xA9, 0xCD, 0xFF);
+pub const BLUE: Shades = Shades {
+    light: Color32::from_rgb(0xA9, 0xCD, 0xFF),
+    bright: Color32::from_rgb(0x55, 0xA0, 0xFF),
+    dark: Color32::from_rgb(0x2C, 0x5C, 0xA8),
+};
 /// Secondary text on [`INK`].
 pub const FAINT: Color32 = Color32::from_rgb(0xC9, 0xC6, 0xBA);
-/// Secondary text on [`PAPER`].
-pub const GRAY: Color32 = Color32::from_rgb(0x55, 0x52, 0x4A);
-/// Failures on [`PAPER`].
+/// Secondary text on [`CARD`].
+pub const GRAY: Color32 = Color32::from_rgb(0x54, 0x47, 0x7A);
+/// Failures on [`CARD`].
 pub const RED: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
 
-/// Sunken surfaces on [`PAPER`], and fields and lists below the pointer.
-pub const WASH: Color32 = Color32::from_rgb(0xF0, 0xED, 0xF6);
+/// Sunken surfaces on [`CARD`], and fields and lists below the pointer.
+pub const WASH: Color32 = Color32::from_rgb(0xD6, 0xC7, 0xFA);
+
+/// The shades of the color of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shades {
+    /// The usual one, for cards and for work that waits.
+    pub light: Color32,
+    /// The one that stands out, for work that goes on now.
+    pub bright: Color32,
+    /// The one that steps back, for finished work. Its text is [`PAPER`], and [`INK`] on the others.
+    pub dark: Color32,
+}
 
 /// The name of the font for titles and buttons.
 const STRONG: &str = "strong";
@@ -60,6 +81,10 @@ pub enum Tone {
     Quiet,
     /// A card or a dialog on top of any other.
     Paper,
+    /// A card about the work of Claude.
+    Claude,
+    /// A card about the work of Codex.
+    Codex,
 }
 
 impl Tone {
@@ -68,7 +93,9 @@ impl Tone {
         match ui.visuals().panel_fill {
             YELLOW => Self::Loud,
             PINK => Self::Quiet,
-            PAPER => Self::Paper,
+            CARD => Self::Paper,
+            fill if fill == ORANGE.light => Self::Claude,
+            fill if fill == BLUE.light => Self::Codex,
             _ => Self::Calm,
         }
     }
@@ -79,7 +106,9 @@ impl Tone {
             Self::Loud => YELLOW,
             Self::Calm => VIOLET,
             Self::Quiet => PINK,
-            Self::Paper => PAPER,
+            Self::Paper => CARD,
+            Self::Claude => ORANGE.light,
+            Self::Codex => BLUE.light,
         }
     }
 
@@ -87,7 +116,7 @@ impl Tone {
     pub fn text(self) -> Color32 {
         match self {
             Self::Calm => PAPER,
-            Self::Loud | Self::Quiet | Self::Paper => INK,
+            Self::Loud | Self::Quiet | Self::Paper | Self::Claude | Self::Codex => INK,
         }
     }
 
@@ -98,6 +127,8 @@ impl Tone {
             Self::Loud => Color32::from_rgb(0x46, 0x3C, 0x10),
             Self::Quiet => Color32::from_rgb(0x5A, 0x33, 0x41),
             Self::Paper => GRAY,
+            Self::Claude => Color32::from_rgb(0x5E, 0x37, 0x16),
+            Self::Codex => Color32::from_rgb(0x24, 0x41, 0x6B),
         }
     }
 
@@ -107,15 +138,26 @@ impl Tone {
             Self::Calm => LINE,
             Self::Loud => Color32::from_rgb(0xB0, 0x8E, 0x0A),
             Self::Quiet => Color32::from_rgb(0xD9, 0x8A, 0xA5),
-            Self::Paper => Color32::from_rgb(0xD5, 0xD2, 0xC8),
+            Self::Paper => Color32::from_rgb(0xC3, 0xB1, 0xEE),
+            Self::Claude => Color32::from_rgb(0xDE, 0x9C, 0x60),
+            Self::Codex => Color32::from_rgb(0x78, 0xA5, 0xE2),
+        }
+    }
+
+    /// Returns the fill of sunken surfaces on a card.
+    pub fn sunken(self) -> Color32 {
+        match self {
+            Self::Claude => Color32::from_rgb(0xF8, 0xB5, 0x79),
+            Self::Codex => Color32::from_rgb(0x90, 0xBB, 0xF6),
+            _ => WASH,
         }
     }
 
     /// Returns the look of the main action, at rest and below the pointer.
     fn action(self) -> [Look; 2] {
         match self {
-            Self::Calm => [Look::filled(YELLOW, INK), Look::filled(PAPER, INK)],
-            Self::Loud | Self::Quiet | Self::Paper => {
+            Self::Calm => [Look::filled(YELLOW, INK), Look::filled(CARD, INK)],
+            _ => {
                 let lighter = Color32::from_rgb(0x4A, 0x46, 0x38);
                 [Look::filled(INK, PAPER), Look::filled(lighter, PAPER)]
             }
@@ -131,9 +173,9 @@ impl Tone {
     fn color(self, visuals: &mut Visuals) {
         visuals.panel_fill = self.fill();
         visuals.override_text_color = Some(self.text());
-        // Hints stand in white fields on every page.
+        // Hints stand in fields of the same color on every page.
         visuals.weak_text_color = Some(GRAY);
-        visuals.extreme_bg_color = PAPER;
+        visuals.extreme_bg_color = CARD;
         visuals.window_fill = DEEP;
         visuals.window_stroke = Stroke::new(1.0, LINE);
         visuals.selection.bg_fill = Color32::from_rgb(0x8A, 0x63, 0xD6);
@@ -143,16 +185,16 @@ impl Tone {
         widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text());
         visuals.interact_cursor = Some(CursorIcon::PointingHand);
         for (state, fill) in [
-            (&mut widgets.inactive, PAPER),
+            (&mut widgets.inactive, CARD),
             (&mut widgets.hovered, WASH),
             (&mut widgets.active, WASH),
-            (&mut widgets.open, PAPER),
+            (&mut widgets.open, CARD),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;
             state.fg_stroke = Stroke::new(2.0, INK);
-            // Fields on paper would have no edge without it.
-            let color = if self == Self::Calm { PAPER } else { INK };
+            // Fields on cards would have no edge without it.
+            let color = if self == Self::Calm { CARD } else { INK };
             // Buttons count the outline into their size, so it is as wide in every state.
             state.bg_stroke = Stroke::new(1.0, color);
             state.corner_radius = CornerRadius::same(8);
@@ -207,10 +249,10 @@ pub fn dialog() -> Frame {
     card().inner_margin(Margin::same(28))
 }
 
-/// Returns the frame of a white card.
+/// Returns the frame of a card.
 pub fn card() -> Frame {
     Frame::new()
-        .fill(PAPER)
+        .fill(CARD)
         .inner_margin(Margin::symmetric(22, 18))
         .corner_radius(CornerRadius::same(14))
 }
@@ -227,10 +269,10 @@ pub fn columns(ui: &mut Ui, count: usize, mut contents: impl FnMut(&mut Ui, usiz
     });
 }
 
-/// Draws `contents` on a white card that is as wide as there is room.
-pub fn on_card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let card = card().show(ui, |ui| {
-        Tone::Paper.apply(ui);
+/// Draws `contents` on a card in `tone` that is as wide as there is room.
+pub fn on_card<R>(ui: &mut Ui, tone: Tone, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let card = card().fill(tone.fill()).show(ui, |ui| {
+        tone.apply(ui);
         ui.set_width(ui.available_width());
         contents(ui)
     });
@@ -347,7 +389,7 @@ pub fn tabs<T: Copy + PartialEq, const N: usize>(ui: &mut Ui, tabs: [(&str, T); 
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (name, tab) in tabs {
-            let on = Look::filled(PAPER, INK);
+            let on = Look::filled(CARD, INK);
             let off = Look::filled(DEEP, PAPER);
             let below = Look::filled(VIOLET, PAPER);
             let looks = if tab == open { [on, on] } else { [off, below] };
@@ -524,7 +566,7 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, title: RichText) -> Response {
 
 /// Draws an entry of a menu, and returns true if it was clicked.
 pub fn entry(ui: &mut Ui, text: &str) -> bool {
-    let looks = [Look::filled(PAPER, INK), Look::filled(WASH, INK)];
+    let looks = [Look::filled(CARD, INK), Look::filled(WASH, INK)];
     button(ui, text, 16.0, vec2(190.0, 38.0), looks).clicked()
 }
 

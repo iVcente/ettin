@@ -1,5 +1,6 @@
 //! The first start and the dialog that adds a project.
 
+use super::project::tone_of;
 use super::{Command, Dashboard, theme};
 use crate::adapter::Model;
 use crate::model::ModelChoice;
@@ -95,7 +96,7 @@ impl Dashboard {
         ui.add_space(8.0);
         if let Some(rows) = &mut self.setup.rows {
             for row in rows.iter_mut() {
-                theme::on_card(ui, |ui| show_agent(ui, row));
+                theme::on_card(ui, tone_of(row.agent.provider), |ui| show_agent(ui, row));
             }
             ui.add_space(8.0);
             let ready = rows.iter().any(|row| row.wanted);
