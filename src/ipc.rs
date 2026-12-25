@@ -115,6 +115,13 @@ pub enum Request {
         /// The task.
         task: String,
     },
+    /// Decide whether a run works next to others. Refused like an approval.
+    SetParallel {
+        /// The run.
+        run: String,
+        /// Whether it does.
+        parallel: bool,
+    },
     /// Change what a run waits for. Refused like an approval.
     Arrange {
         /// The run.
@@ -179,6 +186,7 @@ impl Request {
             Self::Approve { .. }
                 | Self::Accept { .. }
                 | Self::Arrange { .. }
+                | Self::SetParallel { .. }
                 | Self::Revise { .. }
                 | Self::HandOver { .. }
                 | Self::SetAutomatic { .. }

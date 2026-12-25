@@ -51,6 +51,9 @@ pub struct Handoff {
     /// The time before which nothing starts, such as `2026-12-24T23:00`. Without an offset it is
     /// the local time of this computer.
     pub start_at: Option<String>,
+    /// Whether the run starts without waiting for others that use the same provider or folders.
+    #[serde(default)]
+    pub parallel: bool,
     /// Workspaces whose state right before the run is saved for reviewers.
     #[serde(default)]
     pub snapshot: Vec<String>,
@@ -294,6 +297,7 @@ pub fn resolve(
         automatic: false,
         after: handoff.after,
         start_at,
+        parallel: handoff.parallel,
         queued_at: None,
         window_from: None,
         snapshot,
@@ -547,6 +551,9 @@ fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> Strin
         bytes.extend(order.expect("lists of names can be represented"));
     }
     bytes.extend(handoff.start_at.iter().flat_map(|time| time.bytes()));
+    if handoff.parallel {
+        bytes.extend(b"parallel");
+    }
     crate::files::hex(&Sha256::digest(bytes))
 }
 

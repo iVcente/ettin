@@ -253,6 +253,11 @@ impl Home {
         self.0.join("scheduler.lock")
     }
 
+    /// Returns the file that a check locks while no other one may use the thing called `name`.
+    pub fn check_lock(&self, name: &str) -> PathBuf {
+        self.0.join("locks").join(format!("{name}.lock"))
+    }
+
     /// Returns the log file of the scheduler.
     pub fn log(&self) -> PathBuf {
         self.0.join("scheduler.log")

@@ -178,8 +178,10 @@ impl Dashboard {
                         self.show_working(ui, run, now);
                     }
                 });
+                // As much room as there is between the columns.
+                ui.add_space(4.0);
             }
-            ui.add_space(20.0);
+            ui.add_space(16.0);
         }
         if !next.is_empty() {
             ui.label(theme::strong("Next", 22.0));

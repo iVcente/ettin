@@ -202,6 +202,8 @@ pub struct Wish {
     pub after: Vec<String>,
     /// The time before which it doesn't start.
     pub start_at: Option<Timestamp>,
+    /// Whether it runs next to others.
+    pub parallel: bool,
     /// The task whose work it checks, as `run/task`.
     pub checks: Option<String>,
     /// The model, as far as the person chose one.
@@ -246,6 +248,7 @@ impl Wish {
             documents: Vec::new(),
             after: self.after.clone(),
             start_at: self.start_at.map(|time| time.to_string()),
+            parallel: self.parallel,
             snapshot: Vec::new(),
             tasks: vec![task],
         }
@@ -298,6 +301,7 @@ pub fn practice(providers: &[String], id: impl Fn(&str) -> String) -> Vec<(Strin
         provider: provider.clone(),
         after: Vec::new(),
         start_at: None,
+        parallel: false,
         checks: None,
         choice: ModelChoice::default(),
     };

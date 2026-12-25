@@ -23,10 +23,11 @@ const STEPS: [(&str, Mood, &str, &str); 6] = [
     (
         "claude",
         Mood::Busy,
-        "Both can work at the same time",
-        "Claude and Codex each do one handoff at a time. They work side by side if they use different \
-        folders, for example in two projects. In the same folder one waits for the other, unless both \
-        only read.",
+        "In turn, or all at the same time",
+        "Usually an agent does one handoff after the other, and two agents don't edit the same folder at \
+        once. Tick \"Run at the same time as others\" in a handoff and it starts without waiting. Then \
+        several Claudes can work side by side, also in the same folder. ettin doesn't keep them apart, so \
+        give each one its own files to change.",
     ),
     (
         "codex",

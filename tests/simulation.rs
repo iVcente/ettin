@@ -16,6 +16,7 @@ use ettin::model::{Machine, ModelChoice, Phase, TaskStatus};
 use ettin::process;
 use ettin::scheduler::{Scheduler, SchedulerError};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -1659,4 +1660,152 @@ fn stopped_agents_go_on_later() {
     fixture.finish(&mut scheduler);
     assert_eq!(progress(&scheduler, "night", "a"), (TaskStatus::Done, 2));
     assert_eq!(find(&scheduler, "night", "a").repairs, 0);
+}
+
+/// Checks that parallel runs share the agent and the folder with others, while the rest takes turns.
+#[test]
+fn parallel_runs_do_not_wait() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let fields = "write = ['code']\nmachine = 'heavy'";
+    let work = task("a", "claude", fields, "");
+    fixture.start(&mut scheduler, "first", &work);
+    fixture.start(&mut scheduler, "queued", &work);
+    let next_to = format!("parallel = true\n{work}");
+    fixture.start(&mut scheduler, "next-to", &next_to);
+    let started = scheduler.reserve().unwrap();
+    assert_eq!(started, ["first/a/1", "next-to/a/1"]);
+    let parallel = Request::SetParallel {
+        run: "queued".to_owned(),
+        parallel: true,
+    };
+    let reply = request(&mut scheduler, parallel);
+    assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+    assert_eq!(scheduler.reserve().unwrap(), ["queued/a/1"]);
+    // What needs the machine for itself gets it anyway.
+    let quiet = task("a", "codex", "read = ['docs']\nmachine = 'quiet'", "");
+    let quiet = format!("parallel = true\n{quiet}");
+    fixture.start(&mut scheduler, "measure", &quiet);
+    assert!(scheduler.reserve().unwrap().is_empty());
+    for id in ["first/a/1", "next-to/a/1", "queued/a/1"] {
+        scheduler.launch(id).unwrap();
+    }
+    fixture.finish(&mut scheduler);
+    fixture.finish(&mut scheduler);
+    assert!(scheduler.state().runs.values().all(|run| run.is_done()));
+}
+
+/// Checks that the edits of a parallel run don't spoil the evidence of another one or its review.
+#[test]
+fn parallel_edits_are_nobody_elses_fault() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let look = fixture.path("alpha", "look");
+    let script = format!(
+        "[[attempt]]\ncheck = ['build']\nwait_for = '{}'",
+        gate.display()
+    );
+    let fields = "write = ['code']\nchecks = ['build']";
+    fixture.start(
+        &mut scheduler,
+        "work",
+        &task("a", "claude", fields, &script),
+    );
+    let script = format!("[[attempt]]\nwait_for = '{}'", look.display());
+    let fields = "read = ['code']\nreviews = 'work/a'";
+    let review = task("a", "codex", fields, &script);
+    fixture.start(
+        &mut scheduler,
+        "review",
+        &format!("after = ['work']\n{review}"),
+    );
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        let folder = fixture.attempt("work/a/1");
+        ettin::evidence::records(&folder).is_ok_and(|records| records.len() == 1)
+    });
+    let meddle = |scheduler: &mut Scheduler, run: &str| {
+        let script = format!("[[attempt]]\nedit = ['{run}.txt']");
+        let work = task("a", "claude", "write = ['code']", &script);
+        fixture.start(scheduler, run, &format!("parallel = true\n{work}"));
+    };
+    let has_ended = |scheduler: &mut Scheduler, run: &str| {
+        wait_for(|| {
+            scheduler.tick().unwrap();
+            scheduler.state().runs[run].is_done()
+        });
+    };
+    // Runs only count as working next to each other if some time passes.
+    fixture.clock.advance_to(time("2026-12-24T01:01:00Z"));
+    meddle(&mut scheduler, "second");
+    has_ended(&mut scheduler, "second");
+    fixture.clock.advance_to(time("2026-12-24T01:02:00Z"));
+    fs::write(gate, "").unwrap();
+    has_ended(&mut scheduler, "work");
+    assert_eq!(progress(&scheduler, "work", "a"), (TaskStatus::Done, 1));
+    scheduler.tick().unwrap();
+    let prompt = host::prompt_file(&fixture.attempt("review/a/1"));
+    let prompt = fs::read_to_string(prompt).unwrap();
+    assert!(prompt.contains("# Other agents"), "{prompt}");
+    assert!(prompt.contains("Judge only the work that you review"));
+    fixture.clock.advance_to(time("2026-12-24T01:03:00Z"));
+    meddle(&mut scheduler, "third");
+    has_ended(&mut scheduler, "third");
+    fs::write(look, "").unwrap();
+    fixture.settle(&mut scheduler);
+    assert_eq!(progress(&scheduler, "review", "a"), (TaskStatus::Done, 1));
+}
+
+/// Checks that a check waits while another one uses the same folder.
+#[test]
+fn checks_in_one_folder_take_turns() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let script = |file: &Path| {
+        let file = file.display();
+        format!("[[attempt]]\nwait_for = '{file}'\n[[attempt]]\ncheck = ['build']")
+    };
+    let fields = "write = ['code']\nchecks = ['build']";
+    let gate = fixture.path("alpha", "gate");
+    // The first attempt runs no check, so it only shows which file has to be locked.
+    let work = task("a", "claude", fields, &script(&gate));
+    fixture.start(&mut scheduler, "work", &work);
+    scheduler.tick().unwrap();
+    let launch = host::launch_file(&fixture.attempt("work/a/1"));
+    let launch: host::Launch = ettin::files::read_json(&launch).unwrap().unwrap();
+    let [lock] = launch.check_locks["build"].as_slice() else {
+        panic!("only the folder has to be locked");
+    };
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let lock = fs::File::create(lock).unwrap();
+    lock.lock().unwrap();
+    fs::write(gate, "").unwrap();
+    wait_for(|| {
+        scheduler.tick().unwrap();
+        fixture.attempt("work/a/2").join("requests").exists()
+    });
+    thread::sleep(Duration::from_millis(500));
+    scheduler.tick().unwrap();
+    assert_eq!(progress(&scheduler, "work", "a"), (TaskStatus::Active, 2));
+    drop(lock);
+    fixture.settle(&mut scheduler);
+    assert_eq!(progress(&scheduler, "work", "a"), (TaskStatus::Done, 2));
+}
+
+/// Checks that sessions that reach the same usage limit together count as one time.
+#[test]
+fn one_limit_counts_once() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let limited = task("a", "claude", "", "[[attempt]]\nlimit = true\n[[attempt]]");
+    let limited = format!("parallel = true\n{limited}");
+    for run in ["one", "two", "three"] {
+        fixture.start(&mut scheduler, run, &limited);
+    }
+    fixture.settle(&mut scheduler);
+    assert_eq!(scheduler.state().attempts.len(), 3);
+    assert_eq!(scheduler.state().providers["claude"].quota_strikes, 1);
+    fixture.finish(&mut scheduler);
+    assert!(scheduler.state().runs.values().all(|run| run.is_done()));
 }

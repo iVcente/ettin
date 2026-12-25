@@ -9,6 +9,7 @@ use crate::model::{
 use crate::snapshot;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::{self, Write};
 
 /// A run as clients see it.
@@ -299,6 +300,9 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
     if let Some(at) = run.start_at {
         line(format!("Starts at {} or later.\n", local(at)));
     }
+    if run.parallel {
+        line("Runs at the same time as others.\n".to_owned());
+    }
     if run.automatic {
         line("Approved automatically, because the project is set up that way.\n".to_owned());
     }
@@ -398,6 +402,44 @@ pub fn render(state: &State, run: &Run, now: Timestamp) -> String {
     text
 }
 
+/// Tells an agent which other runs change the same folders as `task`, or as the work it reviews.
+fn describe_neighbors(state: &State, run: &Run, task: &Task) -> String {
+    let own = format!("{}/{}", run.id, task.spec.id);
+    let reviewed = task.spec.reviews.as_ref().map(|name| {
+        if name.contains('/') {
+            name.clone()
+        } else {
+            format!("{}/{name}", run.id)
+        }
+    });
+    let concerned = |attempt: &&Attempt| {
+        let name = format!("{}/{}", attempt.run, attempt.task);
+        // Earlier attempts of the reviewed work left their files behind too.
+        (name == own && attempt.is_open()) || Some(name) == reviewed
+    };
+    let attempts = state.attempts.values().filter(concerned);
+    let runs = attempts.flat_map(|attempt| engine::neighbors(state, attempt).into_keys());
+    let runs: BTreeSet<String> = runs.filter(|other| *other != run.id).collect();
+    if runs.is_empty() {
+        return String::new();
+    }
+    let title = |id: &String| state.runs.get(id).map(|run| format!("- {}", run.title));
+    let titles: Vec<String> = runs.iter().filter_map(title).collect();
+    let mut text = format!(
+        "The user lets these handoffs change the same folders at the same time:\n\n{}\n\nChanges that \
+        don't belong to your task are theirs, even if they look unfinished. Don't undo or fix them. Read \
+        a file again right before you edit it, and keep edits small.",
+        titles.join("\n")
+    );
+    if reviewed.is_some() {
+        text.push_str(
+            " Judge only the work that you review. A problem in the work of another handoff is `minor`, \
+            and the description says whose it is.",
+        );
+    }
+    text
+}
+
 /// Returns the instructions for a fresh agent that works on `task`.
 ///
 /// It only contains the brief, what the task depends on and what the previous attempt left behind.
@@ -448,6 +490,7 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
         );
         section("Review", rule);
     }
+    section("Other agents", describe_neighbors(state, run, task));
     if !spec.checks.is_empty() {
         let names = spec.checks.keys().map(|name| format!("`{name}`")).collect();
         let rule = "Run each of these with the tool `run_check` of the server `ettin`. Each has to pass \
@@ -501,7 +544,8 @@ pub fn prompt(state: &State, run: &Run, task: &Task) -> String {
     parts.push(
         "# Rules\n\nNobody can answer questions while you work. Stay within the workspaces above. If you \
         need a decision or a permission, stop and report it. Finished work stays `done` when you had no \
-        tool to try it out, just say so in the summary. End with the structured result, and only claim \
+        tool to try it out, just say so in the summary. If files change that you didn't touch, another \
+        agent or the user did that, so leave those changes alone. End with the structured result, and only claim \
         what you saw."
             .to_owned(),
     );

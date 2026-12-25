@@ -2,13 +2,17 @@
 
 use super::mentions::quoted;
 use super::project::color_of;
-use super::{Dashboard, Mood, duration, markdown, moment, name_of, plan, sentence, theme};
+use super::{
+    Dashboard, Mood, current_task, duration, markdown, moment, name_of, plan, sentence, theme,
+};
 use crate::adapter::Step;
+use crate::engine::{self, Wait};
 use crate::ipc::Request;
 use crate::model::{Attempt, Phase, Run, RunControl, Severity, Task, TaskStatus, WorkerResult};
 use crate::report;
 use egui::{Color32, Label, RichText, Sense, Ui, vec2};
 use jiff::Timestamp;
+use std::collections::BTreeSet;
 
 /// How many steps of an agent are shown at first.
 const RECENT: usize = 8;
@@ -68,11 +72,21 @@ impl Dashboard {
         let checks = runs.filter(|other| checked(other).as_ref() == Some(&run.id));
         let checks: Vec<String> = checks.map(|other| other.id.clone()).collect();
         let own: Vec<String> = own.iter().filter(known).cloned().collect();
+        let attempts = self.state.attempts.values();
+        let attempts = attempts.filter(|attempt| attempt.run == run.id);
+        let near: BTreeSet<String> = attempts
+            .flat_map(|attempt| engine::neighbors(&self.state, attempt).into_keys())
+            .collect();
+        let near: Vec<String> = near.into_iter().collect();
         let mut sentences = Vec::new();
+        if run.parallel {
+            sentences.push("It runs at the same time as others.".to_owned());
+        }
         for (words, ids) in [
             ("It comes after", &before),
             ("It checks the work of", &own),
             ("Its work is checked by", &checks),
+            ("The same folder was also in use by", &near),
         ] {
             if !ids.is_empty() {
                 let names = ids.iter().map(|id| quoted(&self.title_of(id)));
@@ -80,7 +94,7 @@ impl Dashboard {
             }
         }
         if !sentences.is_empty() {
-            let all = [before, own, checks].concat();
+            let all = [before, own, checks, near].concat();
             self.note_mentions(ui, &sentences.join(" "), &all);
         }
     }
@@ -106,10 +120,36 @@ impl Dashboard {
         }
     }
 
+    /// Draws the button that starts `run` now, if it only waits for others to finish.
+    pub(super) fn offer_start(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
+        let pending = current_task(run).filter(|task| task.status == TaskStatus::Pending);
+        let wait = pending.and_then(|task| engine::waiting_reason(&self.state, run, task, now));
+        let waits_for_turn = matches!(
+            wait,
+            Some(Wait::ProviderBusy { .. } | Wait::Workspace { .. } | Wait::Machine { .. })
+        );
+        // Work that needs the machine for itself waits in any case.
+        if run.parallel || !waits_for_turn {
+            return;
+        }
+        let hint = "Runs it at the same time as the others. If they change the same files, they can get in \
+            each other's way.";
+        if theme::link(ui, "Start it now")
+            .on_hover_text(hint)
+            .clicked()
+        {
+            self.send(Request::SetParallel {
+                run: run.id.clone(),
+                parallel: true,
+            });
+        }
+    }
+
     /// Draws what a person can do with `run` as a whole.
     fn show_actions(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         self.offer_check(ui, run);
         if self.is_online() && !run.is_over() {
+            self.offer_start(ui, run, now);
             let id = run.id.clone();
             match run.control {
                 RunControl::Active => {

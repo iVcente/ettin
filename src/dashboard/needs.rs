@@ -468,8 +468,43 @@ impl Dashboard {
             } else {
                 "Start all"
             };
-            if theme::action(ui, text).clicked() {
-                let requests = runs.iter().map(|run| self.approval(run)).collect();
+            let ids: Vec<&String> = runs.iter().map(|run| &run.id).collect();
+            let mut others = self.state.runs.values();
+            let has_others = others.any(|run| {
+                run.approved_at.is_some() && !run.is_over() && !ids.contains(&&run.id)
+            });
+            let waits = runs.iter().any(|run| !run.parallel);
+            let offers_both = waits && (runs.len() > 1 || has_others);
+            let (mut start, mut together) = (false, false);
+            ui.horizontal_wrapped(|ui| {
+                start = theme::action(ui, text).clicked();
+                if offers_both {
+                    let text = if runs.len() == 1 {
+                        "Start it next to the others"
+                    } else {
+                        "Start all at the same time"
+                    };
+                    together = theme::outline(ui, text).clicked();
+                }
+            });
+            if offers_both {
+                theme::note(
+                    ui,
+                    "Usually a handoff waits until its agent and its folder are free. At the same time is \
+                    faster, but handoffs that change the same files can get in \
+                    each other's way.",
+                );
+            }
+            if start || together {
+                let mut requests = Vec::new();
+                // The first one may start before the last one is approved.
+                for run in runs.iter().filter(|run| together && !run.parallel) {
+                    requests.push(Request::SetParallel {
+                        run: run.id.clone(),
+                        parallel: true,
+                    });
+                }
+                requests.extend(runs.iter().map(|run| self.approval(run)));
                 self.command(Command::Change(requests));
             }
         });
@@ -574,8 +609,14 @@ impl Dashboard {
         } else {
             format!(" Starts after {}.", after.join(", "))
         };
+        let together = if run.parallel {
+            " Runs at the same time as others."
+        } else {
+            ""
+        };
         let by = &run.submitted_by;
-        format!("{}, {may}. Added by {by}.{after}", agents.join(" and "))
+        let agents = agents.join(" and ");
+        format!("{agents}, {may}. Added by {by}.{after}{together}")
     }
 
     /// Returns true if changes are possible.

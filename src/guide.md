@@ -31,6 +31,7 @@ project = "PROJECT"
 title = "Fix the loader"
 after = ["file-format"]      # optional, runs that have to succeed first
 start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
+parallel = true              # optional, only if the user wants it, see "Order"
 window_hours = 10            # optional, no new work starts later than this after the run began
 documents = ["planning/loader.md"] # optional, every task can read a copy
 snapshot = ["code"]          # optional, saves the state before the run for reviewers
@@ -70,8 +71,9 @@ Review the fix. Compare with before/code.diff in the workspace "documents".
 ## Order: what may run at the same time
 
 - Runs without `after` may work at the same time and in any order. ettin only keeps two agents from using the same workspace while one of them edits it, runs one session per provider, and one heavy task at a time.
+- `parallel = true` lets a run start without waiting for others that use the same provider or workspace. **Only set it when the user asks for parallel work.** ettin doesn't keep such runs apart, so give each one its own files and name them in the brief, together with those that belong to the others. Their checks in the same folder take turns, but see the unfinished work of the others. `quiet` tasks still get the machine for themselves.
 - **If a run builds on another, or edits the same workspace, chain them with `after`.** Otherwise the second can edit files between the work of the first and its review.
-- Real parallel work needs separate workspaces, such as code for one agent and art for another.
+- Without `parallel`, only runs with separate workspaces and providers work side by side, such as code for one agent and art for another.
 - `after` can name runs of the same batch or older ones. If a run fails, those that wait for it stay in the queue until it is fixed. Unrelated runs go on.
 - A task gets the summary of the runs in `after`, but only sees their files if it has the workspace.
 

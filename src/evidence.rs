@@ -7,12 +7,13 @@ use crate::model::{Access, ClaimedStatus, TaskSpec, WorkerResult, Workspace};
 use crate::process;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -79,10 +80,12 @@ pub fn request_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, Path
 
 /// Runs the checks that are requested for the attempt in `folder`, one after the other, forever.
 ///
+/// It counts up `alive` while a check waits for those of other attempts.
+///
 /// # Errors
 ///
 /// Returns an error if a request can't be read or answered.
-pub fn serve_requests(folder: &Path) -> io::Result<()> {
+pub fn serve_requests(folder: &Path, alive: &AtomicU64) -> io::Result<()> {
     let requests = requests_folder(folder);
     fs::create_dir_all(&requests)?;
     loop {
@@ -93,7 +96,8 @@ pub fn serve_requests(folder: &Path) -> io::Result<()> {
                 continue;
             }
             if let Some(name) = files::read_json::<String>(&request)? {
-                let outcome: Answer = run_check(folder, &name).map_err(|error| error.to_string());
+                let outcome = run_check(folder, &name, alive);
+                let outcome: Answer = outcome.map_err(|error| error.to_string());
                 files::write_json(&answer, &outcome)?;
             }
         }
@@ -110,7 +114,7 @@ pub fn serve_requests(folder: &Path) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an error if the task has no such check, or it can't be run or recorded.
-fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
+fn run_check(folder: &Path, name: &str, alive: &AtomicU64) -> io::Result<(CheckRecord, PathBuf)> {
     let launch: Launch = files::read_json(&host::launch_file(folder))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the attempt has no launch file"))?;
     let unknown = || {
@@ -125,6 +129,11 @@ fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
         .iter()
         .find(|workspace| workspace.name == command.workspace);
     let workspace = workspace.ok_or_else(unknown)?;
+    // Two builds at once would slow each other down, or fail in the same folder.
+    let locks = launch.check_locks.get(name).into_iter().flatten();
+    let _turns = locks
+        .map(|lock| take_turn(lock, alive))
+        .collect::<io::Result<Vec<File>>>()?;
     let inputs = fingerprints(&launch.workspaces)?;
     let records = checks_folder(folder);
     fs::create_dir_all(&records)?;
@@ -155,6 +164,29 @@ fn run_check(folder: &Path, name: &str) -> io::Result<(CheckRecord, PathBuf)> {
     };
     files::write_json(&records.join(format!("{prefix}.json")), &record)?;
     Ok((record, output))
+}
+
+/// Waits until no other check holds `lock`, and holds it until the returned file is closed.
+fn take_turn(lock: &Path, alive: &AtomicU64) -> io::Result<File> {
+    if let Some(folder) = lock.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                // An agent that waits here is not stuck.
+                alive.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(REQUEST_INTERVAL);
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 /// Returns the fingerprint of each workspace by its name.
@@ -188,6 +220,9 @@ fn is_untouched(
 /// Read-only workspaces always have to be untouched, except by checks. Criteria and checks only
 /// matter when the agent claims to be done, and not when it rejects the work of another task.
 ///
+/// Nobody can tell who changed a file in the `shared` workspaces, which other runs used at the same
+/// time. So changes there are no reason, and a check counts as it was when it ran.
+///
 /// # Errors
 ///
 /// Returns an error if a workspace or a record can't be read.
@@ -196,6 +231,7 @@ pub fn gaps(
     spec: &TaskSpec,
     launch: &Launch,
     result: &WorkerResult,
+    shared: &BTreeSet<String>,
 ) -> io::Result<Vec<String>> {
     let mut gaps = Vec::new();
     let current = fingerprints(&spec.workspaces)?;
@@ -203,6 +239,7 @@ pub fn gaps(
     for workspace in &spec.workspaces {
         let name = &workspace.name;
         if workspace.access == Access::Read
+            && !shared.contains(name)
             && !is_untouched(name, &launch.baseline, &records, &current)
         {
             gaps.push(format!(
@@ -231,8 +268,10 @@ pub fn gaps(
             continue;
         };
         let (record, later) = (&records[index], &records[index + 1..]);
-        let is_fresh =
-            |workspace: &Workspace| is_untouched(&workspace.name, &record.outputs, later, &current);
+        let is_fresh = |workspace: &Workspace| {
+            let name = &workspace.name;
+            shared.contains(name) || is_untouched(name, &record.outputs, later, &current)
+        };
         if !record.success {
             gaps.push(format!("The last check '{name}' failed."));
         } else if !spec.workspaces.iter().all(is_fresh) {

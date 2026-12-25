@@ -39,6 +39,7 @@ fn prepare(fixture: &Fixture, adapter: AdapterKind, args: &[&str], script: &str)
         directory: fixture.path("alpha", "code"),
         workspaces: Vec::new(),
         checks: BTreeMap::new(),
+        check_locks: BTreeMap::new(),
         baseline: BTreeMap::new(),
         stall_seconds: 2,
     };

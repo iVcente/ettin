@@ -58,6 +58,9 @@ pub struct Launch {
     pub workspaces: Vec<Workspace>,
     /// The checks the agent may run.
     pub checks: BTreeMap<String, CheckCommand>,
+    /// The files that each check locks while it runs, so that those of other attempts take turns.
+    #[serde(default)]
+    pub check_locks: BTreeMap<String, Vec<PathBuf>>,
     /// The fingerprints of the read-only workspaces before the agent started.
     pub baseline: BTreeMap<String, String>,
     /// How many seconds the agent may be idle before it counts as stuck.
@@ -141,10 +144,11 @@ fn run_agent(folder: &Path, launch: &Launch) -> io::Result<Exit> {
         File::create(stream_file(folder))?,
         File::create(stderr_file(folder))?,
     );
-    let checks = folder.to_owned();
+    let lines = Arc::new(AtomicU64::new(0));
+    let (checks, waits) = (folder.to_owned(), Arc::clone(&lines));
     thread::spawn(move || {
         // The agent hears nothing after a problem here, so it ends as stuck instead of unchecked.
-        if let Err(error) = evidence::serve_requests(&checks) {
+        if let Err(error) = evidence::serve_requests(&checks, &waits) {
             tracing::warn!(%error, "Can't run checks any more.");
         }
     });
@@ -157,7 +161,6 @@ fn run_agent(folder: &Path, launch: &Launch) -> io::Result<Exit> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let lines = Arc::new(AtomicU64::new(0));
     let stdout = agent.stdout.take().expect("the output is piped");
     let stderr = agent.stderr.take().expect("the error output is piped");
     let copies = [

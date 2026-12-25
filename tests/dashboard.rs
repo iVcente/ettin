@@ -1005,3 +1005,94 @@ fn old_databases_wait_for_the_scheduler() {
     wait_for_text(&mut window, "Stopped, 1 waiting");
     stop(&mut window, server);
 }
+
+/// Checks every place that lets handoffs run at the same time, and how several of them look.
+#[test]
+fn handoffs_can_run_side_by_side() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let slow = task("a", "claude", "write = ['code']", &slow);
+    for (run, title) in [
+        ("sounds", "Add the sounds"),
+        ("menus", "Rework the menus"),
+        ("saves", "Fix the save files"),
+    ] {
+        submit(&mut scheduler, &named(run, title, &slow));
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "Start all at the same time");
+    picture(&mut window, "together");
+    click(&mut window, "Start all at the same time");
+    wait_for_text(&mut window, "3 working");
+    picture(&mut window, "parallel-list");
+    assert!(saved(&fixture).runs.values().all(|run| run.parallel));
+
+    let add = |window: &mut Harness<'_, Dashboard>, title: &str| {
+        click(window, "Add a handoff");
+        type_into(window, Role::TextInput, "Name", title);
+        let brief = "```script\n[[attempt]]\ncheck = ['build']\n```";
+        type_into(window, Role::MultilineTextInput, "Description", brief);
+    };
+    add(&mut window, "Write the credits");
+    click(&mut window, "Run at the same time as others");
+    picture(&mut window, "parallel-form");
+    click(&mut window, "Add to the queue");
+    wait_for_state(&mut window, &fixture, |state| {
+        let run = state.runs.get("write-the-credits");
+        run.is_some_and(|run| run.is_done())
+    });
+    assert!(saved(&fixture).runs["write-the-credits"].parallel);
+
+    let after = named("texts", "Translate the texts", &slow);
+    let file = fixture.path("alpha", "handoff.toml");
+    fs::write(&file, after).unwrap();
+    assert_eq!(client(&fixture, &["submit", file.to_str().unwrap()]).0, 0);
+    wait_for_text(&mut window, "Start it next to the others");
+    picture(&mut window, "together-one");
+    click(&mut window, "Start it next to the others");
+    wait_for_text(&mut window, "4 working");
+    click(&mut window, "Timeline");
+    picture(&mut window, "parallel-timeline");
+    click(&mut window, "List");
+    click(&mut window, "Add the sounds");
+    wait_for_text(&mut window, "It runs at the same time as others.");
+    wait_for_text(&mut window, "The same folder was also in use by");
+    picture(&mut window, "parallel-details");
+    fs::write(gate, "").unwrap();
+    stop(&mut window, server);
+}
+
+/// Checks that a handoff that waits for its turn can be started anyway.
+#[test]
+fn a_waiting_handoff_can_start_now() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gate = fixture.path("alpha", "gate");
+    let slow = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+    let slow = task("a", "claude", "write = ['code']", &slow);
+    for (run, title) in [("sounds", "Add the sounds"), ("menus", "Rework the menus")] {
+        submit(&mut scheduler, &named(run, title, &slow));
+        common::approve(&mut scheduler, run);
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "1 working");
+    // Both were added at the same moment, so their names decide which one comes first.
+    click(&mut window, "Add the sounds");
+    wait_for_text(&mut window, "Start it now");
+    picture(&mut window, "waiting-details");
+    click(&mut window, "Start it now");
+    wait_for_state(&mut window, &fixture, |state| {
+        state.open_attempts().count() == 2
+    });
+    assert!(saved(&fixture).runs["sounds"].parallel);
+    fs::write(gate, "").unwrap();
+    stop(&mut window, server);
+}

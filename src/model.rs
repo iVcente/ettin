@@ -226,6 +226,9 @@ pub struct Run {
     /// The time before which nothing starts.
     #[serde(default)]
     pub start_at: Option<Timestamp>,
+    /// Whether it runs next to other runs, even with the same provider or in the same folder.
+    #[serde(default)]
+    pub parallel: bool,
     /// Its place in the queue, if a person moved it. Otherwise the approval decides.
     #[serde(default)]
     pub queued_at: Option<Timestamp>,
@@ -363,6 +366,15 @@ impl Attempt {
     /// Returns the ID, made of the run, the task and the attempt number.
     pub fn id(&self) -> String {
         format!("{}/{}/{}", self.run, self.task, self.number)
+    }
+
+    /// Returns true if it was open at the same time as `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let starts_before_end = |first: &Self, second: &Self| match second.phase {
+            Phase::Finished { at, .. } => first.reserved_at < at,
+            Phase::Reserved | Phase::Running { .. } => true,
+        };
+        starts_before_end(self, other) && starts_before_end(other, self)
     }
 
     /// Returns true until the attempt was judged. Its resources stay held that long.

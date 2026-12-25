@@ -15,13 +15,14 @@ use crate::handoff::{self, Plan, Refused};
 use crate::host::{self, Exit, Launch};
 use crate::ipc::{self, Call, ErrorCode, Reply, Request};
 use crate::model::{
-    Access, Attempt, Ending, Phase, ProcessIdentity, Run, RunControl, State, StopReason,
-    WorkerResult,
+    Access, Attempt, CheckCommand, Ending, Machine, Phase, ProcessIdentity, Run, RunControl, State,
+    StopReason, TaskSpec, WorkerResult,
 };
 use crate::process;
 use crate::report::{self, RunView};
 use crate::snapshot;
 use crate::store::{Store, StoreError};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -428,11 +429,13 @@ impl Scheduler {
             .get(&attempt.run)
             .and_then(|run| run.task(&attempt.task));
         let launch: Option<Launch> = files::read_json(&host::launch_file(&folder))?;
+        let neighbors = engine::neighbors(&self.state, attempt);
         evidence::gaps(
             &folder,
             &task.ok_or_else(missing)?.spec,
             &launch.ok_or_else(missing)?,
             result,
+            &neighbors.into_values().flatten().collect(),
         )
     }
 
@@ -475,6 +478,28 @@ impl Scheduler {
                 )
             }
         }
+    }
+
+    /// Returns what the checks of `spec` have to lock: their folder, and the machine for heavy work.
+    ///
+    /// The folder always comes first, so two checks never wait for each other.
+    fn check_locks(&self, spec: &TaskSpec) -> BTreeMap<String, Vec<PathBuf>> {
+        let locks = |command: &CheckCommand| {
+            let mut own = spec.workspaces.iter();
+            let folder = own.find(|workspace| workspace.name == command.workspace);
+            let folder = folder.map(|workspace| {
+                let path = workspace.path.to_string_lossy().to_lowercase();
+                let digest = files::hex(&Sha256::digest(path));
+                self.home.check_lock(&digest[..16])
+            });
+            let machine = spec.machine != Machine::Light;
+            let machine = machine.then(|| self.home.check_lock("machine"));
+            folder.into_iter().chain(machine).collect()
+        };
+        let checks = spec.checks.iter();
+        checks
+            .map(|(name, command)| (name.clone(), locks(command)))
+            .collect()
     }
 
     /// Writes the files of the attempt with `id` and starts its host.
@@ -542,6 +567,7 @@ impl Scheduler {
             directory: directory.clone(),
             workspaces: task.spec.workspaces.clone(),
             checks: task.spec.checks.clone(),
+            check_locks: self.check_locks(&task.spec),
             baseline,
             stall_seconds: u64::from(self.settings.limits.stall_minutes) * 60,
         };
@@ -660,6 +686,18 @@ impl Scheduler {
                     self.commit(|state| {
                         engine::retry(state, &run, &task, answer.as_deref(), &limits)
                     })?,
+                    message,
+                )
+            }
+            // The pipe only lets the dashboard through with this one.
+            Request::SetParallel { run, parallel } => {
+                let message = if parallel {
+                    format!("Handoff '{run}' runs at the same time as others.")
+                } else {
+                    format!("Handoff '{run}' waits for its turn.")
+                };
+                (
+                    self.commit(|state| engine::set_parallel(state, &run, parallel))?,
                     message,
                 )
             }

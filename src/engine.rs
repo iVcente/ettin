@@ -408,6 +408,16 @@ pub fn retry(
     Ok(())
 }
 
+/// Decides whether `run` works next to others, even with the same provider or in the same folder.
+///
+/// # Errors
+///
+/// Returns an error if the run doesn't exist or was cancelled.
+pub fn set_parallel(state: &mut State, run: &str, parallel: bool) -> Result<(), EngineError> {
+    open_run_mut(state, run)?.parallel = parallel;
+    Ok(())
+}
+
 /// The place of a run among the others.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -644,7 +654,7 @@ pub fn waiting_reason(state: &State, run: &Run, task: &Task, now: Timestamp) -> 
     }
     let conflict = state
         .open_attempts()
-        .find_map(|attempt| conflict(state, task, attempt));
+        .find_map(|attempt| conflict(state, run, task, attempt));
     let outside = || {
         let program = state.outside_program.clone()?;
         (task.spec.machine != Machine::Light).then_some(Wait::OutsideProgram(program))
@@ -705,19 +715,27 @@ pub fn needs_free_machine(state: &State) -> bool {
     state.runs.values().any(wants) && !state.open_attempts().any(holds)
 }
 
-/// Returns why `task` can't run next to `attempt`, if it can't.
-fn conflict(state: &State, task: &Task, attempt: &Attempt) -> Option<Wait> {
+/// Returns why `task` of `run` can't run next to `attempt`, if it can't.
+///
+/// A person who lets a run work in parallel takes care of what it shares with others. Only work that
+/// needs the machine for itself still gets it.
+fn conflict(state: &State, run: &Run, task: &Task, attempt: &Attempt) -> Option<Wait> {
     let holder = attempt.id();
+    let alone = |machine| machine == Machine::Quiet;
+    if alone(task.spec.machine) || alone(attempt.machine) {
+        return Some(Wait::Machine { holder });
+    }
+    let other = state.runs.get(&attempt.run);
+    if attempt.run != run.id && (run.parallel || other.is_some_and(|other| other.parallel)) {
+        return None;
+    }
     if attempt.provider == task.spec.provider {
         return Some(Wait::ProviderBusy {
             provider: attempt.provider.clone(),
             holder,
         });
     }
-    let holder_task = state
-        .runs
-        .get(&attempt.run)
-        .and_then(|run| run.task(&attempt.task));
+    let holder_task = other.and_then(|run| run.task(&attempt.task));
     for wanted in &task.spec.workspaces {
         let clash = |held: &Workspace| {
             // The output of a check would look like a change to another reader.
@@ -732,12 +750,33 @@ fn conflict(state: &State, task: &Task, attempt: &Attempt) -> Option<Wait> {
             });
         }
     }
-    let alone = |machine| machine == Machine::Quiet;
     let both_heavy = task.spec.machine == Machine::Heavy && attempt.machine == Machine::Heavy;
-    if both_heavy || alone(task.spec.machine) || alone(attempt.machine) {
-        return Some(Wait::Machine { holder });
+    both_heavy.then_some(Wait::Machine { holder })
+}
+
+/// Returns the runs that could change files under `attempt` while it was open, each with the names
+/// that `attempt` has for these workspaces.
+pub fn neighbors(state: &State, attempt: &Attempt) -> BTreeMap<String, BTreeSet<String>> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let others = state.attempts.values();
+    for other in others.filter(|other| other.run != attempt.run && other.overlaps(attempt)) {
+        let run = state.runs.get(&other.run);
+        let task = run.and_then(|run| run.task(&other.task));
+        let changes = |held: &&Workspace| {
+            held.access == Access::Write || task.is_some_and(|task| runs_check_in(&task.spec, held))
+        };
+        for held in other.workspaces.iter().filter(changes) {
+            let own = attempt.workspaces.iter();
+            let names = own
+                .filter(|own| is_same_place(own, held))
+                .map(|own| own.name.clone());
+            let names: Vec<String> = names.collect();
+            if !names.is_empty() {
+                found.entry(other.run.clone()).or_default().extend(names);
+            }
+        }
     }
-    None
+    found
 }
 
 /// Returns true if `spec` has a check that runs in `workspace`.
@@ -749,11 +788,15 @@ fn runs_check_in(spec: &TaskSpec, workspace: &Workspace) -> bool {
 
 /// Returns true if two tasks can't use these workspaces at the same time.
 ///
-/// A folder inside another one counts as the same place. Readers share it, unless it is `checked`,
-/// which means that one of them runs commands there.
+/// Readers share a folder, unless it is `checked`, which means that one of them runs commands there.
 fn workspaces_clash(a: &Workspace, b: &Workspace, checked: bool) -> bool {
     let shared = !checked && a.access == Access::Read && b.access == Access::Read;
-    !shared && (a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
+    !shared && is_same_place(a, b)
+}
+
+/// Returns true if one of the folders is the other one or inside of it.
+fn is_same_place(a: &Workspace, b: &Workspace) -> bool {
+    a.path.starts_with(&b.path) || b.path.starts_with(&a.path)
 }
 
 /// Reserves an attempt for every task that can start at `now` and returns their IDs.
@@ -924,11 +967,17 @@ pub fn pause_provider(
     now: Timestamp,
 ) -> String {
     let provider = state.providers.entry(name.to_owned()).or_default();
-    let until = match resets_at {
-        Some(reset) if reset > now => reset + minutes(limits.quota_margin_minutes),
+    let known = provider.paused_until.filter(|until| *until > now);
+    let until = match (resets_at, known) {
+        (Some(reset), _) if reset > now => reset + minutes(limits.quota_margin_minutes),
+        (_, Some(until)) => until,
         _ => now + minutes(step(&limits.quota_backoff_minutes, provider.quota_strikes)),
     };
-    provider.quota_strikes += 1;
+    let until = known.map_or(until, |known| known.max(until));
+    // Sessions that ran next to each other all hit the same limit.
+    if known.is_none() {
+        provider.quota_strikes += 1;
+    }
     provider.paused_until = Some(until);
     if provider.quota_strikes >= limits.quota_strikes {
         provider.halted = Some(format!("{} usage limits in a row", provider.quota_strikes));

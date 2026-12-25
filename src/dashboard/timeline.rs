@@ -1,6 +1,7 @@
 //! The timeline: one lane per agent, one clip per handoff, in the order in which they start.
 //!
-//! It shows an order and not a scale, since nobody knows how long an agent will take.
+//! It shows an order and not a scale, since nobody knows how long an agent will take. Handoffs that run
+//! at the same time stand below each other.
 
 use super::needs::Need;
 use super::project::{color_of, step_of};
@@ -21,8 +22,10 @@ const CLIP: egui::Vec2 = vec2(188.0, 104.0);
 const GAP: f32 = 16.0;
 /// The extra room for the line of a time.
 const MARK: f32 = 18.0;
-/// The height of a lane.
+/// The height of a lane with one row.
 const LANE: f32 = 140.0;
+/// The height that every further row adds to a lane.
+const ROW: f32 = CLIP.y + 12.0;
 /// The height above the lanes, for the times.
 const TOP: f32 = 40.0;
 /// The width of the heads on the left.
@@ -39,6 +42,8 @@ pub(super) struct Extra {
     pub provider: String,
     /// The runs that were picked.
     pub after: Vec<String>,
+    /// Whether it runs next to others.
+    pub parallel: bool,
 }
 
 /// What a person did on the timeline.
@@ -65,6 +70,8 @@ struct Item {
     started: bool,
     /// Whether an agent works on it.
     active: bool,
+    /// Whether it runs next to others.
+    parallel: bool,
     /// Whether a person has to say yes first.
     asks: bool,
     /// The runs that come first.
@@ -80,6 +87,10 @@ struct Item {
 struct Places {
     /// The column of every item.
     columns: Vec<usize>,
+    /// The row of every item inside its lane.
+    rows: Vec<usize>,
+    /// How many rows every lane has.
+    heights: Vec<usize>,
     /// The first column of what hasn't started.
     now: usize,
     /// The first column after each time.
@@ -87,6 +98,24 @@ struct Places {
 }
 
 impl Places {
+    /// Puts the item at `index` into the first free row of `column` in `lane`.
+    fn put(&mut self, items: &[Item], index: usize, column: usize, placed: &mut Vec<usize>) {
+        let lane = items[index].lane;
+        let above = |other: &&usize| items[**other].lane == lane && self.columns[**other] == column;
+        // Rows of one column are filled from the top without gaps.
+        let row = placed.iter().filter(above).count();
+        self.columns[index] = column;
+        self.rows[index] = row;
+        self.heights[lane] = self.heights[lane].max(row + 1);
+        placed.push(index);
+    }
+
+    /// Returns the upper edge of `lane` below the times, or the lower edge of the last one.
+    fn top(&self, lane: usize) -> f32 {
+        let above = self.heights.iter().take(lane);
+        above.map(|rows| LANE + ROW * (rows - 1) as f32).sum()
+    }
+
     /// Returns the left edge of `column`.
     fn left(&self, column: usize) -> f32 {
         let times = self.times.iter().filter(|(first, _)| *first <= column);
@@ -115,19 +144,29 @@ fn waits_until(items: &[Item], item: &Item, depth: usize) -> Option<Timestamp> {
 fn arrange(items: &[Item], lanes: usize) -> Places {
     let mut places = Places {
         columns: vec![0; items.len()],
+        rows: vec![0; items.len()],
+        heights: vec![1; lanes],
         ..Places::default()
     };
+    let mut placed = Vec::new();
+    // What an agent works on right now shares the last column before the line.
     let started = |lane| {
         let own = |item: &&Item| item.started && item.lane == lane;
-        items.iter().filter(own).count()
+        let own = items.iter().filter(own);
+        let (active, rest): (Vec<_>, Vec<_>) = own.partition(|item| item.active);
+        rest.len() + usize::from(!active.is_empty())
     };
     places.now = (0..lanes).map(started).max().unwrap_or(0);
     let mut free = vec![places.now; lanes];
     let mut used: Vec<usize> = (0..lanes).map(|lane| places.now - started(lane)).collect();
+    // The first column for those that don't wait for the ones before them.
+    let mut soonest = places.now;
     let mut open: Vec<(Option<Timestamp>, usize)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        if item.started {
-            places.columns[index] = used[item.lane];
+        if item.started && item.active {
+            places.put(items, index, places.now - 1, &mut placed);
+        } else if item.started {
+            places.put(items, index, used[item.lane], &mut placed);
             used[item.lane] += 1;
         } else {
             open.push((waits_until(items, item, items.len()), index));
@@ -146,16 +185,22 @@ fn arrange(items: &[Item], lanes: usize) -> Places {
         let item = &items[index];
         if let Some(time) = time.filter(|_| time > last_time) {
             // There is always room before a time, so that a clip can be dragged there.
-            let first = free.iter().copied().max().unwrap_or(0).max(places.now + 1);
+            let ends = placed.iter().map(|other| places.columns[*other] + 1);
+            let first = ends.max().unwrap_or(0).max(places.now + 1);
             free.fill(first);
+            soonest = first;
             places.times.push((first, time));
             last_time = Some(time);
         }
         let earlier = items.iter().zip(&places.columns);
         let earlier = earlier.filter(|(other, _)| item.after.contains(&other.run));
         let after = earlier.map(|(_, column)| column + 1).max().unwrap_or(0);
+        if item.parallel {
+            places.put(items, index, soonest.max(after), &mut placed);
+            continue;
+        }
         let column = free[item.lane].max(after);
-        places.columns[index] = column;
+        places.put(items, index, column, &mut placed);
         free[item.lane] = column + 1;
     }
     places
@@ -290,6 +335,7 @@ impl Dashboard {
                 if !online {
                     return;
                 }
+                self.offer_start(ui, &run, now);
                 if theme::link(ui, "Change").clicked() {
                     self.edit(&run);
                 }
@@ -350,6 +396,7 @@ impl Dashboard {
                 lane: lane_of(&task.spec.provider),
                 started: run.has_started(),
                 active,
+                parallel: run.parallel,
                 asks: run.approved_at.is_none(),
                 after: run.after.clone(),
                 start_at: run.start_at.filter(|at| *at > now),
@@ -363,6 +410,7 @@ impl Dashboard {
                 text: "This one".to_owned(),
                 lane: lane_of(&extra.provider),
                 after: extra.after.clone(),
+                parallel: extra.parallel,
                 ..Item::default()
             };
             match items
@@ -404,12 +452,12 @@ impl Dashboard {
         let lanes = self.lanes(project);
         let items = self.items(project, &lanes, extra, now);
         let places = arrange(&items, lanes.len());
-        let height = TOP + LANE * lanes.len() as f32;
+        let height = TOP + places.top(lanes.len());
         let full = vec2(ui.available_width(), height);
         let (all, _) = ui.allocate_exact_size(full, Sense::hover());
         ui.painter().rect_filled(all, 0.0, theme::DEEP);
         for (index, lane) in lanes.iter().enumerate() {
-            let top = all.top() + TOP + LANE * index as f32;
+            let top = all.top() + TOP + places.top(index);
             let line = Stroke::new(1.0, theme::LINE.gamma_multiply(0.6));
             ui.painter().hline(all.x_range(), top, line);
             let own = |item: &&Item| item.lane == index && item.active;
@@ -463,9 +511,10 @@ impl Dashboard {
     ) -> Option<Click> {
         let rects: Vec<Rect> = items
             .iter()
-            .zip(&places.columns)
-            .map(|(item, column)| {
-                let top = area.top() + TOP + LANE * item.lane as f32 + (LANE - CLIP.y) / 2.0;
+            .zip(places.columns.iter().zip(&places.rows))
+            .map(|(item, (column, row))| {
+                let lane = area.top() + TOP + places.top(item.lane);
+                let top = lane + (LANE - CLIP.y) / 2.0 + ROW * *row as f32;
                 let left = area.left() + places.left(*column);
                 Rect::from_min_size(pos2(left, top), CLIP)
             })
@@ -546,8 +595,9 @@ fn drop_clip(
     area: Rect,
     at: Pos2,
 ) -> Option<Click> {
-    let row = ((at.y - area.top() - TOP) / LANE).floor().max(0.0) as usize;
-    let lane = row.min(lanes.len().checked_sub(1)?);
+    let y = at.y - area.top() - TOP;
+    let below = (1..lanes.len()).filter(|lane| places.top(*lane) <= y);
+    let lane = below.count();
     let place = dropped(items, places, index, lane, at.x - area.left());
     Some(Click::Drop(
         items[index].run.clone(),
@@ -735,6 +785,36 @@ mod tests {
         assert_eq!((places.now, places.columns[0]), (0, 1));
         let place = dropped(&items, &places, 0, 0, places.left(0) + CLIP.x / 2.0);
         assert_eq!(place.start_at, None);
+    }
+
+    /// Checks that clips that run at the same time stand below each other.
+    #[test]
+    fn parallel_clips_share_a_column() {
+        let working = |run: &str, active| {
+            let mut item = item(run, 0, &[]);
+            (item.started, item.active, item.parallel) = (true, active, true);
+            item
+        };
+        let mut beside = item("beside", 0, &[]);
+        beside.parallel = true;
+        let mut later = item("later", 0, &["queued"]);
+        later.parallel = true;
+        let items = [
+            working("a", true),
+            working("stuck", false),
+            working("b", true),
+            item("queued", 0, &[]),
+            item("second", 0, &[]),
+            beside,
+            later,
+            item("other", 1, &[]),
+        ];
+        let places = arrange(&items, 2);
+        assert_eq!(places.now, 2);
+        assert_eq!(places.columns, [1, 0, 1, 2, 3, 2, 3, 2]);
+        assert_eq!(places.rows, [0, 0, 1, 0, 0, 1, 1, 0]);
+        assert_eq!(places.heights, [2, 1]);
+        assert_eq!(places.top(2), 2.0 * LANE + ROW);
     }
 
     /// Checks that a circle in the form doesn't hang the window.

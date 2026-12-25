@@ -45,6 +45,7 @@ A night without you looks like this:
 - **A violet page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, what the agent did and a report for each handoff.
 - **"Add a handoff"** asks for a name, a description, who does it, with which model, and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too.
 - **"Check this work"** on a handoff adds a second one that only reads and compares the result with the instructions. If it finds a problem, the work goes back once to be fixed.
+- **"Run at the same time as others"** lets a handoff start without waiting, even with the same agent and in the same folder. ettin doesn't keep such handoffs apart, so plan them for different files. Checks in the same folder still run one after the other.
 - **The model and the effort** come from the first of these that says something: the handoff, your choice when you let it start, `config.toml`, and the settings of Claude Code or Codex.
 - **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
 

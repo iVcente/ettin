@@ -21,6 +21,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use theme::Tone;
 
+/// How many other handoffs are named before the rest is only counted.
+const NAMED: usize = 3;
+
 /// How many days ahead a handoff can start.
 const DAYS: usize = 14;
 
@@ -62,6 +65,8 @@ pub(super) struct Form {
     pub(super) after: Vec<String>,
     /// The run that comes first and whose work it checks, if it does.
     checks: Option<String>,
+    /// Whether it runs next to others.
+    parallel: bool,
     /// The model, as far as it isn't the usual one.
     choice: ModelChoice,
     /// The choice of the model before anything was changed.
@@ -134,6 +139,7 @@ impl Dashboard {
             when: When::Soon,
             after: Vec::new(),
             checks: None,
+            parallel: false,
             choice: ModelChoice::default(),
             old_choice: ModelChoice::default(),
             day: 0,
@@ -167,6 +173,7 @@ impl Dashboard {
             form.when = When::After;
             form.after = vec![run.id.clone()];
             form.checks = Some(run.id.clone());
+            form.parallel = run.parallel;
         }
     }
 
@@ -222,6 +229,7 @@ impl Dashboard {
                 When::After
             },
             checks: after.iter().find(|id| checks(id)).cloned(),
+            parallel: run.parallel,
             old_choice: choice.clone(),
             choice,
             after,
@@ -367,6 +375,7 @@ impl Dashboard {
             );
             // Columns stretch every line of a text otherwise.
             ui.with_layout(Layout::top_down(Align::Min), |ui| theme::note(ui, text));
+            self.show_parallel(ui, form);
             return;
         }
         ui.label(theme::strong("When?", 19.0));
@@ -379,7 +388,11 @@ impl Dashboard {
             (
                 When::Soon,
                 "As soon as possible",
-                format!("When {agent} is free"),
+                if form.parallel {
+                    "It starts right away".to_owned()
+                } else {
+                    format!("When {agent} is free")
+                },
             ),
             (When::After, "After other handoffs", after),
             (
@@ -416,6 +429,38 @@ impl Dashboard {
                 ui.add(field.desired_width(80.0)).labelled_by(label.id);
             });
         }
+        self.show_parallel(ui, form);
+    }
+
+    /// Draws the choice whether the handoff runs next to others, and names those that are in danger.
+    fn show_parallel(&self, ui: &mut Ui, form: &mut Form) {
+        let agent = name_of(&form.provider);
+        let mut hint = format!(
+            "It doesn't wait until {agent} is free or a folder isn't in use. Plan it so that it doesn't \
+            change the same files as another one."
+        );
+        let runs = self.runs_of(&form.project).into_iter();
+        let others = runs.filter(|run| {
+            let comes_first = form.when == When::After && form.after.contains(&run.id);
+            !run.is_over() && Some(&run.id) != form.run.as_ref() && !comes_first
+        });
+        let others: Vec<String> = others.map(|run| quoted(&run.title)).collect();
+        // A handoff that checks another one changes nothing.
+        if form.parallel && form.checks.is_none() && !others.is_empty() {
+            let more = others.len().saturating_sub(NAMED);
+            let mut names = others[..others.len().min(NAMED)].join(", ");
+            if more > 0 {
+                names.push_str(&format!(" and {more} more"));
+            }
+            hint.push_str(&format!(" Not done yet in this project: {names}."));
+        }
+        ui.add_space(6.0);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            let title = "Run at the same time as others";
+            if let Some(parallel) = theme::switch(ui, title, &hint, form.parallel) {
+                form.parallel = parallel;
+            }
+        });
     }
 
     /// Draws the choice of a model and an effort for the chosen agent.
@@ -480,6 +525,7 @@ impl Dashboard {
             title: form.title.clone(),
             provider: form.provider.clone(),
             after: form.after.clone(),
+            parallel: form.parallel,
         };
         let frame = Frame::new().fill(theme::VIOLET);
         CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -563,6 +609,7 @@ impl Dashboard {
                 provider: form.provider.clone(),
                 after,
                 start_at,
+                parallel: form.parallel,
                 checks: checked.and_then(last),
                 choice: form.choice.clone(),
             }));
@@ -592,7 +639,8 @@ impl Dashboard {
                 });
             }
         }
-        requests.push(Request::Arrange {
+        let changed = |run: &Run| run.parallel != form.parallel;
+        let arranged = Request::Arrange {
             run: id.clone(),
             place: Arrangement {
                 after,
@@ -600,7 +648,15 @@ impl Dashboard {
                 checks: checked,
                 order: Vec::new(),
             },
-        });
+        };
+        requests.push(arranged);
+        // This comes last, because the run may start with it.
+        if self.state.runs.get(id).is_some_and(changed) {
+            requests.push(Request::SetParallel {
+                run: id.clone(),
+                parallel: form.parallel,
+            });
+        }
         self.command(Command::Change(requests));
     }
 }
