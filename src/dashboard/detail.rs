@@ -1,5 +1,6 @@
 //! The page about one run: its steps, every attempt and what proves the work.
 
+use super::mentions::quoted;
 use super::project::color_of;
 use super::{Dashboard, Mood, duration, markdown, moment, name_of, plan, sentence, theme};
 use crate::adapter::Step;
@@ -28,16 +29,17 @@ impl Dashboard {
     /// Draws the page of `run`.
     pub(super) fn show_handoff(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
         ui.set_max_width(WIDTH.min(ui.available_width()));
-        if theme::link(ui, &format!("Back to {}", run.project)).clicked() {
+        let hint = format!("Back to {}", run.project);
+        if theme::title_with_back(ui, &run.title, 42.0, &hint) {
             self.go_back();
         }
-        theme::title(ui, &run.title, 42.0);
         let how = match (run.approved_at, run.automatic) {
             (None, _) => "It waits for your OK.".to_owned(),
             (Some(at), true) => format!("Started without asking: {}.", moment(at, now)),
             (Some(at), false) => format!("You said yes: {}.", moment(at, now)),
         };
         theme::note(ui, format!("Added by {}. {how}", run.submitted_by));
+        self.show_neighbors(ui, run);
         ui.horizontal_wrapped(|ui| self.show_actions(ui, run, now));
         ui.add_space(12.0);
         for task in &run.tasks {
@@ -46,8 +48,67 @@ impl Dashboard {
         }
     }
 
+    /// Says which other runs come before `run`, are checked by it or check it.
+    fn show_neighbors(&mut self, ui: &mut Ui, run: &Run) {
+        let checked = |run: &Run| {
+            let mut names = run
+                .tasks
+                .iter()
+                .filter_map(|task| task.spec.reviews.as_ref());
+            names.find_map(|name| Some(name.split_once('/')?.0.to_owned()))
+        };
+        let own = checked(run);
+        let known = |id: &&String| self.state.runs.contains_key(*id);
+        let before = run.after.iter().filter(known);
+        let before: Vec<String> = before
+            .filter(|id| own.as_ref() != Some(id))
+            .cloned()
+            .collect();
+        let runs = self.state.runs.values();
+        let checks = runs.filter(|other| checked(other).as_ref() == Some(&run.id));
+        let checks: Vec<String> = checks.map(|other| other.id.clone()).collect();
+        let own: Vec<String> = own.iter().filter(known).cloned().collect();
+        let mut sentences = Vec::new();
+        for (words, ids) in [
+            ("It comes after", &before),
+            ("It checks the work of", &own),
+            ("Its work is checked by", &checks),
+        ] {
+            if !ids.is_empty() {
+                let names = ids.iter().map(|id| quoted(&self.title_of(id)));
+                sentences.push(format!("{words} {}.", names.collect::<Vec<_>>().join(", ")));
+            }
+        }
+        if !sentences.is_empty() {
+            let all = [before, own, checks].concat();
+            self.note_mentions(ui, &sentences.join(" "), &all);
+        }
+    }
+
+    /// Draws the button that adds a check of `run`, unless that is a check itself or was cancelled.
+    pub(super) fn offer_check(&mut self, ui: &mut Ui, run: &Run) {
+        let is_check = |task: &Task| {
+            task.spec
+                .reviews
+                .as_ref()
+                .is_some_and(|name| name.contains('/'))
+        };
+        if run.control == RunControl::Cancelled || run.tasks.iter().any(is_check) {
+            return;
+        }
+        let hint = "Adds a handoff that only reads. If it finds a problem, this one goes back once to be \
+            fixed.";
+        if theme::link(ui, "Check this work")
+            .on_hover_text(hint)
+            .clicked()
+        {
+            self.open_check(run);
+        }
+    }
+
     /// Draws what a person can do with `run` as a whole.
     fn show_actions(&mut self, ui: &mut Ui, run: &Run, now: Timestamp) {
+        self.offer_check(ui, run);
         if self.is_online() && !run.is_over() {
             let id = run.id.clone();
             match run.control {
@@ -81,9 +142,14 @@ impl Dashboard {
         let id = &task.spec.id;
         let agent = name_of(&task.spec.provider);
         let own = color_of(&task.spec.provider);
+        let named = Some(task).filter(|task| task.status == TaskStatus::Pending);
+        let named = named.and_then(|task| self.waits_for(run, task, now));
         let (mood, state, fill, color) = match task.status {
             TaskStatus::Pending => {
-                let why = self.why(run, task, now);
+                let why = match named {
+                    Some(_) => "Waiting".to_owned(),
+                    None => self.why(run, task, now),
+                };
                 (Mood::Asleep, why, theme::WASH, theme::INK)
             }
             TaskStatus::Active => (Mood::Busy, "Working".to_owned(), own, theme::INK),
@@ -108,6 +174,12 @@ impl Dashboard {
             };
             ui.label(theme::strong(name, 22.0));
             theme::chip(ui, &state, fill, color);
+            if named.is_some() {
+                let why = self.why(run, task, now);
+                ui.scope(|ui| {
+                    self.show_mentions(ui, &why, named.as_slice(), |piece| RichText::new(piece))
+                });
+            }
             if run.tasks.len() > 1 {
                 let text = if open {
                     "Hide the details"

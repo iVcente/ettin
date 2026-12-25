@@ -1,6 +1,6 @@
 //! The adapter of the simulated agent.
 
-use super::{Adapter, Job, Session, Step, early_end};
+use super::{Adapter, Job, Model, Session, Step, early_end};
 use crate::host::Exit;
 use crate::model::{Ending, WorkerResult};
 use jiff::Timestamp;
@@ -93,6 +93,13 @@ impl Adapter for Fake {
             }
         }
         session
+    }
+
+    fn models(&self, _program: &Path) -> Vec<Model> {
+        vec![
+            Model::new("large", &["low", "medium", "high"]),
+            Model::new("small", &["low"]),
+        ]
     }
 
     fn read_steps(&self, line: &str) -> Vec<Step> {

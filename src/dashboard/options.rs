@@ -12,10 +12,13 @@ const GROUP_LENGTH: usize = 24;
 impl Dashboard {
     /// Draws the page with everything that a person can decide about `project`.
     pub(super) fn show_options(&mut self, ui: &mut Ui, project: &str) {
-        if theme::link(ui, &format!("Back to {project}")).clicked() {
+        let (title, hint) = (
+            format!("Settings of {project}"),
+            format!("Back to {project}"),
+        );
+        if theme::title_with_back(ui, title, 46.0, &hint) {
             self.go_back();
         }
-        theme::title(ui, format!("Settings of {project}"), 46.0);
         ui.add_space(12.0);
         ui.set_max_width(760.0);
         let online = self.is_online();

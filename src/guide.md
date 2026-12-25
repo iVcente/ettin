@@ -39,7 +39,7 @@ snapshot = ["code"]          # optional, saves the state before the run for revi
 id = "fix"
 provider = "claude"          # who does it
 model = "opus"               # optional, like effort
-effort = "high"              # low, medium, high or xhigh
+effort = "high"              # low, medium, high, xhigh or max
 write = ["code"]             # workspaces it may edit, read = [...] for those it may only read
 machine = "heavy"            # light, heavy or quiet
 checks = ["build"]           # have to pass on the final files

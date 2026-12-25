@@ -7,7 +7,7 @@ use super::project::{color_of, step_of};
 use super::{Command, Dashboard, Mood, View, current_task, duration, moment, name_of, theme};
 use crate::engine::Arrangement;
 use crate::ipc::Request;
-use crate::model::{Run, TaskStatus};
+use crate::model::TaskStatus;
 use egui::{
     Align2, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Label, Margin, Pos2, Rect,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
@@ -27,9 +27,6 @@ const LANE: f32 = 140.0;
 const TOP: f32 = 40.0;
 /// The width of the heads on the left.
 const HEADS: f32 = 128.0;
-
-/// How many finished handoffs can be picked, so that the open ones stay in sight.
-const FINISHED: usize = 6;
 
 /// The handoff in the form while a person picks what comes before it.
 #[derive(Debug, Clone)]
@@ -275,14 +272,15 @@ impl Dashboard {
                     ""
                 };
                 ui.add(Label::new(format!("{brief}{dots}")).wrap());
-                let text = if task.status == TaskStatus::Pending {
-                    self.why(&run, task, now)
+                let (text, named) = if task.status == TaskStatus::Pending {
+                    (self.why(&run, task, now), self.waits_for(&run, task, now))
                 } else {
-                    task.outcome.clone()
+                    (task.outcome.clone(), None)
                 };
-                theme::note(ui, text);
+                self.note_mentions(ui, &text, named.as_slice());
             }
             ui.horizontal_wrapped(|ui| {
+                self.offer_check(ui, &run);
                 if run.has_started() {
                     if theme::link(ui, "See more").clicked() {
                         self.open_handoff(id);
@@ -359,18 +357,6 @@ impl Dashboard {
             });
         }
         if let Some(extra) = extra {
-            for run in self.finished_to_pick(project, extra) {
-                let task = run.tasks.last();
-                let done = Item {
-                    run: run.id.clone(),
-                    title: run.title.clone(),
-                    text: format!("Done. {}", moment(self.finished_at(run), now)),
-                    lane: task.map_or(0, |task| lane_of(&task.spec.provider)),
-                    started: true,
-                    ..Item::default()
-                };
-                items.insert(0, done);
-            }
             let own = Item {
                 run: extra.run.clone().unwrap_or_default(),
                 title: extra.title.clone(),
@@ -388,27 +374,6 @@ impl Dashboard {
             }
         }
         items
-    }
-
-    /// Returns the finished runs of `project` that a new handoff can check, the latest first.
-    fn finished_to_pick(&self, project: &str, extra: &Extra) -> Vec<&Run> {
-        let mut runs = self.runs_of(project);
-        // Nobody checks a check, so it would only take the place of real work.
-        let checks = |run: &Run| {
-            let mut names = run
-                .tasks
-                .iter()
-                .filter_map(|task| task.spec.reviews.as_ref());
-            names.any(|name| name.contains('/'))
-        };
-        runs.retain(|run| run.is_done() && (!checks(run) || extra.after.contains(&run.id)));
-        runs.sort_by_key(|run| std::cmp::Reverse(self.finished_at(run)));
-        let mut place = 0;
-        runs.retain(|run| {
-            place += 1;
-            place <= FINISHED || extra.after.contains(&run.id)
-        });
-        runs
     }
 
     /// Returns the providers that get a lane.

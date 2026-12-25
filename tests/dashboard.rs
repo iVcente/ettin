@@ -70,6 +70,26 @@ fn click(harness: &mut Harness<'_, Dashboard>, label: &str) {
     harness.run_steps(3);
 }
 
+/// Picks `choice` in the menu of `project`.
+fn menu(harness: &mut Harness<'_, Dashboard>, project: &str, choice: &str) {
+    let row = harness.get_by_role_and_label(Role::Button, project);
+    row.click_secondary();
+    harness.run_steps(3);
+    picture(harness, "menu");
+    click(harness, choice);
+}
+
+/// Picks `choice` in the list called `label`.
+fn pick(harness: &mut Harness<'_, Dashboard>, label: &str, choice: &str) {
+    let list = harness.get_by_role_and_label(Role::ComboBox, label);
+    list.scroll_to_me();
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::ComboBox, label).click();
+    harness.run_steps(3);
+    picture(harness, "list");
+    click(harness, choice);
+}
+
 /// Clicks the checkbox in the settings of the open project.
 fn choose_automatic(harness: &mut Harness<'_, Dashboard>) {
     click(harness, "Start new handoffs without asking");
@@ -197,7 +217,7 @@ fn both_clients_share_a_run() {
     assert!(
         saved(&fixture).attempts.is_empty() && saved(&fixture).runs["night"].approved_at.is_none()
     );
-    type_into(&mut window, Role::TextInput, "Model", "special-model");
+    pick(&mut window, "Model", "small");
     picture(&mut window, "approval");
     click(&mut window, "Start it");
     wait_for_text(&mut window, "step 1 of 2");
@@ -205,7 +225,7 @@ fn both_clients_share_a_run() {
         let task = saved(&fixture).runs["night"].task(task).unwrap().clone();
         task.choice.to_string()
     });
-    assert_eq!(models, ["opus, high effort", "special-model"]);
+    assert_eq!(models, ["opus, high effort", "small"]);
 
     // The work goes on without the window, and a new one finds it again.
     drop(window);
@@ -273,12 +293,13 @@ fn problems_are_visible() {
     assert_eq!(retries(&saved(&fixture)), 0);
 
     let server = serve(&fixture);
+    common::wait_for(|| client(&fixture, &["status"]).0 == 0);
+    // The page moves up when the bar about it goes away.
+    wait_until_online(&mut window);
     wait_for_text(&mut window, "1 of 2");
     click(&mut window, "Next");
     wait_for_text(&mut window, "Claude can't work right now.");
     picture(&mut window, "halted");
-    common::wait_for(|| client(&fixture, &["status"]).0 == 0);
-    wait_until_online(&mut window);
     click(&mut window, "Try again");
     wait_for_state(&mut window, &fixture, |state| state.runs["apply"].is_done());
     wait_for_text(&mut window, "Codex could not finish");
@@ -430,20 +451,27 @@ fn people_can_add_and_move_handoffs() {
         "Check the usage guide",
         "Read it as a beginner.",
     );
+    pick(&mut window, "Model", "small");
     click(&mut window, "Codex");
+    pick(&mut window, "Model", "large");
+    pick(&mut window, "Effort", "medium");
     click(&mut window, "After other handoffs");
     click(&mut window, "Pick on the timeline");
     wait_for_text(&mut window, "What has to be done before");
     click(&mut window, "Write the usage guide");
-    wait_for_text(&mut window, "It starts after");
-    click(&mut window, "Check that work");
+    wait_for_text(&mut window, "It starts once");
     picture(&mut window, "picking");
     click(&mut window, "Add to the queue");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 3);
     let check = saved(&fixture).runs["check-the-usage-guide"].clone();
     assert_eq!(check.after, ["guide"]);
-    assert_eq!(check.tasks[0].spec.reviews.as_deref(), Some("guide/a"));
+    assert_eq!(check.tasks[0].spec.reviews, None);
     assert_eq!(check.tasks[0].spec.provider, "codex");
+    assert_eq!(check.tasks[0].choice.to_string(), "large, medium effort");
+
+    // The name of another handoff leads to it.
+    click(&mut window, "\u{201c}Write the usage guide\u{201d}");
+    click(&mut window, "Back to alpha");
 
     // Two in the morning is always ahead of the clock of the simulation, whatever the time zone.
     add(&mut window, "Update the packages", "Only the small ones.");
@@ -500,11 +528,14 @@ fn people_can_add_and_move_handoffs() {
         " Really.",
     );
     click(&mut window, "As soon as possible");
+    pick(&mut window, "Model", "small");
     click(&mut window, "Save");
     wait_for_state(&mut window, &fixture, |state| {
         let run = &state.runs["update-the-packages"];
         run.start_at.is_none() && run.tasks[0].spec.brief.contains("Really.")
     });
+    let packages = saved(&fixture).runs["update-the-packages"].clone();
+    assert_eq!(packages.tasks[0].choice.model.as_deref(), Some("small"));
 
     // A whole handoff in the description brings everything with it, and still needs a yes.
     click(&mut window, "Add a handoff");
@@ -522,17 +553,20 @@ fn people_can_add_and_move_handoffs() {
     wait_for_state(&mut window, &fixture, |state| state.runs["guide"].is_done());
     click(&mut window, "List");
     wait_for_text(&mut window, "Finished");
-    add(&mut window, "Look again", "Read it once more.");
-    click(&mut window, "After other handoffs");
-    click(&mut window, "Pick on the timeline");
+    window.set_size(egui::vec2(1280.0, 1500.0));
     click(&mut window, "Write the usage guide");
-    picture(&mut window, "picking-finished");
-    click(&mut window, "Check that work");
+    picture(&mut window, "neighbors");
+    click(&mut window, "Check this work");
+    wait_for_text(&mut window, "It only reads");
+    picture(&mut window, "check");
     click(&mut window, "Add to the queue");
-    wait_for_state(&mut window, &fixture, |state| {
-        let run = state.runs.get("look-again");
-        run.is_some_and(|run| run.tasks[0].spec.reviews.as_deref() == Some("guide/a"))
-    });
+    let id = "check-write-the-usage-guide";
+    wait_for_state(&mut window, &fixture, |state| state.runs.contains_key(id));
+    let task = saved(&fixture).runs[id].tasks[0].clone();
+    assert_eq!(task.spec.reviews.as_deref(), Some("guide/a"));
+    assert_eq!(task.spec.provider, "codex");
+    let writes = |space: &ettin::model::Workspace| space.access == ettin::model::Access::Write;
+    assert!(!task.spec.workspaces.iter().any(writes));
     stop(&mut window, server);
 }
 
@@ -613,7 +647,7 @@ fn first_start_writes_the_settings() {
 
     let folder = fixture.path("beta", "code");
     click(&mut window, "+ Add a project");
-    wait_for_text(&mut window, "Name in handoffs");
+    wait_for_text(&mut window, "Add a project");
     window.get_by_label("Folder").focus();
     window.run_steps(2);
     window
@@ -622,7 +656,7 @@ fn first_start_writes_the_settings() {
     window.run_steps(3);
     picture(&mut window, "project");
     click(&mut window, "Add");
-    wait_for_text(&mut window, "Handoffs can use 'code' now.");
+    wait_for_text(&mut window, "code is ready. Add a first handoff");
     let project = fixture.home.project("code").unwrap();
     assert_eq!(project.workspaces["code"], folder);
 }
@@ -659,11 +693,21 @@ fn settings_can_be_switched() {
         projects.get(name).is_some_and(|project| project.automatic)
     };
     click(&mut window, "beta");
-    click(&mut window, "Project settings");
+    menu(&mut window, "beta", "Project settings");
     choose_automatic(&mut window);
     common::wait_for(|| automatic("beta"));
     assert!(!automatic("alpha"));
     wait_for_text(&mut window, "start by themselves from now on");
+
+    // The same choice is there while a project is added. The page behind must not have it too.
+    click(&mut window, "alpha");
+    click(&mut window, "+ Add a project");
+    let folder = fixture.path("beta", "code").display().to_string();
+    type_into(&mut window, Role::TextInput, "Folder", &folder);
+    choose_automatic(&mut window);
+    click(&mut window, "Add");
+    wait_for_text(&mut window, "code is ready. Add a first handoff");
+    assert!(automatic("code"));
 
     // A run of that project needs nobody.
     let file = fixture.path("beta", "handoff.toml");
@@ -693,7 +737,7 @@ fn automatic_start_can_be_taken_back() {
     let server = serve(&fixture);
     let mut window = open(&fixture);
     click(&mut window, "beta");
-    click(&mut window, "Project settings");
+    menu(&mut window, "beta", "Project settings");
     for wanted in [true, false, true, false] {
         choose_automatic(&mut window);
         common::wait_for(|| {
@@ -757,7 +801,7 @@ fn projects_can_be_grouped_and_removed() {
     let mut window = open(&fixture);
     let group = |name: &str| saved(&fixture).projects.get(name)?.group.clone();
     click(&mut window, "beta");
-    click(&mut window, "Project settings");
+    menu(&mut window, "beta", "Project settings");
     type_into(&mut window, Role::TextInput, "New group", "Games");
     click(&mut window, "Create");
     common::wait_for(|| group("beta").as_deref() == Some("Games"));
@@ -773,7 +817,7 @@ fn projects_can_be_grouped_and_removed() {
     window.get_by_role_and_label(Role::Button, "beta");
 
     click(&mut window, "alpha");
-    click(&mut window, "Project settings");
+    menu(&mut window, "alpha", "Project settings");
     // The side bar has the same word as a heading.
     let choice = window.get_by_role_and_label(Role::Button, "Games");
     choice.click();
@@ -813,23 +857,15 @@ fn a_right_click_opens_the_menu_of_a_project() {
     let server = serve(&fixture);
     let mut window = open(&fixture);
     wait_for_text(&mut window, "1 working");
-    let menu = |window: &mut Harness<'_, Dashboard>, choice: &str| {
-        let row = window.get_by_role_and_label(Role::Button, "alpha");
-        row.click_secondary();
-        window.run_steps(3);
-        wait_for_text(window, choice);
-        picture(window, "menu");
-        click(window, choice);
-    };
     click(&mut window, "beta");
-    menu(&mut window, "Open its settings");
+    menu(&mut window, "alpha", "Project settings");
     wait_for_text(&mut window, "Settings of alpha");
-    menu(&mut window, "Stop the project");
+    menu(&mut window, "alpha", "Stop the project");
     wait_for_state(&mut window, &fixture, |state| {
         let known = state.projects.get("alpha");
         known.is_some_and(|project| project.stopped)
     });
-    menu(&mut window, "Remove it from ettin");
+    menu(&mut window, "alpha", "Remove it from ettin");
     wait_for_text(&mut window, "An agent is working in it right now");
     picture(&mut window, "remove-busy");
     click(&mut window, "Remove it");
@@ -920,6 +956,7 @@ fn buttons_keep_their_size() {
     let server = serve(&fixture);
     let mut window = open(&fixture);
     wait_for_text(&mut window, "Can these 2 handoffs start?");
+    window.set_size(egui::vec2(1280.0, 1300.0));
     let places = |window: &Harness<'_, Dashboard>| {
         let buttons = window.query_all_by_role(Role::Button);
         buttons.map(|button| button.rect()).collect::<Vec<_>>()

@@ -116,12 +116,7 @@ impl Dashboard {
                 });
             });
         });
-        ui.horizontal(|ui| {
-            if theme::link(ui, "Project settings").clicked() {
-                self.page = Page::Options;
-            }
-            self.note_stopped(ui, project);
-        });
+        self.note_stopped(ui, project);
         if !needs.is_empty() {
             let text = match needs.len() {
                 1 => "Something here needs you".to_owned(),
@@ -269,7 +264,9 @@ impl Dashboard {
             "Change"
         };
         let mood = if stuck { Mood::Asking } else { Mood::Asleep };
-        if self.show_row(ui, &task.spec.provider, mood, run, &text, word) {
+        let named = self.waits_for(run, task, now);
+        let row = (text.as_str(), named.as_slice());
+        if self.show_row(ui, &task.spec.provider, mood, run, row, word) {
             match word {
                 "Continue" => self.send(Request::Resume {
                     run: run.id.clone(),
@@ -291,19 +288,26 @@ impl Dashboard {
         } else {
             format!("{end}. {}", task.outcome)
         };
-        if self.show_row(ui, &task.spec.provider, Mood::Awake, run, &text, "See more") {
+        if self.show_row(
+            ui,
+            &task.spec.provider,
+            Mood::Awake,
+            run,
+            (&text, &[]),
+            "See more",
+        ) {
             self.open_handoff(&run.id);
         }
     }
 
-    /// Draws one line about `run`. Returns true if its action was clicked.
+    /// Draws one line about `run` with a text that names other runs. Returns true if its action was clicked.
     fn show_row(
         &mut self,
         ui: &mut Ui,
         provider: &str,
         mood: Mood,
         run: &Run,
-        text: &str,
+        (text, named): (&str, &[String]),
         action: &str,
     ) -> bool {
         theme::rule(ui);
@@ -328,7 +332,7 @@ impl Dashboard {
                             self.open_handoff(&run.id);
                         }
                     });
-                    ui.add(Label::new(text).truncate());
+                    self.show_mentions(ui, text, named, |piece| egui::RichText::new(piece));
                 });
                 clicked
             })

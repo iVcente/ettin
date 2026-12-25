@@ -1,7 +1,8 @@
 //! The adapter of Claude Code in its non-interactive mode.
 
 use super::{
-    Adapter, CHECK_TIMEOUT, Job, Session, Step, early_end, parse_result, schema, short_path, talk,
+    Adapter, CHECK_TIMEOUT, Job, Model, Session, Step, early_end, parse_result, schema, short_path,
+    talk,
 };
 use crate::host::Exit;
 use crate::model::{Access, Ending};
@@ -121,6 +122,14 @@ impl Adapter for Claude {
             judge_failure(&error, &last["api_error_status"], &limit, text.trim())
         });
         Session { ending, overage }
+    }
+
+    fn models(&self, _program: &Path) -> Vec<Model> {
+        // The program can't list them, but these names always mean the latest version.
+        let efforts = ["low", "medium", "high", "xhigh", "max"];
+        ["fable", "opus", "sonnet", "haiku"]
+            .map(|name| Model::new(name, &efforts))
+            .into()
     }
 
     fn read_steps(&self, line: &str) -> Vec<Step> {

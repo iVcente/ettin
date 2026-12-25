@@ -4,7 +4,7 @@ use super::{Command, Dashboard, Mood, theme};
 use egui::Ui;
 
 /// The steps of the explanation: who shows it, a title and a text.
-const STEPS: [(&str, Mood, &str, &str); 4] = [
+const STEPS: [(&str, Mood, &str, &str); 6] = [
     (
         "claude",
         Mood::Asking,
@@ -17,15 +17,31 @@ const STEPS: [(&str, Mood, &str, &str); 4] = [
         "codex",
         Mood::Busy,
         "An agent does it alone",
-        "ettin starts Claude Code or Codex with your subscription. Nobody has to watch. Each agent does \
-        one handoff at a time, and two agents never edit the same folder at once.",
+        "ettin starts Claude Code or Codex with your subscription. Nobody has to watch, and finished \
+        work waits for you in the list.",
+    ),
+    (
+        "claude",
+        Mood::Busy,
+        "Both can work at the same time",
+        "Claude and Codex each do one handoff at a time. They work side by side if they use different \
+        folders, for example in two projects. In the same folder one waits for the other, unless both \
+        only read.",
+    ),
+    (
+        "codex",
+        Mood::Asking,
+        "The handoff decides about the model",
+        "A model or an effort that is written in the handoff always wins. If it says nothing, ettin takes \
+        what you choose when you let it start, then what you chose when you set up ettin, and in the end \
+        the default of Claude Code or Codex.",
     ),
     (
         "codex",
         Mood::Awake,
         "Another one can check it",
-        "Add a second handoff after the first one and say that it checks the work. If it finds a problem, \
-        the work goes back once to be fixed.",
+        "Open a handoff and press \"Check this work\". That adds a second handoff, which only reads. If \
+        it finds a problem, the first one goes back once to be fixed.",
     ),
     (
         "claude",

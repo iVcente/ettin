@@ -63,6 +63,25 @@ pub struct Session {
     pub overage: Option<Option<Timestamp>>,
 }
 
+/// A model that a person can choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    /// The name in handoffs.
+    pub name: String,
+    /// The reasoning efforts that it knows, from low to high.
+    pub efforts: Vec<String>,
+}
+
+impl Model {
+    /// Returns the model called `name` with its `efforts`.
+    fn new(name: &str, efforts: &[&str]) -> Self {
+        Self {
+            name: name.to_owned(),
+            efforts: efforts.iter().map(|&effort| effort.to_owned()).collect(),
+        }
+    }
+}
+
 /// Something that an agent said or did during a session, for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -111,6 +130,10 @@ pub trait Adapter {
 
     /// Returns what a finished session did, given its output, its error output and its exit.
     fn read_session(&self, stream: &str, stderr: &str, exit: &Exit) -> Session;
+
+    /// Returns the models that a person can choose, without using any of them. It may take a moment,
+    /// and is empty if `program` doesn't tell.
+    fn models(&self, program: &Path) -> Vec<Model>;
 
     /// Returns what this line of the output says for people. Most lines say nothing.
     fn read_steps(&self, line: &str) -> Vec<Step>;

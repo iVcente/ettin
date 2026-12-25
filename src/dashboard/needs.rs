@@ -1,5 +1,6 @@
 //! The yellow page: what a project needs from a person, one thing at a time.
 
+use super::mentions::quoted;
 use super::{Command, Dashboard, Mood, Page, View, clock_time, name_of, plan, theme};
 use crate::engine::{self, Wait};
 use crate::ipc::Request;
@@ -171,9 +172,6 @@ impl Dashboard {
                 self.note_stopped(ui, project);
             }
             theme::from_right(ui, |ui| {
-                if theme::link(ui, "Project settings").clicked() {
-                    self.page = Page::Options;
-                }
                 if theme::link(ui, "Timeline").clicked() {
                     self.view = Some(View::Timeline);
                 }
@@ -241,8 +239,8 @@ impl Dashboard {
         let agent = name_of(&task.spec.provider);
         let label = match question {
             Some(question) => {
-                let about = format!("\u{201c}{}\u{201d} stopped with a question", run.title);
-                ui.label(theme::strong(about, 18.0));
+                let about = format!("{} stopped with a question", quoted(&run.title));
+                self.show_about(ui, &about, &run.id);
                 theme::headline(ui, question);
                 "Your answer".to_owned()
             }
@@ -296,6 +294,14 @@ impl Dashboard {
             if online && theme::link(ui, "Cancel this handoff").clicked() {
                 self.cancelling = Some(run_id.clone());
             }
+        });
+    }
+
+    /// Draws the line above a headline, which is `about` the run called `id`.
+    fn show_about(&mut self, ui: &mut Ui, about: &str, id: &str) {
+        let named = [id.to_owned()];
+        ui.horizontal_wrapped(|ui| {
+            self.show_mentions(ui, about, &named, |piece| theme::strong(piece, 18.0));
         });
     }
 
@@ -364,10 +370,8 @@ impl Dashboard {
             1 => String::new(),
             count => format!(", {} more wait", count - 1),
         };
-        ui.label(theme::strong(
-            format!("\u{201c}{}\u{201d} {what}{more}", run.title),
-            18.0,
-        ));
+        let about = format!("{} {what}{more}", quoted(&run.title));
+        self.show_about(ui, &about, &run.id);
         theme::headline(
             ui,
             &format!("{name} is out of credit until {}.", clock_time(until)),
@@ -405,10 +409,8 @@ impl Dashboard {
             return;
         };
         let hours = run.window_hours.unwrap_or_default();
-        ui.label(theme::strong(
-            format!("\u{201c}{}\u{201d} isn't finished", run.title),
-            18.0,
-        ));
+        let about = format!("{} isn't finished", quoted(&run.title));
+        self.show_about(ui, &about, &run.id);
         theme::headline(ui, &format!("Its {hours} hours are over."));
         self.beside_giant(ui);
         theme::note(
@@ -496,7 +498,8 @@ impl Dashboard {
             }
             ui.vertical(|ui| {
                 theme::title(ui, &run.title, 20.0);
-                theme::note(ui, self.about(run));
+                let about = self.about(run);
+                self.note_mentions(ui, &about, &run.after);
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -532,9 +535,17 @@ impl Dashboard {
                 .map(|task| (task.spec.id.clone(), task.choice.clone()))
                 .collect()
         });
+        let models = &self.models;
         for task in &run.tasks {
             theme::rule(ui);
-            plan::show_task(ui, task, choices.get_mut(&task.spec.id));
+            plan::show_task(
+                ui,
+                task,
+                choices.get_mut(&task.spec.id).map(|choice| {
+                    let models = models.get(&task.spec.provider);
+                    (choice, models.map_or(&[][..], Vec::as_slice))
+                }),
+            );
         }
     }
 
@@ -556,14 +567,12 @@ impl Dashboard {
         } else {
             format!("may edit {}", folders.join(", "))
         };
-        let after: Vec<String> = run.after.iter().map(|id| self.title_of(id)).collect();
+        let after = run.after.iter().map(|id| quoted(&self.title_of(id)));
+        let after: Vec<String> = after.collect();
         let after = if after.is_empty() {
             String::new()
         } else {
-            format!(
-                " Starts after \u{201c}{}\u{201d}.",
-                after.join("\u{201d}, \u{201c}")
-            )
+            format!(" Starts after {}.", after.join(", "))
         };
         let by = &run.submitted_by;
         format!("{}, {may}. Added by {by}.{after}", agents.join(" and "))

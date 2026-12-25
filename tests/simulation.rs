@@ -12,7 +12,7 @@ use ettin::claim::{self, Claim};
 use ettin::engine::{self, Arrangement, Wait};
 use ettin::host;
 use ettin::ipc::{ErrorCode, Reply, Request};
-use ettin::model::{Machine, Phase, TaskStatus};
+use ettin::model::{Machine, ModelChoice, Phase, TaskStatus};
 use ettin::process;
 use ettin::scheduler::{Scheduler, SchedulerError};
 use std::fs;
@@ -417,10 +417,16 @@ fn the_queue_can_be_reordered() {
         run: run.to_owned(),
         title: "New name".to_owned(),
         brief: "New words.".to_owned(),
+        choice: Some(ModelChoice {
+            model: Some("small".to_owned()),
+            effort: None,
+        }),
     };
     let reply = request(&mut scheduler, revise("two"));
     assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
-    assert_eq!(find(&scheduler, "two", "a").spec.brief, "New words.");
+    let revised = find(&scheduler, "two", "a");
+    assert_eq!(revised.spec.brief, "New words.");
+    assert_eq!(revised.choice.model.as_deref(), Some("small"));
     let mut queue: Vec<_> = scheduler.state().runs.values().collect();
     queue.sort_by_key(|run| run.place());
     assert!(queue.iter().map(|run| &run.id).eq(["three", "one", "two"]));

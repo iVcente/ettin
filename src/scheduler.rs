@@ -672,10 +672,19 @@ impl Scheduler {
                 )
             }
             // The pipe only lets the dashboard through with this one.
-            Request::Revise { run, title, brief } => {
+            Request::Revise {
+                run,
+                title,
+                brief,
+                choice,
+            } => {
+                let task = self.state.runs.get(&run).and_then(|run| run.tasks.first());
+                let known = task.and_then(|task| self.settings.providers.get(&task.spec.provider));
+                let default = known.map(Provider::default_choice).unwrap_or_default();
+                let choice = choice.map(|choice| (choice, default));
                 let message = format!("Handoff '{run}' is changed.");
                 (
-                    self.commit(|state| engine::revise(state, &run, &title, &brief))?,
+                    self.commit(|state| engine::revise(state, &run, &title, &brief, choice))?,
                     message,
                 )
             }

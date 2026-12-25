@@ -1,14 +1,18 @@
 //! The form for a new handoff, which also changes one that hasn't started.
 
+use super::mentions::quoted;
 use super::project::color_of;
+use super::setup::{choose_effort, choose_model};
 use super::timeline::{Click, Extra};
 use super::{Command, Dashboard, Mood, Page, clock_time, name_of, theme};
 use crate::engine::Arrangement;
 use crate::handoff;
 use crate::ipc::Request;
-use crate::model::Run;
+use crate::model::{ModelChoice, Run};
 use crate::setup::Wish;
-use egui::{Align2, CentralPanel, Frame, Margin, ScrollArea, Stroke, TextEdit, Ui, vec2};
+use egui::{
+    Align, Align2, CentralPanel, Frame, Layout, Margin, ScrollArea, Stroke, TextEdit, Ui, vec2,
+};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -56,8 +60,12 @@ pub(super) struct Form {
     when: When,
     /// The runs that come first.
     pub(super) after: Vec<String>,
-    /// Whether it checks the only run that comes first.
-    checks: bool,
+    /// The run that comes first and whose work it checks, if it does.
+    checks: Option<String>,
+    /// The model, as far as it isn't the usual one.
+    choice: ModelChoice,
+    /// The choice of the model before anything was changed.
+    old_choice: ModelChoice,
     /// The day it starts, counted from today.
     day: usize,
     /// The time of that day.
@@ -125,7 +133,9 @@ impl Dashboard {
             provider: self.options.providers.first().cloned().unwrap_or_default(),
             when: When::Soon,
             after: Vec::new(),
-            checks: false,
+            checks: None,
+            choice: ModelChoice::default(),
+            old_choice: ModelChoice::default(),
             day: 0,
             time: "23:00".to_owned(),
             picking: false,
@@ -133,6 +143,31 @@ impl Dashboard {
             saving: false,
         });
         self.page = Page::Form;
+    }
+
+    /// Opens the form for a new handoff that checks the work of `run`.
+    pub(super) fn open_check(&mut self, run: &Run) {
+        let Some(task) = run.tasks.last() else {
+            return;
+        };
+        self.open_form(&run.project);
+        let mut providers = self.options.providers.iter();
+        let other = providers.find(|name| **name != task.spec.provider);
+        let other = other.unwrap_or(&task.spec.provider).clone();
+        if let Some(form) = &mut self.form {
+            form.title = format!("Check: {}", run.title);
+            form.brief = format!(
+                "Check the work of the handoff \"{}\". Look at the files, compare them with its \
+                instructions below, and report everything that is wrong or missing. Change nothing.\n\n\
+                ## Its instructions\n\n{}",
+                run.title,
+                task.spec.brief.trim()
+            );
+            form.provider = other;
+            form.when = When::After;
+            form.after = vec![run.id.clone()];
+            form.checks = Some(run.id.clone());
+        }
     }
 
     /// Opens the form for `run`, or everything about it if it has started.
@@ -158,6 +193,20 @@ impl Dashboard {
             checks(id.as_str()) || !self.state.runs.get(*id).is_some_and(Run::is_done)
         };
         let after: Vec<String> = run.after.iter().filter(open).cloned().collect();
+        let default = self.options.defaults.get(&task.spec.provider);
+        let default = default.cloned().unwrap_or_default();
+        let choice = ModelChoice {
+            model: task
+                .choice
+                .model
+                .clone()
+                .filter(|own| default.model.as_ref() != Some(own)),
+            effort: task
+                .choice
+                .effort
+                .clone()
+                .filter(|own| default.effort.as_ref() != Some(own)),
+        };
         self.form = Some(Form {
             run: Some(run.id.clone()),
             tasks: run.tasks.len(),
@@ -172,7 +221,9 @@ impl Dashboard {
             } else {
                 When::After
             },
-            checks: after.iter().any(|id| checks(id)),
+            checks: after.iter().find(|id| checks(id)).cloned(),
+            old_choice: choice.clone(),
+            choice,
             after,
             day: day.unwrap_or_default(),
             time: start.map_or_else(|| "23:00".to_owned(), clock_time),
@@ -256,7 +307,7 @@ impl Dashboard {
         } else {
             form.missing(now)
         };
-        let picks = form.when == When::After && whole.is_none();
+        let picks = form.when == When::After && form.checks.is_none() && whole.is_none();
         let ready = missing.is_none() && self.is_online() && !form.saving;
         let mut open = true;
         ui.horizontal(|ui| {
@@ -295,12 +346,28 @@ impl Dashboard {
             let providers = self.options.providers.clone();
             ui.columns(providers.len().max(1), |columns| {
                 for (ui, provider) in columns.iter_mut().zip(&providers) {
-                    if self.show_agent_choice(ui, provider, form.provider == *provider) {
+                    let chosen = form.provider == *provider;
+                    if self.show_agent_choice(ui, provider, chosen) && !chosen {
                         form.provider.clone_from(provider);
+                        // A model belongs to one agent.
+                        form.choice = ModelChoice::default();
                     }
                 }
             });
+            ui.add_space(4.0);
+            self.show_model_choice(ui, form);
             ui.add_space(16.0);
+        }
+        if let Some(checked) = &form.checks {
+            ui.label(theme::strong("When?", 19.0));
+            let text = format!(
+                "Once {} is done. It only reads. If it finds a problem, that work goes back once to be \
+                fixed.",
+                quoted(&self.title_of(checked))
+            );
+            // Columns stretch every line of a text otherwise.
+            ui.with_layout(Layout::top_down(Align::Min), |ui| theme::note(ui, text));
+            return;
         }
         ui.label(theme::strong("When?", 19.0));
         let after = match form.after.as_slice() {
@@ -349,6 +416,30 @@ impl Dashboard {
                 ui.add(field.desired_width(80.0)).labelled_by(label.id);
             });
         }
+    }
+
+    /// Draws the choice of a model and an effort for the chosen agent.
+    fn show_model_choice(&self, ui: &mut Ui, form: &mut Form) {
+        let models = self.models.get(&form.provider);
+        let models = models.map_or(&[][..], Vec::as_slice);
+        let default = self.options.defaults.get(&form.provider);
+        let own = |known: Option<&String>| match known {
+            Some(name) => format!("Default ({name})"),
+            None => "Default".to_owned(),
+        };
+        let model = own(default.and_then(|known| known.model.as_ref()));
+        let effort = own(default.and_then(|known| known.effort.as_ref()));
+        ui.columns(2, |columns| {
+            for ui in columns.iter_mut() {
+                ui.spacing_mut().interact_size.y = ROW;
+            }
+            let [left, right] = columns else {
+                return;
+            };
+            let key = &form.provider;
+            choose_model(left, key, &model, models, &mut form.choice);
+            choose_effort(right, key, &effort, models, &mut form.choice);
+        });
     }
 
     /// Draws the button that picks `provider`. Returns true if it was clicked.
@@ -402,7 +493,6 @@ impl Dashboard {
                         Some(index) => drop(form.after.remove(index)),
                         None => form.after.push(id),
                     }
-                    form.checks &= form.after.len() == 1;
                 }
                 let below = Frame::new().inner_margin(Margin::symmetric(44, 24));
                 below.show(ui, |ui| self.show_picked(ui, form, now));
@@ -421,7 +511,7 @@ impl Dashboard {
         let text = if names.is_empty() {
             "Click the handoffs that come first.".to_owned()
         } else {
-            format!("It starts after {}.", names.join(" and "))
+            format!("It starts once {} is done.", names.join(" and "))
         };
         theme::title(ui, text, 26.0);
         theme::note(
@@ -429,23 +519,6 @@ impl Dashboard {
             "Click a handoff to add it or take it away. Yellow ones come first.",
         );
         ui.add_space(8.0);
-        if names.len() == 1 && form.tasks == 1 {
-            ui.label(theme::strong("What should it do then?", 19.0));
-            ui.columns(
-                if ui.available_width() > 640.0 { 2 } else { 1 },
-                |columns| {
-                    let build = "Starts once that work is done, and may change files.";
-                    if theme::option(&mut columns[0], "Go on from there", build, !form.checks) {
-                        form.checks = false;
-                    }
-                    let check = "Only reads. A problem sends that work back once.";
-                    let last = columns.last_mut().expect("there is at least one column");
-                    if theme::option(last, "Check that work", check, form.checks) {
-                        form.checks = true;
-                    }
-                },
-            );
-        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let text = if form.run.is_some() {
@@ -475,8 +548,7 @@ impl Dashboard {
             When::After => form.after.clone(),
             When::Soon | When::At => Vec::new(),
         };
-        let checked = after.first().filter(|_| form.checks && after.len() == 1);
-        let checked = checked.cloned();
+        let checked = form.checks.clone();
         let (title, brief) = (form.title.trim().to_owned(), form.brief.trim().to_owned());
         form.saving = true;
         let Some(id) = &form.run else {
@@ -492,6 +564,7 @@ impl Dashboard {
                 after,
                 start_at,
                 checks: checked.and_then(last),
+                choice: form.choice.clone(),
             }));
             return;
         };
@@ -499,19 +572,23 @@ impl Dashboard {
         if let Some(run) = self.state.runs.get(id)
             && let [task] = run.tasks.as_slice()
         {
-            if run.title != title || task.spec.brief != brief {
-                requests.push(Request::Revise {
-                    run: id.clone(),
-                    title,
-                    brief,
-                });
-            }
-            if task.spec.provider != form.provider {
-                self.choices.remove(id);
+            let moves = task.spec.provider != form.provider;
+            if moves {
                 requests.push(Request::HandOver {
                     run: id.clone(),
                     task: task.spec.id.clone(),
                     provider: form.provider.clone(),
+                });
+            }
+            // Another agent starts with its usual model, so this has to come after that.
+            let chooses = moves || form.choice != form.old_choice;
+            if chooses || run.title != title || task.spec.brief != brief {
+                self.choices.remove(id);
+                requests.push(Request::Revise {
+                    run: id.clone(),
+                    title,
+                    brief,
+                    choice: chooses.then(|| form.choice.clone()),
                 });
             }
         }

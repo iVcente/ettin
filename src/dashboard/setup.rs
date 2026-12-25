@@ -1,6 +1,7 @@
 //! The first start and the dialog that adds a project.
 
 use super::{Command, Dashboard, theme};
+use crate::adapter::Model;
 use crate::model::ModelChoice;
 use crate::setup::{self, Agent, Choice};
 use egui::{Id, Label, Modal, TextEdit, Ui};
@@ -11,7 +12,7 @@ use std::thread;
 use theme::Tone;
 
 /// Returns what to show for a choice that is left to the agent program of `provider`.
-fn own_default(provider: &str) -> String {
+pub(super) fn own_default(provider: &str) -> String {
     format!("{}'s default", setup::title(provider))
 }
 
@@ -70,6 +71,8 @@ pub(super) struct ProjectDialog {
     id: String,
     /// The ID that was suggested last, to notice when a person has changed it.
     suggested: String,
+    /// Whether handoffs of agents start without asking.
+    automatic: bool,
     /// Where the chosen folder arrives while the system dialog is open.
     picked: Option<Receiver<Option<PathBuf>>>,
 }
@@ -158,10 +161,16 @@ impl Dashboard {
                     dialog.picked = Some(pick_folder());
                 }
             });
-            let label = ui.label(theme::strong("Name in handoffs", 17.0));
+            let label = ui.label(theme::strong("Name", 17.0));
             ui.add(theme::field(TextEdit::singleline(&mut dialog.id)).desired_width(360.0))
                 .labelled_by(label.id);
-            theme::note(ui, "Agents can then work in this folder, but only after you say yes. Add the commands that prove their work to the project file afterwards.");
+            ui.add_space(6.0);
+            let hint = "Whatever an agent adds here starts right away. Otherwise it waits for your OK. You can \
+                change this later.";
+            let title = "Start new handoffs without asking";
+            if let Some(automatic) = theme::switch(ui, title, hint, dialog.automatic) {
+                dialog.automatic = automatic;
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let ready = !dialog.folder.trim().is_empty() && !dialog.id.is_empty();
@@ -180,9 +189,14 @@ impl Dashboard {
         }
         if let Some(confirmed) = decided {
             let (id, folder) = (dialog.id.clone(), PathBuf::from(dialog.folder.trim()));
+            let automatic = dialog.automatic;
             self.adding = None;
             if confirmed {
-                self.command(Command::AddProject { id, folder });
+                self.command(Command::AddProject {
+                    id,
+                    folder,
+                    automatic,
+                });
             }
         }
     }
@@ -214,52 +228,85 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
         return;
     }
     let provider = row.agent.provider;
-    ui.horizontal(|ui| {
-        choose_model(ui, provider, provider, &mut row.choice.model);
-        ui.add_space(12.0);
-        choose_effort(ui, provider, provider, &mut row.choice.effort);
-    });
     let own = own_default(provider);
+    ui.horizontal(|ui| {
+        let models = &row.agent.models;
+        choose_model(ui, provider, &own, models, &mut row.choice);
+        ui.add_space(12.0);
+        choose_effort(ui, provider, &own, models, &mut row.choice);
+    });
     let hint = format!("With \"{own}\", the program uses its own settings.");
     theme::note(ui, hint);
 }
 
-/// Draws the choice of a model for an agent. The `key` tells several of them apart.
-pub(super) fn choose_model(ui: &mut Ui, provider: &str, key: &str, model: &mut Option<String>) {
-    // Only the short names of Claude stay valid. For others a person has to type one.
-    if provider == "claude" {
-        let models = ["fable", "opus", "sonnet", "haiku"];
-        return choose(ui, "Model", provider, key, model, &models);
+/// Draws the choice of a model out of `models`. The `key` tells several of them apart, and `own` is
+/// what to show while nothing is chosen.
+pub(super) fn choose_model(
+    ui: &mut Ui,
+    key: &str,
+    own: &str,
+    models: &[Model],
+    choice: &mut ModelChoice,
+) {
+    if models.is_empty() {
+        // The agent didn't tell, for example because it is too old.
+        let label = ui.label(theme::strong("Model", 17.0));
+        let mut text = choice.model.clone().unwrap_or_default();
+        let field = theme::field(TextEdit::singleline(&mut text)).hint_text(own);
+        ui.add(field.desired_width(170.0)).labelled_by(label.id);
+        choice.model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+        return;
     }
-    let label = ui.label("Model");
-    let mut text = model.clone().unwrap_or_default();
-    let hint = own_default(provider);
-    let field = theme::field(TextEdit::singleline(&mut text)).hint_text(hint);
-    ui.add(field.desired_width(170.0)).labelled_by(label.id);
-    *model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    let names: Vec<&str> = models.iter().map(|model| model.name.as_str()).collect();
+    choose(ui, "Model", key, own, &mut choice.model, &names);
 }
 
-/// Draws the choice of a reasoning effort. The `key` tells several of them apart.
-pub(super) fn choose_effort(ui: &mut Ui, provider: &str, key: &str, effort: &mut Option<String>) {
-    let efforts = ["low", "medium", "high", "xhigh"];
-    choose(ui, "Effort", provider, key, effort, &efforts);
+/// Draws the choice of a reasoning effort that the chosen one of the `models` knows. The rest is like
+/// in [`choose_model`].
+pub(super) fn choose_effort(
+    ui: &mut Ui,
+    key: &str,
+    own: &str,
+    models: &[Model],
+    choice: &mut ModelChoice,
+) {
+    let chosen = models
+        .iter()
+        .find(|model| Some(&model.name) == choice.model.as_ref());
+    let efforts = match chosen.or(models.first()) {
+        Some(model) => model.efforts.iter().map(String::as_str).collect(),
+        None => vec!["low", "medium", "high", "xhigh"],
+    };
+    if chosen.is_some() {
+        choice.effort = choice
+            .effort
+            .take()
+            .filter(|effort| efforts.contains(&effort.as_str()));
+    }
+    choose(ui, "Effort", key, own, &mut choice.effort, &efforts);
 }
 
 /// Draws a list called `title` that sets `value` to one of `options`, or to nothing.
 fn choose(
     ui: &mut Ui,
     title: &str,
-    provider: &str,
     key: &str,
+    own: &str,
     value: &mut Option<String>,
     options: &[&str],
 ) {
-    let own = own_default(provider);
-    let label = ui.label(title);
-    let shown = value.clone().unwrap_or_else(|| own.clone());
+    let label = ui.label(theme::strong(title, 17.0));
+    let shown = value.clone().unwrap_or_else(|| own.to_owned());
+    let width = if ui.layout().is_horizontal() {
+        230.0
+    } else {
+        ui.available_width()
+    };
     let list = theme::list((title, key), &shown)
-        .width(190.0)
+        .width(width)
+        .truncate()
         .show_ui(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 34.0;
             ui.selectable_value(value, None, own);
             for option in options {
                 ui.selectable_value(value, Some((*option).to_owned()), *option);

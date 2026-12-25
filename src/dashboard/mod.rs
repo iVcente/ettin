@@ -10,6 +10,7 @@ mod detail;
 mod form;
 mod guide;
 mod markdown;
+mod mentions;
 mod needs;
 mod options;
 mod plan;
@@ -21,6 +22,7 @@ mod timeline;
 
 pub use backend::{Backend, Command, Connection, Programs};
 
+use crate::adapter::Model;
 use crate::clock::Clock;
 use crate::config::Home;
 use crate::engine::{self, Wait};
@@ -32,6 +34,7 @@ use egui::{Id, Modal, Panel, Popup, Response, ScrollArea, Sense, Ui, ViewportCom
 use form::Form;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use mentions::quoted;
 use setup::{ProjectDialog, SetupPage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -192,6 +195,8 @@ pub struct Dashboard {
     adding: Option<ProjectDialog>,
     /// What the settings show.
     options: Options,
+    /// The models of each provider, as far as they are known.
+    models: BTreeMap<String, Vec<Model>>,
     /// The way for others to call the window.
     caller: Caller,
     /// Where these calls arrive.
@@ -243,6 +248,7 @@ impl Dashboard {
             setup: SetupPage::default(),
             adding: None,
             options: Options::default(),
+            models: BTreeMap::new(),
             caller,
             calls,
             hidden: false,
@@ -319,6 +325,7 @@ impl Dashboard {
                 Update::Stage(stage) => self.stage = stage,
                 Update::NeedsSetup(needed) => self.needs_setup = needed,
                 Update::Options(options) => self.options = options,
+                Update::Models(models) => self.models = models,
                 Update::Agents(agents) => self.setup.receive(agents),
                 Update::Files(files) => self.files = files,
                 Update::Success(text) => self.notice = Some(Notice::new(text, false)),
@@ -460,8 +467,12 @@ impl Dashboard {
 
     /// Shows everything about the run called `id`.
     fn open_handoff(&mut self, id: &str) {
-        let run = self.state.runs.get(id);
-        self.task = run.and_then(current_task).map(|task| task.spec.id.clone());
+        let Some(run) = self.state.runs.get(id) else {
+            return;
+        };
+        self.task = current_task(run).map(|task| task.spec.id.clone());
+        // A link can lead to another project.
+        self.project = Some(run.project.clone());
         self.attempt = None;
         self.all_steps = false;
         self.page = Page::Handoff(id.to_owned());
@@ -524,7 +535,7 @@ impl Dashboard {
     fn with_titles(&self, text: &str) -> String {
         let runs = self.state.runs.values();
         runs.fold(text.to_owned(), |text, run| {
-            let title = format!("andoff \u{201c}{}\u{201d}", run.title);
+            let title = format!("andoff {}", quoted(&run.title));
             text.replace(&format!("andoff '{}'", run.id), &title)
         })
     }
@@ -534,6 +545,11 @@ impl Dashboard {
         let Some(notice) = &self.notice else {
             return;
         };
+        let runs = self.state.runs.keys();
+        let named = runs.filter(|id| notice.text.contains(&format!("andoff '{id}'")));
+        let named: Vec<String> = named.cloned().collect();
+        let text = self.with_titles(&notice.text);
+        let failed = notice.failed;
         let frame = egui::Frame::new()
             .fill(theme::PAPER)
             .inner_margin(egui::Margin::symmetric(24, 12));
@@ -541,16 +557,15 @@ impl Dashboard {
         let closed = bar.show(ui, |ui| {
             Tone::Paper.apply(ui);
             ui.horizontal(|ui| {
-                let color = if notice.failed {
-                    theme::RED
-                } else {
-                    theme::INK
-                };
-                let text = theme::strong(self.with_titles(&notice.text), 16.0).color(color);
+                let color = if failed { theme::RED } else { theme::INK };
                 let room = ui.available_width() - 90.0;
                 ui.scope(|ui| {
                     ui.set_max_width(room);
-                    ui.add(egui::Label::new(text).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        self.show_mentions(ui, &text, &named, |piece| {
+                            theme::strong(piece, 16.0).color(color)
+                        });
+                    });
                 });
                 theme::from_right(ui, |ui| theme::link(ui, "Close").clicked())
             })
@@ -769,17 +784,14 @@ impl Dashboard {
 
     /// Returns in a few words what `task` waits for.
     fn why(&self, run: &Run, task: &Task, now: Timestamp) -> String {
-        let quoted = |id: &str| {
-            let run = id.split('/').next().unwrap_or(id);
-            format!("\u{201c}{}\u{201d}", self.title_of(run))
-        };
+        let named = |id: &str| quoted(&self.title_of(id.split('/').next().unwrap_or(id)));
         match engine::waiting_reason(&self.state, run, task, now) {
             None => "Starts in a moment".to_owned(),
             Some(Wait::Approval) => "Waits for your OK".to_owned(),
             Some(Wait::Paused) => "On hold".to_owned(),
             Some(Wait::Cancelled) => "Cancelled".to_owned(),
             Some(Wait::ProjectStopped(project)) => format!("When you start {project}"),
-            Some(Wait::Run { run, .. }) => format!("After {}", quoted(&run)),
+            Some(Wait::Run { run, .. }) => format!("After {}", named(&run)),
             Some(Wait::Start(at)) => moment(at, now),
             Some(Wait::WindowClosed) => "Its time is over".to_owned(),
             Some(Wait::Dependency { task, .. }) => format!("After its step \u{201c}{task}\u{201d}"),
@@ -795,7 +807,7 @@ impl Dashboard {
                 format!("When {} is free", name_of(&provider))
             }
             Some(Wait::Workspace { holder, .. } | Wait::Machine { holder }) => {
-                format!("When {} is done", quoted(&holder))
+                format!("When {} is done", named(&holder))
             }
             Some(Wait::OutsideProgram(program)) => format!("When you close {program}"),
         }
@@ -846,7 +858,7 @@ fn project_menu(row: &Response, stopped: Option<bool>) -> Option<ProjectAction> 
                 action = Some(ProjectAction::Switch);
             }
         }
-        if theme::entry(ui, "Open its settings") {
+        if theme::entry(ui, "Project settings") {
             action = Some(ProjectAction::Settings);
         }
         if stopped.is_some() && theme::entry(ui, "Remove it from ettin") {

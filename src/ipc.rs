@@ -130,6 +130,9 @@ pub enum Request {
         title: String,
         /// The new instructions.
         brief: String,
+        /// The new choice of a model, or `None` to keep it.
+        #[serde(default)]
+        choice: Option<ModelChoice>,
     },
     /// Give a task that isn't done to another provider. Refused like an approval.
     HandOver {

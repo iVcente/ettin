@@ -1,7 +1,7 @@
 //! The adapter of the Codex command line in its non-interactive mode.
 
 use super::{
-    Adapter, CHECK_TIMEOUT, Job, Session, Step, early_end, parse_result, short_path, talk,
+    Adapter, CHECK_TIMEOUT, Job, Model, Session, Step, early_end, parse_result, short_path, talk,
 };
 use crate::host::{self, Exit};
 use crate::model::{Access, Ending};
@@ -12,12 +12,6 @@ use std::path::{Path, PathBuf};
 
 /// The package family of the ChatGPT app, which contains Codex.
 const APP: &str = "OpenAI.Codex_2p2nqsd0c76g0";
-
-/// The number of the request for the account.
-const ACCOUNT: u32 = 2;
-
-/// The number of the request for the usage limits.
-const LIMITS: u32 = 3;
 
 /// The adapter of Codex.
 pub(super) struct Codex;
@@ -89,26 +83,14 @@ impl Adapter for Codex {
     }
 
     fn preflight(&self, program: &Path) -> Result<(), Ending> {
-        let client = json!({"name": "ettin", "version": env!("CARGO_PKG_VERSION")});
-        let requests = [
-            json!({"id": 1, "method": "initialize", "params": {"clientInfo": client}}),
-            json!({"method": "initialized"}),
-            json!({"id": ACCOUNT, "method": "account/read", "params": {}}),
-            json!({"id": LIMITS, "method": "account/rateLimits/read", "params": null}),
-        ];
-        let input = requests.map(|request| format!("{request}\n")).concat();
-        let mut open = vec![ACCOUNT, LIMITS];
-        let lines = talk(program, &["app-server"], &input, |line| {
-            open.retain(|id| answer(line, *id).is_none());
-            open.is_empty()
-        })?;
-        let find = |id| {
-            lines
-                .iter()
-                .find_map(|line| answer(line, id))
-                .unwrap_or_default()
-        };
-        judge_account(&find(ACCOUNT), &find(LIMITS))
+        let [account, limits] = ask(
+            program,
+            [
+                ("account/read", json!({})),
+                ("account/rateLimits/read", Value::Null),
+            ],
+        )?;
+        judge_account(&account, &limits)
     }
 
     fn is_paid_overage(&self, _line: &str) -> bool {
@@ -145,6 +127,11 @@ impl Adapter for Codex {
             ending,
             overage: None,
         }
+    }
+
+    fn models(&self, program: &Path) -> Vec<Model> {
+        let answer = ask(program, [("model/list", json!({}))]);
+        answer.map_or_else(|_| Vec::new(), |[answer]| read_models(&answer))
     }
 
     fn read_steps(&self, line: &str) -> Vec<Step> {
@@ -211,6 +198,57 @@ fn text(value: &Value) -> String {
 fn answer(line: &str, id: u32) -> Option<Value> {
     let message: Value = serde_json::from_str(line).ok()?;
     (message["id"] == id && message.get("method").is_none()).then_some(message)
+}
+
+/// Asks `program` the `questions`, each with a method and its parameters, and returns the answers.
+/// One that never came is null.
+fn ask<const N: usize>(
+    program: &Path,
+    questions: [(&str, Value); N],
+) -> Result<[Value; N], Ending> {
+    let client = json!({"name": "ettin", "version": env!("CARGO_PKG_VERSION")});
+    let mut requests = vec![
+        json!({"id": 0, "method": "initialize", "params": {"clientInfo": client}}),
+        json!({"method": "initialized"}),
+    ];
+    let mut open = Vec::new();
+    for (id, (method, parameters)) in (1..).zip(&questions) {
+        requests.push(json!({"id": id, "method": method, "params": parameters}));
+        open.push(id);
+    }
+    let input: String = requests.iter().map(|line| format!("{line}\n")).collect();
+    let mut answers = [const { Value::Null }; N];
+    let ids = open.clone();
+    let lines = talk(program, &["app-server"], &input, |line| {
+        open.retain(|id| answer(line, *id).is_none());
+        open.is_empty()
+    })?;
+    for (id, own) in ids.into_iter().zip(&mut answers) {
+        *own = lines
+            .iter()
+            .find_map(|line| answer(line, id))
+            .unwrap_or_default();
+    }
+    Ok(answers)
+}
+
+/// Returns the models in the answer to `model/list`.
+fn read_models(answer: &Value) -> Vec<Model> {
+    let models = answer["result"]["data"].as_array();
+    let shown = models.into_iter().flatten();
+    let shown = shown.filter(|model| model["hidden"] != true);
+    shown
+        .filter_map(|model| {
+            let known = model["supportedReasoningEfforts"].as_array();
+            let known = known.into_iter().flatten();
+            let known: Vec<&str> = known
+                .filter_map(|effort| effort["reasoningEffort"].as_str())
+                // Higher ones start agents of their own or never end, which ettin can't watch.
+                .filter(|effort| ["low", "medium", "high", "xhigh", "max"].contains(effort))
+                .collect();
+            Some(Model::new(model["model"].as_str()?, &known))
+        })
+        .collect()
 }
 
 /// Decides whether a session may start, given the answers about the account and its limits.
@@ -315,6 +353,19 @@ fn judge_failure(message: &str) -> Ending {
 mod tests {
     use super::*;
     use crate::adapter::tests::{job, result};
+
+    /// Checks that hidden models and efforts that never end are left out.
+    #[test]
+    fn models_are_read() {
+        let effort = |name: &str| json!({"reasoningEffort": name});
+        let model = |name: &str, hidden: bool| {
+            let efforts = [effort("low"), effort("max"), effort("persistent")];
+            json!({"model": name, "hidden": hidden, "supportedReasoningEfforts": efforts})
+        };
+        let answer = json!({"result": {"data": [model("new", false), model("old", true)]}});
+        assert_eq!(read_models(&answer), [Model::new("new", &["low", "max"])]);
+        assert!(read_models(&Value::Null).is_empty());
+    }
 
     /// Reads a session that ended with this code.
     fn read(lines: &[Value], code: i32) -> Ending {

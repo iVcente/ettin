@@ -77,7 +77,7 @@ pub struct TaskSpec {
     /// The task whose work this one reviews, if it is a review. A task of an earlier run is written
     /// as `run/task`.
     pub reviews: Option<String>,
-    /// What the handoff says about the model. Nobody can change that.
+    /// What the handoff says about the model. It wins over every other choice.
     #[serde(default, skip_serializing_if = "ModelChoice::is_empty")]
     pub wanted: ModelChoice,
 }

@@ -490,15 +490,31 @@ fn reorder(state: &mut State, order: &[String]) {
 
 /// Changes the title of `run` and the instructions of its only task, as long as it wasn't started.
 ///
+/// A new `choice` of the model comes with what fills its gaps.
+///
 /// # Errors
 ///
-/// Returns an error if the run doesn't exist, was started or cancelled, or has several tasks.
-pub fn revise(state: &mut State, run: &str, title: &str, brief: &str) -> Result<(), EngineError> {
+/// Returns an error if the run doesn't exist, was started or cancelled, or has several tasks, or if
+/// the choice can't be used.
+pub fn revise(
+    state: &mut State,
+    run: &str,
+    title: &str,
+    brief: &str,
+    choice: Option<(ModelChoice, ModelChoice)>,
+) -> Result<(), EngineError> {
+    if let Some(problem) = choice.as_ref().and_then(|(wanted, _)| wanted.problem()) {
+        return Err(EngineError::BadChoice(problem));
+    }
     let run = unstarted_run_mut(state, run)?;
     let [task] = run.tasks.as_mut_slice() else {
         return Err(EngineError::SeveralTasks(run.id.clone()));
     };
     task.spec.brief = brief.to_owned();
+    if let Some((wanted, default)) = choice {
+        task.choice = wanted.or(&default);
+        task.spec.wanted = wanted;
+    }
     run.title = title.to_owned();
     Ok(())
 }

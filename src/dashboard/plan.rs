@@ -1,15 +1,17 @@
 //! The plan of a task: everything that an approval allows.
 
-use super::setup::{choose_effort, choose_model};
+use super::setup::{choose_effort, choose_model, own_default};
 use super::{markdown, name_of, sentence, theme};
+use crate::adapter::Model;
 use crate::model::{Access, Machine, ModelChoice, Task, TaskSpec};
 use egui::{Frame, Label, Margin, Ui};
 
 /// The room for the name of a fact on the left.
 const NAMES: f32 = 120.0;
 
-/// Draws what `task` is allowed to do, and lets a person change the `choice` that is still open.
-pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<&mut ModelChoice>) {
+/// Draws what `task` is allowed to do, and lets a person change the `choice` that is still open to
+/// one of the models.
+pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<(&mut ModelChoice, &[Model])>) {
     let spec = &task.spec;
     ui.set_width(ui.available_width());
     let machine = match spec.machine {
@@ -19,12 +21,12 @@ pub(super) fn show_task(ui: &mut Ui, task: &Task, choice: Option<&mut ModelChoic
     };
     let name = name_of(&spec.provider);
     match choice {
-        Some(choice) => {
+        Some((choice, models)) => {
             ui.label(theme::strong(
                 format!("{} with {name}{machine}", spec.id),
                 18.0,
             ));
-            show_choice(ui, spec, choice);
+            show_choice(ui, spec, choice, models);
         }
         None => fact(ui, "Model", |ui| {
             ui.add(Label::new(format!("{}{machine}", task.choice)).wrap());
@@ -79,14 +81,19 @@ fn fact(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
 }
 
 /// Draws the model and the effort of `spec`. What the handoff says is shown, but can't be changed.
-fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice) {
+fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice, models: &[Model]) {
+    let own = own_default(&spec.provider);
+    // What is written in the handoff decides which efforts there are.
+    if spec.wanted.model.is_some() {
+        choice.model.clone_from(&spec.wanted.model);
+    }
     ui.horizontal(|ui| {
         match &spec.wanted.model {
             Some(model) => {
                 ui.label("Model");
                 ui.label(model);
             }
-            None => choose_model(ui, &spec.provider, &spec.id, &mut choice.model),
+            None => choose_model(ui, &spec.id, &own, models, choice),
         }
         ui.add_space(12.0);
         match &spec.wanted.effort {
@@ -94,7 +101,7 @@ fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice) {
                 ui.label("Effort");
                 ui.label(effort);
             }
-            None => choose_effort(ui, &spec.provider, &spec.id, &mut choice.effort),
+            None => choose_effort(ui, &spec.id, &own, models, choice),
         }
         if !spec.wanted.is_empty() {
             theme::note(ui, "set by the handoff");

@@ -3,21 +3,21 @@
 //! It runs on its own thread, so the window never freezes. It only reads the database. Every change
 //! to a run is a request to the scheduler, like that of any other client.
 
-use crate::adapter::{self, Step};
-use crate::config::{Home, Preferences};
+use crate::adapter::{self, Model, Step};
+use crate::config::{Home, Preferences, Provider};
 use crate::desktop::Desktop;
 use crate::evidence::{self, CheckRecord};
 use crate::files;
 use crate::host;
 use crate::ipc::{self, Reply, Request};
-use crate::model::State;
+use crate::model::{ModelChoice, State};
 use crate::scheduler;
 use crate::setup::{self, Agent, Choice, Search, Wish};
 use crate::store::{Store, StoreError};
 use crate::update::{Installation, Package, UpdateError, Version};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -56,6 +56,8 @@ pub enum Command {
         id: String,
         /// Its folder.
         folder: PathBuf,
+        /// Whether handoffs of agents start without asking.
+        automatic: bool,
     },
     /// Open the folder with everything about the installation.
     OpenFolder,
@@ -153,6 +155,8 @@ pub struct Options {
     pub projects: Vec<String>,
     /// The names of all providers.
     pub providers: Vec<String>,
+    /// The model that each provider uses unless somebody says otherwise.
+    pub defaults: BTreeMap<String, ModelChoice>,
 }
 
 /// News for the window.
@@ -166,6 +170,8 @@ pub enum Update {
     NeedsSetup(bool),
     /// The settings or the projects changed.
     Options(Options),
+    /// The models of each provider are known.
+    Models(BTreeMap<String, Vec<Model>>),
     /// The search for agents ended.
     Agents(Vec<Agent>),
     /// The update got further.
@@ -348,16 +354,27 @@ impl Worker {
 
     /// Sends the options if they changed, and tells agents about ettin after the setup.
     fn refresh_options(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let settings = if self.needs_setup {
+            None
+        } else {
+            Some(self.home.settings()?)
+        };
+        let providers = settings
+            .map(|settings| settings.providers)
+            .unwrap_or_default();
+        let defaults = providers.iter();
+        let defaults = defaults.map(|(name, known)| (name.clone(), known.default_choice()));
         let options = Options {
             preferences: self.home.preferences()?,
             starts_with_windows: self.desktop.as_ref().map(Desktop::starts_with_windows),
             projects: self.home.projects(),
-            providers: if self.needs_setup {
-                Vec::new()
-            } else {
-                self.home.settings()?.providers.into_keys().collect()
-            },
+            defaults: defaults.collect(),
+            providers: providers.keys().cloned().collect(),
         };
+        let known = self.options.as_ref();
+        if known.is_none_or(|known| known.providers != options.providers) {
+            self.find_models(providers);
+        }
         let introduce = options.preferences.introduce_to_agents;
         if self.options.as_ref() != Some(&options) {
             self.options = Some(options.clone());
@@ -553,6 +570,21 @@ impl Worker {
         });
     }
 
+    /// Asks the agents for their models on another thread, since each may take a while to answer.
+    fn find_models(&self, providers: BTreeMap<String, Provider>) {
+        let (updates, wake) = (self.updates.clone(), Arc::clone(&self.wake));
+        thread::spawn(move || {
+            let look = |(name, known): (String, Provider)| {
+                let usual = || adapter::find_program(known.adapter);
+                let program = known.program.clone().or_else(usual).unwrap_or_default();
+                (name, adapter::adapter(known.adapter).models(&program))
+            };
+            // If the window is gone, nobody needs the result.
+            let _ = updates.send(Update::Models(providers.into_iter().map(look).collect()));
+            wake();
+        });
+    }
+
     /// Writes the first settings and starts the scheduler, which reads them only once.
     fn save_settings(&self, choices: &BTreeMap<String, Choice>) -> Result<String, String> {
         setup::write_settings(&self.home, choices).map_err(|error| error.to_string())?;
@@ -621,6 +653,29 @@ impl Worker {
         }
     }
 
+    /// Registers the project in `folder` as `id`, and lets handoffs start there if they may.
+    fn add_project(&self, id: String, folder: &Path, automatic: bool) -> Update {
+        if let Err(error) = setup::add_project(&self.home, &id, folder) {
+            return Update::Failure(error.to_string());
+        }
+        let project = id.clone();
+        let allowed = if automatic {
+            self.ask(&Request::SetAutomatic { project, automatic })
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let text = match allowed {
+            Ok(()) => {
+                format!("{id} is ready. Add a first handoff, or ask Claude or Codex to write one.")
+            }
+            Err(problem) => {
+                format!("{id} is ready, but its handoffs still ask before they start: {problem}")
+            }
+        };
+        Update::Added(id, Some(text))
+    }
+
     /// Adds the project and the handoffs for a first try.
     fn add_practice(&self) -> Result<Update, String> {
         setup::add_practice(&self.home).map_err(|error| error.to_string())?;
@@ -656,18 +711,11 @@ impl Worker {
                 Ok(text) => Update::Success(text),
                 Err(text) => Update::Failure(text),
             },
-            Command::AddProject { id, folder } => {
-                match setup::add_project(&self.home, &id, &folder) {
-                    Ok(file) => Update::Added(
-                        id.clone(),
-                        Some(format!(
-                            "Handoffs can use '{id}' now. Add the commands that prove its work to {}.",
-                            file.display()
-                        )),
-                    ),
-                    Err(error) => Update::Failure(error.to_string()),
-                }
-            }
+            Command::AddProject {
+                id,
+                folder,
+                automatic,
+            } => self.add_project(id, &folder, automatic),
             Command::OpenFolder => {
                 let opened = std::process::Command::new("explorer.exe")
                     .arg(self.home.path())

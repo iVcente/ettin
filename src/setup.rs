@@ -2,11 +2,11 @@
 //!
 //! Only the dashboard uses this. A command for it would let an agent widen its own access.
 
-use crate::adapter;
+use crate::adapter::{self, Model};
 use crate::config::{AdapterKind, Home, Project};
 use crate::files;
 use crate::handoff::{self, Handoff, HandoffTask};
-use crate::model::{Ending, Machine};
+use crate::model::{Ending, Machine, ModelChoice};
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -61,6 +61,8 @@ pub struct Agent {
     pub program: Option<PathBuf>,
     /// Why it can't work right now, if it can't.
     pub problem: Option<String>,
+    /// The models to choose from. Empty if they are not known.
+    pub models: Vec<Model>,
 }
 
 /// Looks for all agents and asks each about its account, without using a model.
@@ -77,10 +79,13 @@ pub fn find_agents(search: Search) -> Vec<Agent> {
                 Err(_) => Some("it gave no usable answer".to_owned()),
             },
         };
+        let usable = program.as_ref().filter(|_| problem.is_none());
+        let models = usable.map(|program| adapter::adapter(kind).models(program));
         Agent {
             provider,
             title,
             adapter: kind,
+            models: models.unwrap_or_default(),
             program,
             problem,
         }
@@ -199,6 +204,8 @@ pub struct Wish {
     pub start_at: Option<Timestamp>,
     /// The task whose work it checks, as `run/task`.
     pub checks: Option<String>,
+    /// The model, as far as the person chose one.
+    pub choice: ModelChoice,
 }
 
 impl Wish {
@@ -228,8 +235,8 @@ impl Wish {
             criteria: Vec::new(),
             checks: project.checks.keys().cloned().collect(),
             reviews: self.checks.clone(),
-            model: None,
-            effort: None,
+            model: self.choice.model.clone(),
+            effort: self.choice.effort.clone(),
         };
         Handoff {
             id,
@@ -292,6 +299,7 @@ pub fn practice(providers: &[String], id: impl Fn(&str) -> String) -> Vec<(Strin
         after: Vec::new(),
         start_at: None,
         checks: None,
+        choice: ModelChoice::default(),
     };
     let write = wish(
         "Write a poem about a giant",

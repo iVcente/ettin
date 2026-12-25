@@ -4,6 +4,7 @@
 //! Orange and blue belong to the agents. Pages about ettin itself are on pink.
 //! Every color has a named role here. No other module spells one out.
 
+use egui::emath::GuiRounding;
 use egui::epaint::text::{FontTweak, VariationCoords};
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, CursorIcon, FontData, FontFamily, FontId,
@@ -32,7 +33,7 @@ pub const LILAC: Color32 = Color32::from_rgb(0xDD, 0xCF, 0xFA);
 /// The background of pages about ettin itself.
 pub const PINK: Color32 = Color32::from_rgb(0xFF, 0xB8, 0xCE);
 /// Everything that belongs to Claude.
-pub const ORANGE: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x4E);
+pub const ORANGE: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x94);
 /// Everything that belongs to Codex.
 pub const SKY: Color32 = Color32::from_rgb(0xA9, 0xCD, 0xFF);
 /// Secondary text on [`INK`].
@@ -329,6 +330,11 @@ fn tint(ui: &Ui, area: Rect, round: u8, color: Color32) {
     ui.painter().rect_filled(area, round, color);
 }
 
+/// Tints the `area` of a word below the pointer.
+pub fn tint_text(ui: &Ui, area: Rect) {
+    tint(ui, area.expand2(vec2(3.0, 1.0)), 5, Tone::of(ui).text());
+}
+
 /// Draws an action that looks like an underlined word.
 pub fn link(ui: &mut Ui, text: &str) -> Response {
     let color = Tone::of(ui).text();
@@ -433,6 +439,8 @@ pub fn entry(ui: &mut Ui, text: &str) -> bool {
 ///
 /// It shows a triangle while that is `stopped`, and a square otherwise.
 pub fn switch_button(ui: &Ui, center: Pos2, name: &str, stopped: bool, color: Color32) -> Response {
+    // Between two pixels the square would be closer to one side of the circle.
+    let center = center.round_to_pixels(ui.pixels_per_point());
     let area = Rect::from_center_size(center, vec2(30.0, 30.0));
     let id = ui.scope_id().with(("switch", name));
     let response = ui.interact(area, id, egui::Sense::click());
@@ -448,7 +456,7 @@ pub fn switch_button(ui: &Ui, center: Pos2, name: &str, stopped: bool, color: Co
         let points = points.map(|point| center + point).to_vec();
         painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
     } else {
-        painter.rect_filled(Rect::from_center_size(center, vec2(9.0, 9.0)), 1, color);
+        painter.rect_filled(Rect::from_center_size(center, vec2(10.0, 10.0)), 1, color);
     }
     response
 }
@@ -463,6 +471,33 @@ pub fn arrow(ui: &Ui, center: Pos2, open: bool) {
     let points = points.map(|point| center + point).to_vec();
     let shape = egui::Shape::convex_polygon(points, FAINT, Stroke::NONE);
     ui.painter().add(shape);
+}
+
+/// Draws the title of a page with an arrow in front of it that goes back. The `hint` says where.
+/// Returns true if the arrow was clicked.
+pub fn title_with_back(ui: &mut Ui, text: impl Into<String>, size: f32, hint: &str) -> bool {
+    let shown = ui.horizontal_top(|ui| {
+        let (area, response) = ui.allocate_exact_size(vec2(32.0, 48.0), egui::Sense::click());
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint));
+        let color = Tone::of(ui).text();
+        let center = area.left_center() + vec2(12.0, 0.0);
+        let center = center.round_to_pixels(ui.pixels_per_point());
+        if response.hovered() || response.has_focus() {
+            let painter = ui.painter();
+            painter.circle_filled(center, 22.0, color.gamma_multiply(0.15));
+        }
+        let edge = Stroke::new(3.0, color);
+        let point = |x, y| center + vec2(x, y);
+        let head = vec![point(-2.0, -9.0), point(-11.0, 0.0), point(-2.0, 9.0)];
+        ui.painter().add(egui::Shape::line(head, edge));
+        let tail = [point(-10.0, 0.0), point(11.0, 0.0)];
+        ui.painter().line_segment(tail, edge);
+        ui.vertical(|ui| title(ui, text, size));
+        response.on_hover_text(hint).clicked()
+    });
+    shown.inner
 }
 
 /// Draws a line between rows.
@@ -541,6 +576,8 @@ pub fn install(context: &egui::Context) {
         // Selectable text would swallow the clicks on rows.
         style.interaction.selectable_labels = false;
         // Every hint takes the same time to appear, also right after another one.
+        // Menus and dialogs are there at once. Zero would leave their first picture empty.
+        style.animation_time = 0.001;
         style.interaction.tooltip_delay = 0.4;
         style.interaction.tooltip_grace_time = 0.0;
         style.interaction.show_tooltips_only_when_still = false;

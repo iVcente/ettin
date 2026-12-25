@@ -43,10 +43,12 @@ A night without you looks like this:
 
 - **A yellow page needs you**: an agent asks something, couldn't finish, ran out of credit, or a handoff wants to start. You can answer, retry, let the other agent finish, or accept the work as it is.
 - **A violet page doesn't.** It lists what is running, what comes next and what is finished, with attempts, checks, what the agent did and a report for each handoff.
-- **"Add a handoff"** asks for a name, a description, who does it and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too. One that comes after another can check its work and send it back once.
+- **"Add a handoff"** asks for a name, a description, who does it, with which model, and when: as soon as possible, after other handoffs or at a time. The description can be pasted or come from a file. A complete handoff in TOML works too.
+- **"Check this work"** on a handoff adds a second one that only reads and compares the result with the instructions. If it finds a problem, the work goes back once to be fixed.
+- **The model and the effort** come from the first of these that says something: the handoff, your choice when you let it start, `config.toml`, and the settings of Claude Code or Codex.
 - **The timeline** has a lane for each agent. Drag a handoff to change the order, the agent or the time. It shows the order, not how long something takes.
 
-**Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (agents keep working)" and "Quit and stop all agents". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
+**Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (keep agents working)" and "Quit (stop all agents)". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
 
 **Settings:**
 
@@ -57,9 +59,9 @@ A night without you looks like this:
 | Keep the computer awake while there is work | On |
 | Tell agents about ettin | On |
 
-**"Project settings" on the page of each project, or a right-click on its name,** has these:
+**A right-click on the name of a project** has "Project settings" with these:
 
-- **"Start new handoffs without asking"** is off at first, so every handoff waits for you. A handoff that you add in the window starts without another question.
+- **"Start new handoffs without asking"** is off at first, so every handoff waits for you. It can also be ticked while the project is added. A handoff that you add in the window starts without another question.
 - **A group** puts projects together in the side bar. A click on its name hides or shows them.
 - **"Remove"** stops the agents of the project and makes ettin forget it, its handoffs and their history. The real folder stays, and what ettin saved about the project moves to `removed`.
 

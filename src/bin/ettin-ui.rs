@@ -75,8 +75,8 @@ impl eframe::App for Program {
 fn add_to_tray(picture: &Icon, caller: &Caller) -> Result<TrayIcon, Box<dyn Error>> {
     let (open, quit, end) = (
         MenuItem::new("Open ettin", true, None),
-        MenuItem::new("Quit (agents keep working)", true, None),
-        MenuItem::new("Quit and stop all agents", true, None),
+        MenuItem::new("Quit (keep agents working)", true, None),
+        MenuItem::new("Quit (stop all agents)", true, None),
     );
     let menu = Menu::with_items(&[&open, &quit, &end])?;
     let (quit, end) = (quit.id().clone(), end.id().clone());
