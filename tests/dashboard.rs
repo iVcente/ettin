@@ -572,6 +572,11 @@ fn people_can_add_and_move_handoffs() {
         state.runs["update-the-packages"].start_at.is_none()
     });
 
+    // The timeline gets shorter when they end, which would move an open list away from the pointer.
+    wait_for_state(&mut window, &fixture, |state| {
+        let short = ["shorten-the-readme", "check-the-usage-guide"];
+        short.iter().all(|run| state.runs[*run].is_done())
+    });
     click(&mut window, "Update the packages");
     click(&mut window, "Change");
     type_into(
@@ -1529,5 +1534,64 @@ fn the_panel_stays_where_it_is() {
         open(&mut window, title);
         assert_eq!(places(&window), scrolled, "{title}");
     }
+    stop(&mut window, server);
+}
+
+/// Checks that the mouse wheel moves only what the pointer is on, also at both ends of the timeline.
+#[test]
+fn the_wheel_moves_what_is_below_it() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let long = task("a", "claude", "", "").replace("Do a.", &"Do a.\n\n".repeat(30));
+    for run in ["one", "two", "three", "four", "five", "six"] {
+        submit(&mut scheduler, &named(run, run, &long));
+        common::approve(&mut scheduler, run);
+        fixture.finish(&mut scheduler);
+        let later = fixture.clock.now() + jiff::SignedDuration::from_mins(1);
+        fixture.clock.advance_to(later);
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    window.get_by_role_and_label(Role::Button, "six").click();
+    window.run_steps(10);
+    let place = |window: &Harness<'_, Dashboard>| {
+        let clip = window.get_by_role_and_label(Role::Button, "one").rect().min;
+        let page = window.get_by_label("Add a time").rect().top();
+        (clip.x, page)
+    };
+    let wheel = |window: &mut Harness<'_, Dashboard>, at: egui::Pos2, way: f32| {
+        window.hover_at(at);
+        window.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, way),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        window.run_steps(30);
+    };
+    let (start, page) = place(&window);
+    // Beside the clips, there is only the timeline to move too.
+    for at in [egui::pos2(700.0, 230.0), egui::pos2(290.0, 230.0)] {
+        wheel(&mut window, at, 5000.0);
+        let (first, top) = place(&window);
+        assert!(first > start + 100.0, "{at}: {first} {start}");
+        assert_eq!(top, page, "{at}");
+        wheel(&mut window, at, 300.0);
+        assert_eq!(place(&window), (first, page), "{at}");
+        wheel(&mut window, at, -5000.0);
+        let (last, top) = place(&window);
+        assert!(last < first - 100.0, "{at}: {last} {first}");
+        assert_eq!(top, page, "{at}");
+        wheel(&mut window, at, -300.0);
+        assert_eq!(place(&window), (last, page), "{at}");
+    }
+    let (clip, _) = place(&window);
+    wheel(&mut window, egui::pos2(700.0, 700.0), -90.0);
+    let (after, top) = place(&window);
+    assert_eq!(after, clip);
+    assert!(top < page - 50.0, "{top} {page}");
     stop(&mut window, server);
 }

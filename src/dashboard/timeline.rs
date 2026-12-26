@@ -888,7 +888,25 @@ impl Dashboard {
             self.scroll.offset = shown.state.clamped_offset().x;
             shown.inner
         });
+        self.keep_wheel(ui, all, inside);
         click.or(found.inner)
+    }
+
+    /// Keeps the mouse wheel for the timeline while the pointer is on `all` of it.
+    ///
+    /// Its clips are `inside`, where they scroll by themselves until they are at the end. Without this,
+    /// the page would go on scrolling from there.
+    fn keep_wheel(&mut self, ui: &Ui, all: Rect, inside: Rect) {
+        if !ui.rect_contains_pointer(all) {
+            return;
+        }
+        let moved = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
+        let way = moved.x + moved.y;
+        if way != 0.0 && !ui.rect_contains_pointer(inside) {
+            let offset = self.scroll.wanted.unwrap_or(self.scroll.offset);
+            self.scroll.wanted = Some(offset - way);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Keeps the line for now, which is at `line`, where it was, also if more is in front of it by now.

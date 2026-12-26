@@ -57,9 +57,9 @@ const STEPS: [Step; 8] = [
         "claude",
         Mood::Awake,
         "The handoff decides about the model",
-        "A model or an effort that is written in the handoff always wins. If it says nothing, ettin takes \
-        what you choose when you let it start, then what you chose when you set up ettin, and in the end \
-        the default of Claude Code or Codex.",
+        "A model or an effort that is written in the handoff always wins. If it names none, you can choose \
+        one when you let it start. Otherwise it gets the default: the one in the file config.toml if there \
+        is one, or else whatever Claude Code or Codex is set to.",
     ),
     (
         "codex",
