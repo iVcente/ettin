@@ -6,7 +6,7 @@ A **controller** (you, Claude, Codex or a script) submits handoffs. A **worker**
 
 ## Status
 
-The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code and Codex have both fixed small bugs on throwaway projects, reviewed each other and sent work back. **Usage limits, long nights and big projects are only proven with simulated agents or not at all.**
+The scheduler, the command line and the dashboard work, proven with simulated agents. With the real agents, Claude Code and Codex have both fixed small bugs on throwaway projects and reviewed each other's work. **Usage limits, long nights and big projects are only proven with simulated agents or not at all.**
 
 ## Install
 
@@ -48,7 +48,7 @@ A night without you looks like this:
 - **"Add a time"** puts a line on the timeline. What you drag behind it waits until then.
 - **A click on a handoff** opens it below the timeline, with a tab for everything about it and one to change it as long as it hasn't started.
 - **The pause button** there puts it on hold in one of two ways: skip this one, so its row goes on without it, or stop the row here, so nothing behind it starts until you continue it. The timeline shows the first as an outline and the second with a wall behind it.
-- **The model and the effort** have to be chosen when you add a handoff. Agents are told to name both in the handoffs that they send. If one is missing there, you can still choose it when you let the handoff start, and otherwise the default of Claude Code or Codex counts.
+- **The model and the effort** have to be chosen when you add a handoff. Agents are told to name both in the handoffs that they send. If one is missing there, you can still choose it when you let the handoff start, and otherwise the default of Claude Code or Codex counts. A handoff that is moved to the other agent uses the default of that one, until you choose again.
 
 **Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (keep agents working)" and "Quit (stop all agents)". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
 
@@ -111,7 +111,7 @@ Everything is in the home folder:
 %LOCALAPPDATA%\ettin\
   app\                    the programs, replaced by updates
   config.toml             providers and limits
-  preferences.toml        the choices from the settings dialog
+  preferences.toml        the choices from the settings page
   ettin.db, scheduler.log the history and the log of the scheduler
   projects\<project>\
     project.toml          what handoffs may use
@@ -167,6 +167,7 @@ title = "Fix the loader"
 window_hours = 10            # optional, counted from the start of the first task
 after = ["example-000"]      # optional, runs that have to succeed first
 start_at = "2026-12-24T23:00" # optional, local time before which nothing starts
+parallel = true              # optional, starts without waiting for others that use the same agent or folder
 snapshot = ["code"]          # optional, saves the uncommitted state right before the run, to compare with
 documents = ["planning/loader.md"] # optional, copied into the run and readable by every task
 
@@ -177,20 +178,23 @@ brief = "What to do."
 write = ["code"]             # or read = [...]
 machine = "heavy"            # light, heavy or quiet
 criteria = ["loads-old-files"]
-model = "opus"               # the default of Claude Code or Codex if it is missing, like effort = "high"
+model = "opus"               # without it, the default of Claude Code or Codex counts
+effort = "high"              # the same
 checks = ["build"]
 
 [[task]]
 id = "review"
 provider = "codex"
 brief = "Review the fix and correct what is wrong."
+model = "MODEL"              # a name that Codex knows
+effort = "high"
 depends_on = ["fix"]
 write = ["code"]
 ```
 
 Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
 
-**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run. If nobody chooses one, ettin names none and the agent program uses its own settings, shown as "Claude Code's default" or "Codex's default". The same goes for the effort. The first approval fixes both. A `model` or an `effort` that an older version saved in `config.toml` is ignored. ettin can't check whether a model exists, so a wrong name fails when the task starts.
+**The model of a task** comes from the handoff if it names one. Otherwise you can choose it when you approve the run. If nobody chooses one, ettin names none and the agent program uses its own settings, shown as "Claude Code's default" or "Codex's default". The same goes for the effort. In a handoff with one task you can change both until it starts. A `model` or an `effort` that an older version saved in `config.toml` is ignored. ettin can't check whether a model exists, so a wrong name fails when the task starts.
 
 ## How it works
 
