@@ -25,10 +25,10 @@ pub fn render(home: &Home, state: &State, program: &str) -> String {
             line("- There are no providers yet. Ask the user to open ettin and set it up.".into());
         }
         Ok(settings) => {
-            for (name, provider) in &settings.providers {
-                let choice = provider.default_choice();
+            for name in settings.providers.keys() {
                 line(format!(
-                    "- Provider `{name}`, unless a handoff says otherwise: {choice}"
+                    "- Provider `{name}`. A task that names no model or no effort gets the default that \
+                    is set in this program itself."
                 ));
             }
         }

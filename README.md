@@ -48,7 +48,7 @@ A night without you looks like this:
 - **"Add a time"** puts a line on the timeline. What you drag behind it waits until then.
 - **A click on a handoff** opens it below the timeline, with a tab for everything about it and one to change it as long as it hasn't started.
 - **The pause button** there puts it on hold in one of two ways: skip this one, so its row goes on without it, or stop the row here, so nothing behind it starts until you continue it. The timeline shows the first as an outline and the second with a wall behind it.
-- **The model and the effort** come from the first of these that says something: the handoff, your choice when you let it start, `config.toml`, and the settings of Claude Code or Codex.
+- **The model and the effort** have to be chosen when you add a handoff. Agents are told to name both in the handoffs that they send. If one is missing there, you can still choose it when you let the handoff start, and otherwise the default of Claude Code or Codex counts.
 
 **Projects start and stop on their own.** The round button next to the name of a project stops or starts it. Stopping lets current work finish and starts nothing new there, while other projects go on. Opening the window turns ettin itself on. Closing it changes nothing, so agents keep working. With "Keep in tray when closed", the icon next to the clock has both "Quit (keep agents working)" and "Quit (stop all agents)". Work that was stopped like that goes on when ettin runs again. "Turn ettin off" in the settings ends everything once the current work is done.
 
@@ -128,7 +128,6 @@ It is outside of your projects on purpose. An agent that edits a project could o
 ```toml
 [providers.claude]
 adapter = "claude"
-model = "opus"               # optional default of its tasks, like effort
 
 [providers.codex]
 adapter = "codex"
@@ -178,7 +177,7 @@ brief = "What to do."
 write = ["code"]             # or read = [...]
 machine = "heavy"            # light, heavy or quiet
 criteria = ["loads-old-files"]
-model = "opus"               # optional, like effort = "high"
+model = "opus"               # the default of Claude Code or Codex if it is missing, like effort = "high"
 checks = ["build"]
 
 [[task]]
@@ -191,7 +190,7 @@ write = ["code"]
 
 Documents are copied when the handoff is submitted, so later edits don't change an approved plan. Submitting the same handoff twice finds the same run. A changed plan needs a new ID.
 
-**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run, and the settings decide what is chosen at first. If nobody chooses one, ettin names none and the agent program uses its own settings, shown as "Claude Code's default" or "Codex's default". The same goes for the effort. The first approval fixes both. ettin can't check whether a model exists, so a wrong name fails when the task starts.
+**The model of a task** comes from the handoff if it names one, and nobody can change that. Otherwise you can choose it when you approve the run. If nobody chooses one, ettin names none and the agent program uses its own settings, shown as "Claude Code's default" or "Codex's default". The same goes for the effort. The first approval fixes both. A `model` or an `effort` that an older version saved in `config.toml` is ignored. ettin can't check whether a model exists, so a wrong name fails when the task starts.
 
 ## How it works
 

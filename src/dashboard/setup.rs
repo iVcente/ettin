@@ -12,6 +12,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use theme::Tone;
 
+/// What a list shows while a person still has to choose something.
+const CHOOSE: &str = "Choose";
+
 /// Returns what to show for a choice that is left to the agent program of `provider`.
 pub(super) fn own_default(provider: &str) -> String {
     format!("{}'s default", setup::title(provider))
@@ -24,8 +27,6 @@ struct Row {
     agent: Agent,
     /// Whether to use it.
     wanted: bool,
-    /// The default model of its tasks.
-    choice: ModelChoice,
 }
 
 /// The state of the setup page.
@@ -43,7 +44,6 @@ impl SetupPage {
         let row = |agent: Agent| Row {
             wanted: agent.problem.is_none(),
             agent,
-            choice: ModelChoice::default(),
         };
         self.rows = Some(agents.into_iter().map(row).collect());
     }
@@ -54,8 +54,6 @@ impl SetupPage {
         rows.map(|row| {
             let choice = Choice {
                 adapter: row.agent.adapter,
-                model: row.choice.model.clone(),
-                effort: row.choice.effort.clone(),
             };
             (row.agent.provider.to_owned(), choice)
         })
@@ -213,7 +211,7 @@ fn pick_folder() -> Receiver<Option<PathBuf>> {
     receiver
 }
 
-/// Draws one agent with its choices.
+/// Draws one agent and whether to use it.
 fn show_agent(ui: &mut Ui, row: &mut Row) {
     ui.set_width(ui.available_width());
     let found = row.agent.program.is_some();
@@ -225,27 +223,14 @@ fn show_agent(ui: &mut Ui, row: &mut Row) {
     if let Some(program) = &row.agent.program {
         theme::note(ui, program.display().to_string());
     }
-    if !row.wanted {
-        return;
-    }
-    let provider = row.agent.provider;
-    let own = own_default(provider);
-    ui.horizontal(|ui| {
-        let models = &row.agent.models;
-        choose_model(ui, provider, &own, models, &mut row.choice);
-        ui.add_space(12.0);
-        choose_effort(ui, provider, &own, models, &mut row.choice);
-    });
-    let hint = format!("With \"{own}\", the program uses its own settings.");
-    theme::note(ui, hint);
 }
 
-/// Draws the choice of a model out of `models`. The `key` tells several of them apart, and `own` is
-/// what to show while nothing is chosen.
+/// Draws the choice of a model out of `models`. The `key` tells several of them apart. Only with `own`,
+/// which says what happens then, a person can choose none.
 pub(super) fn choose_model(
     ui: &mut Ui,
     key: &str,
-    own: &str,
+    own: Option<&str>,
     models: &[Model],
     choice: &mut ModelChoice,
 ) {
@@ -253,7 +238,8 @@ pub(super) fn choose_model(
         // The agent didn't tell, for example because it is too old.
         let label = ui.label(theme::strong("Model", 17.0));
         let mut text = choice.model.clone().unwrap_or_default();
-        let field = theme::field(TextEdit::singleline(&mut text)).hint_text(own);
+        let field =
+            theme::field(TextEdit::singleline(&mut text)).hint_text(own.unwrap_or("Its name"));
         ui.add(field.desired_width(170.0)).labelled_by(label.id);
         choice.model = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
         return;
@@ -267,14 +253,16 @@ pub(super) fn choose_model(
 pub(super) fn choose_effort(
     ui: &mut Ui,
     key: &str,
-    own: &str,
+    own: Option<&str>,
     models: &[Model],
     choice: &mut ModelChoice,
 ) {
     let chosen = models
         .iter()
         .find(|model| Some(&model.name) == choice.model.as_ref());
-    let efforts = match chosen.or(models.first()) {
+    let known = chosen.or(models.first());
+    // A model that names none would otherwise leave nothing to choose.
+    let efforts = match known.filter(|model| !model.efforts.is_empty()) {
         Some(model) => model.efforts.iter().map(String::as_str).collect(),
         None => vec!["low", "medium", "high", "xhigh"],
     };
@@ -287,17 +275,20 @@ pub(super) fn choose_effort(
     choose(ui, "Effort", key, own, &mut choice.effort, &efforts);
 }
 
-/// Draws a list called `title` that sets `value` to one of `options`, or to nothing.
+/// Draws a list called `title` that sets `value` to one of `options`, or to nothing if there is an `own`
+/// name for that.
 fn choose(
     ui: &mut Ui,
     title: &str,
     key: &str,
-    own: &str,
+    own: Option<&str>,
     value: &mut Option<String>,
     options: &[&str],
 ) {
     let label = ui.label(theme::strong(title, 17.0));
-    let shown = value.clone().unwrap_or_else(|| own.to_owned());
+    let shown = value
+        .clone()
+        .unwrap_or_else(|| own.unwrap_or(CHOOSE).to_owned());
     let width = if ui.layout().is_horizontal() {
         230.0
     } else {
@@ -308,7 +299,9 @@ fn choose(
         .truncate()
         .show_ui(ui, |ui| {
             ui.spacing_mut().interact_size.y = 34.0;
-            ui.selectable_value(value, None, own);
+            if let Some(own) = own {
+                ui.selectable_value(value, None, own);
+            }
             for option in options {
                 ui.selectable_value(value, Some((*option).to_owned()), *option);
             }

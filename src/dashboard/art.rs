@@ -1,6 +1,4 @@
 //! The giant with two heads. Claude is the orange one, Codex the blue one.
-//!
-//! Each picture was drawn as the SVG file next to it.
 
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use std::cell::RefCell;
@@ -64,14 +62,14 @@ const HEADS: [(bool, Mood, &[u8]); 8] = [
     ),
 ];
 
-/// The picture of the shoulders below both heads.
+/// The picture of the shoulders and necks below both heads.
 const BODY: &[u8] = include_bytes!("../../assets/giant/body.png");
 
 /// The size of the giant in the units of the drawing.
-const GIANT: Vec2 = vec2(520.0, 330.0);
+const GIANT: Vec2 = vec2(1168.0, 993.0);
 
 /// The size of a head in the same units.
-const HEAD: Vec2 = vec2(184.0, 180.0);
+const HEAD: Vec2 = vec2(529.0, 518.0);
 
 /// The most sizes of pictures that are kept, which is more than one screen ever shows.
 const KEPT: usize = 64;
@@ -163,7 +161,7 @@ impl Art {
         let scale = width / GIANT.x;
         let corner = room.right_bottom() - GIANT * scale;
         self.paint(ui, None, Rect::from_min_size(corner, GIANT * scale));
-        for (name, mood, left) in [("claude", claude, 84.0), ("codex", codex, 252.0)] {
+        for (name, mood, left) in [("claude", claude, 94.0), ("codex", codex, 542.0)] {
             let place = corner + vec2(left, 0.0) * scale;
             self.paint_head(ui, name, mood, Rect::from_min_size(place, HEAD * scale));
         }

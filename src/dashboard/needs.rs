@@ -636,5 +636,5 @@ impl Dashboard {
 
 /// Returns the width of the giant on a page that is `room` wide.
 pub(super) fn giant_width(room: f32) -> f32 {
-    (room * 0.36).clamp(180.0, 370.0)
+    (room * 0.3).clamp(150.0, 300.0)
 }

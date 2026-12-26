@@ -1,6 +1,5 @@
 //! The settings of the scheduler and of each project.
 
-use crate::model::ModelChoice;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -120,20 +119,10 @@ pub struct Provider {
     ///
     /// It has to be a real executable, not a script that starts one.
     pub program: Option<PathBuf>,
-    /// The default model of tasks, or `None` for what the program itself is set to.
+    /// A model from older settings. It is accepted so that they can still be read, but nothing uses it.
     pub model: Option<String>,
-    /// The default reasoning effort of tasks, or `None` for what the program itself is set to.
+    /// A reasoning effort from older settings, which nothing uses either.
     pub effort: Option<String>,
-}
-
-impl Provider {
-    /// Returns the model that tasks get unless the handoff or a person says otherwise.
-    pub fn default_choice(&self) -> ModelChoice {
-        ModelChoice {
-            model: self.model.clone(),
-            effort: self.effort.clone(),
-        }
-    }
 }
 
 /// The adapters built into this version.

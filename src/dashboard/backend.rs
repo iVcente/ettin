@@ -11,7 +11,7 @@ use crate::evidence::{self, CheckRecord};
 use crate::files;
 use crate::host;
 use crate::ipc::{self, Reply, Request};
-use crate::model::{ModelChoice, State};
+use crate::model::State;
 use crate::scheduler;
 use crate::setup::{self, Agent, Choice, Search, Wish};
 use crate::store::{Store, StoreError};
@@ -156,8 +156,6 @@ pub struct Options {
     pub projects: Vec<String>,
     /// The names of all providers.
     pub providers: Vec<String>,
-    /// The model that each provider uses unless somebody says otherwise.
-    pub defaults: BTreeMap<String, ModelChoice>,
 }
 
 /// News for the window.
@@ -366,13 +364,10 @@ impl Worker {
         let providers = settings
             .map(|settings| settings.providers)
             .unwrap_or_default();
-        let defaults = providers.iter();
-        let defaults = defaults.map(|(name, known)| (name.clone(), known.default_choice()));
         let options = Options {
             preferences: self.home.preferences()?,
             starts_with_windows: self.desktop.as_ref().map(Desktop::starts_with_windows),
             projects: self.home.projects(),
-            defaults: defaults.collect(),
             providers: providers.keys().cloned().collect(),
         };
         let known = self.options.as_ref();

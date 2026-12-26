@@ -57,9 +57,9 @@ const STEPS: [Step; 8] = [
         "claude",
         Mood::Awake,
         "The handoff decides about the model",
-        "A model or an effort that is written in the handoff always wins. If it names none, you can choose \
-        one when you let it start. Otherwise it gets the default: the one in the file config.toml if there \
-        is one, or else whatever Claude Code or Codex is set to.",
+        "You choose the model and the effort when you add a handoff. Agents are told to write both into the \
+        handoffs that they send. If one of them doesn't, that handoff uses the default of Claude Code or \
+        Codex.",
     ),
     (
         "codex",

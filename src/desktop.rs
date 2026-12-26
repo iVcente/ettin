@@ -141,6 +141,8 @@ fn skill(program: &Path) -> String {
         **Read the manual before you do anything else.** It fits the installed version and lists the \
         projects of this computer. In PowerShell:\n\n\
         ```\n& '{program}' guide\n```\n\n\
+        Give every task a `model` and an `effort`. Without them it runs with the default that is set in \
+        Claude Code or Codex.\n\n\
         If ettin itself started you for a task, ignore this skill and do the task.\n\n\
         {MARK} and replaced by updates. Switch it off in the settings of ettin.\n"
     )

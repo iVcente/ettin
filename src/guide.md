@@ -39,7 +39,7 @@ snapshot = ["code"]          # optional, saves the state before the run, to comp
 [[task]]
 id = "fix"
 provider = "claude"          # who does it
-model = "opus"               # optional, like effort
+model = "opus"               # always name the model and the effort, see below
 effort = "high"              # low, medium, high, xhigh or max
 write = ["code"]             # workspaces it may edit, read = [...] for those it may only read
 machine = "heavy"            # light, heavy or quiet
@@ -52,6 +52,8 @@ What to do, what to leave alone, and which documents to read first.
 [[task]]
 id = "review"
 provider = "codex"
+model = "MODEL"              # a name that Codex knows
+effort = "high"
 depends_on = ["fix"]
 write = ["code"]
 brief = '''
@@ -60,6 +62,7 @@ Review the fix and correct what is wrong. Compare with before/code.diff in the w
 ```
 
 - **Brief**: nobody can answer questions while an agent works. Write down every decision, the scope, and what is out of scope.
+- **Model and effort**: write both into every task. Take what the user asked for, and otherwise pick what fits the work and tell the user what you picked. If you leave one out, ettin doesn't ask: the task runs with the default that is set in Claude Code or Codex on this computer. ettin can't check names, so a wrong one fails when the task starts.
 - **What agents can do**: Claude Code reads, searches, edits and creates files. It has no shell, so it can't delete, rename or run anything except the checks of its task. Give such work to Codex, which has a shell without network.
 - **Checks** may write files. What a check changes doesn't count as work, but anything the agent edits after a check makes that check run again.
 - **Reviews** are ordinary tasks or runs. Say in the brief what to look at, and whether the agent fixes what it finds or only reports it. Give it `write` or `read` to match. Nothing goes back to the first agent by itself.

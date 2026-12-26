@@ -197,6 +197,8 @@ pub struct Dashboard {
     unfolded: bool,
     /// How long the page of the timeline was at most since a panel opened.
     reach: f32,
+    /// How many rows each lane of the timeline had at most since a panel opened.
+    rows: Vec<usize>,
     /// What that panel shows.
     tab: Tab,
     /// The run whose details are on the screen right now.
@@ -278,6 +280,7 @@ impl Dashboard {
             selected: None,
             unfolded: false,
             reach: 0.0,
+            rows: Vec::new(),
             tab: Tab::Details,
             shown: None,
             scroll: Scroll::default(),
@@ -387,8 +390,7 @@ impl Dashboard {
                 } => {
                     let mut after = self.state.clone();
                     let moved = provider.as_ref().map_or(Ok(()), |name| {
-                        let choice = self.options.defaults.get(name).cloned();
-                        engine::move_to(&mut after, run, name, choice.unwrap_or_default(), &limits)
+                        engine::move_to(&mut after, run, name, &limits)
                     });
                     let placed =
                         moved.and_then(|()| engine::arrange(&mut after, run, place.clone()));

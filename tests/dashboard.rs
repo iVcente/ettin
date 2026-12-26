@@ -101,7 +101,20 @@ fn menu(harness: &mut Harness<'_, Dashboard>, project: &str, choice: &str) {
 }
 
 /// Picks `choice` in the list called `label`.
+#[track_caller]
 fn pick(harness: &mut Harness<'_, Dashboard>, label: &str, choice: &str) {
+    // The models only appear once the agent program told which ones there are.
+    let started = Instant::now();
+    while harness
+        .query_by_role_and_label(Role::ComboBox, label)
+        .is_none()
+    {
+        if started.elapsed() > PATIENCE {
+            give_up(harness, &format!("the list '{label}' never appeared"));
+        }
+        thread::sleep(Duration::from_millis(20));
+        harness.step();
+    }
     let list = harness.get_by_role_and_label(Role::ComboBox, label);
     list.scroll_to_me();
     harness.run_steps(3);
@@ -469,6 +482,10 @@ fn people_can_add_and_move_handoffs() {
         click(window, "Add a handoff");
         type_into(window, Role::TextInput, "Name", title);
         type_into(window, Role::MultilineTextInput, "Description", brief);
+        wait_for_text(window, "It needs a model.");
+        pick(window, "Model", "small");
+        wait_for_text(window, "It needs an effort.");
+        pick(window, "Effort", "low");
     };
 
     let script = "```script\n[[attempt]]\ncheck = ['build']\n```\n\n";
@@ -534,10 +551,20 @@ fn people_can_add_and_move_handoffs() {
     click(&mut window, "Put it on the timeline");
     wait_for_text(&mut window, "go?");
     drag(&mut window, "Update the packages", 330.0, 0.0);
+    // The other agent has other models, so both are asked for again.
+    drag(&mut window, "Update the packages", 0.0, 168.0);
+    wait_for_text(&mut window, "It needs a model.");
+    picture(&mut window, "placed-other");
+    drag(&mut window, "Update the packages", 0.0, -168.0);
+    pick(&mut window, "Model", "large");
+    wait_for_text(&mut window, "It needs an effort.");
+    pick(&mut window, "Effort", "high");
     picture(&mut window, "placed");
     click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| state.runs.len() == 4);
-    let start = saved(&fixture).runs["update-the-packages"].start_at;
+    let packages = &saved(&fixture).runs["update-the-packages"];
+    assert_eq!(packages.tasks[0].choice.to_string(), "large, high effort");
+    let start = packages.start_at;
     assert!(start.is_some_and(|start| start > fixture.clock.now()));
     picture(&mut window, "timeline");
 
@@ -586,6 +613,8 @@ fn people_can_add_and_move_handoffs() {
         " Really.",
     );
     pick(&mut window, "Model", "small");
+    // It doesn't know the effort that the other model had.
+    pick(&mut window, "Effort", "low");
     picture(&mut window, "change");
     // What was typed is still there after a look at the details.
     click(&mut window, "Details");
@@ -596,7 +625,7 @@ fn people_can_add_and_move_handoffs() {
         run.tasks[0].spec.brief.contains("Really.")
     });
     let packages = saved(&fixture).runs["update-the-packages"].clone();
-    assert_eq!(packages.tasks[0].choice.model.as_deref(), Some("small"));
+    assert_eq!(packages.tasks[0].choice.to_string(), "small, low effort");
 
     // To the row below, which runs at the same time as the first one.
     click(&mut window, "alpha");
@@ -1100,19 +1129,23 @@ fn handoffs_can_run_side_by_side() {
         type_into(window, Role::TextInput, "Name", title);
         let brief = "```script\n[[attempt]]\ncheck = ['build']\n```";
         type_into(window, Role::MultilineTextInput, "Description", brief);
+        pick(window, "Model", "small");
+        pick(window, "Effort", "low");
     };
     add(&mut window, "Write the credits");
     click(&mut window, "Put it on the timeline");
     wait_for_text(&mut window, "go?");
     // Three rows are in use, and it needs another one to start at once.
-    drag(&mut window, "Write the credits", 0.0, 348.0);
+    drag(&mut window, "Write the credits", 0.0, 320.0);
     picture(&mut window, "parallel-place");
     click(&mut window, "Add it here");
     wait_for_state(&mut window, &fixture, |state| {
         let run = state.runs.get("write-the-credits");
         run.is_some_and(|run| run.is_done())
     });
-    assert!(saved(&fixture).runs["write-the-credits"].parallel);
+    let credits = saved(&fixture).runs["write-the-credits"].clone();
+    assert!(credits.parallel);
+    assert_eq!(credits.tasks[0].spec.provider, "claude");
 
     let after = named("texts", "Translate the texts", &slow);
     let file = fixture.path("alpha", "handoff.toml");
@@ -1123,7 +1156,8 @@ fn handoffs_can_run_side_by_side() {
     click(&mut window, "Start it next to the others");
     wait_for_text(&mut window, "4 working");
     picture(&mut window, "parallel-timeline");
-    click(&mut window, "Add the sounds");
+    // The others stand in rows of their own, which already says it.
+    click(&mut window, "Translate the texts");
     wait_for_text(&mut window, "It runs at the same time as others.");
     wait_for_text(&mut window, "Ran next to");
     picture(&mut window, "parallel-details");
@@ -1164,6 +1198,8 @@ fn the_timeline_stays_where_it_is() {
         "Description",
         "```script\n[[attempt]]\ncheck = ['build']\n```",
     );
+    pick(&mut window, "Model", "small");
+    pick(&mut window, "Effort", "low");
     click(&mut window, "Put it on the timeline");
     wait_for_text(&mut window, "go?");
     assert_eq!(left(&window, "six"), last);
@@ -1409,6 +1445,8 @@ fn a_full_timeline_scrolls_smoothly() {
         "Description",
         "More.",
     );
+    pick(&mut window, "Model", "small");
+    pick(&mut window, "Effort", "low");
     click(&mut window, "Put it on the timeline");
     wait_for_text(&mut window, "go?");
     window.run_steps(5);
@@ -1534,6 +1572,44 @@ fn the_panel_stays_where_it_is() {
         open(&mut window, title);
         assert_eq!(places(&window), scrolled, "{title}");
     }
+    stop(&mut window, server);
+}
+
+/// Checks that the open panel stays where it is when work in a row above it ends.
+#[test]
+fn ending_rows_leave_the_panel_in_place() {
+    let fixture = Fixture::new();
+    let mut scheduler = fixture.open();
+    let gates = ["long", "short"].map(|run| fixture.path("alpha", run));
+    for (run, gate) in ["long", "short"].into_iter().zip(&gates) {
+        let work = format!("[[attempt]]\nwait_for = '{}'", gate.display());
+        let text = named(run, run, &task("a", "claude", "", &work));
+        let text = text.replacen("title", "parallel = true\ntitle", 1);
+        submit(&mut scheduler, &text);
+        common::approve(&mut scheduler, run);
+    }
+    drop(scheduler);
+    let server = serve(&fixture);
+    let mut window = open(&fixture);
+    wait_until_online(&mut window);
+    wait_for_text(&mut window, "2 working");
+    let top = |window: &Harness<'_, Dashboard>, label: &str| {
+        let found = window.get_all_by_label(label).next().unwrap();
+        found.rect().top()
+    };
+    picture(&mut window, "rows");
+    let rows = ["long", "short"].map(|run| top(&window, run));
+    window.get_by_role_and_label(Role::Button, "long").click();
+    window.run_steps(10);
+    assert!(rows[0] < rows[1], "{rows:?}");
+    let before = top(&window, "Model");
+    fs::write(&gates[1], "").unwrap();
+    wait_for_state(&mut window, &fixture, |state| state.runs["short"].is_done());
+    window.run_steps(30);
+    picture(&mut window, "row-ended");
+    assert_eq!(top(&window, "Model"), before);
+    fs::write(&gates[0], "").unwrap();
+    wait_for_state(&mut window, &fixture, |state| state.runs["long"].is_done());
     stop(&mut window, server);
 }
 

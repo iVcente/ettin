@@ -293,8 +293,8 @@ pub fn remove_project(state: &mut State, project: &str) {
 
 /// Records that a person approved the plan with `digest`. Approving again opens a new time window.
 ///
-/// The first approval also fixes the models. The `choices` replace the defaults of the tasks they
-/// name, but never what the handoff says.
+/// The first approval also fixes the models. The `choices` are for the tasks they name, but never replace
+/// what the handoff says.
 ///
 /// # Errors
 ///
@@ -616,8 +616,6 @@ fn reorder(state: &mut State, order: &[String]) {
 
 /// Changes the title of `run` and the instructions of its only task, as long as it wasn't started.
 ///
-/// A new `choice` of the model comes with what fills its gaps.
-///
 /// # Errors
 ///
 /// Returns an error if the run doesn't exist, was started or cancelled, or has several tasks, or if
@@ -627,9 +625,9 @@ pub fn revise(
     run: &str,
     title: &str,
     brief: &str,
-    choice: Option<(ModelChoice, ModelChoice)>,
+    choice: Option<ModelChoice>,
 ) -> Result<(), EngineError> {
-    if let Some(problem) = choice.as_ref().and_then(|(wanted, _)| wanted.problem()) {
+    if let Some(problem) = choice.as_ref().and_then(ModelChoice::problem) {
         return Err(EngineError::BadChoice(problem));
     }
     let run = unstarted_run_mut(state, run)?;
@@ -637,8 +635,8 @@ pub fn revise(
         return Err(EngineError::SeveralTasks(run.id.clone()));
     };
     task.spec.brief = brief.to_owned();
-    if let Some((wanted, default)) = choice {
-        task.choice = wanted.or(&default);
+    if let Some(wanted) = choice {
+        task.choice = wanted.clone();
         task.spec.wanted = wanted;
     }
     run.title = title.to_owned();
@@ -656,7 +654,7 @@ fn unstarted_run_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Run, 
 
 /// Gives a task that isn't done to another provider, which goes on with the files as they are.
 ///
-/// A model belongs to one provider, so the task gets the `default` of the new one.
+/// A model belongs to one provider, so the new one uses what its program is set to.
 ///
 /// # Errors
 ///
@@ -667,7 +665,6 @@ pub fn hand_over(
     run: &str,
     task: &str,
     provider: &str,
-    default: ModelChoice,
     limits: &Limits,
 ) -> Result<(), EngineError> {
     open_run_mut(state, run)?;
@@ -686,7 +683,7 @@ pub fn hand_over(
         let task = task_mut(state, run, task)?;
         task.spec.provider = provider.to_owned();
         task.spec.wanted = ModelChoice::default();
-        task.choice = default;
+        task.choice = ModelChoice::default();
         task.not_before = None;
         task.launch_failures = 0;
         task.transient_failures = 0;
@@ -709,7 +706,6 @@ pub fn move_to(
     state: &mut State,
     run: &str,
     provider: &str,
-    default: ModelChoice,
     limits: &Limits,
 ) -> Result<(), EngineError> {
     let mut tasks = run_mut(state, run)?.tasks.iter();
@@ -717,7 +713,7 @@ pub fn move_to(
     match open.filter(|task| task.spec.provider != provider) {
         Some(task) => {
             let task = task.spec.id.clone();
-            hand_over(state, run, &task, provider, default, limits)
+            hand_over(state, run, &task, provider, limits)
         }
         None => Ok(()),
     }

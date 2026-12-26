@@ -246,7 +246,7 @@ fn own_files_are_out_of_reach() {
     ));
 }
 
-/// Checks who decides about the model: the handoff, then the person who approves, then the settings.
+/// Checks who decides about the model: the handoff, then the person who approves, and never old settings.
 #[test]
 fn models_are_chosen_in_order() {
     let fixture = real_adapters();
@@ -296,7 +296,7 @@ fn models_are_chosen_in_order() {
         ("fixed", Some("opus"), Some("high")),
         ("chosen", Some("haiku"), Some("high")),
         ("usual", None, None),
-        ("default", Some("sonnet"), Some("low")),
+        ("default", None, None),
     ] {
         let folder = fixture.attempt(&format!("night/{id}/1"));
         let launch: Launch = files::read_json(&host::launch_file(&folder))

@@ -159,6 +159,8 @@ struct Places {
     rows: Vec<usize>,
     /// How many rows every lane has.
     heights: Vec<usize>,
+    /// How many rows every lane has room for, if that is more.
+    room: Vec<usize>,
     /// The first column of what hasn't started.
     now: usize,
     /// The first column after each time.
@@ -168,8 +170,10 @@ struct Places {
 impl Places {
     /// Returns the upper edge of `lane` below the times, or the lower edge of the last one.
     fn top(&self, lane: usize) -> f32 {
-        let above = self.heights.iter().take(lane);
+        let above = self.heights.iter().enumerate().take(lane);
+        let room = |lane| self.room.get(lane).copied().unwrap_or_default();
         above
+            .map(|(lane, rows)| *rows.max(&room(lane)))
             .map(|rows| ABOVE + ROW * (rows - 1) as f32 + CLIP.y + BELOW)
             .sum()
     }
@@ -808,7 +812,16 @@ impl Dashboard {
         let lanes = self.lanes(project);
         let items = self.items(project, &lanes, mode, now);
         let marks = self.marks(project, now);
-        let places = arrange(&items, lanes.len(), &marks);
+        let mut places = arrange(&items, lanes.len(), &marks);
+        if self.selected.is_none() || self.scroll.project != project {
+            self.rows.clear();
+        }
+        // A row that ends would otherwise pull the open panel up, away from the pointer.
+        self.rows.resize(lanes.len(), 0);
+        for (most, rows) in self.rows.iter_mut().zip(&places.heights) {
+            *most = (*most).max(*rows);
+        }
+        places.room.clone_from(&self.rows);
         let height = TOP + places.top(lanes.len());
         let full = vec2(ui.available_width(), height);
         let (all, _) = ui.allocate_exact_size(full, Sense::hover());

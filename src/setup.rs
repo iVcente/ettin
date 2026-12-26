@@ -97,12 +97,6 @@ pub fn find_agents(search: Search) -> Vec<Agent> {
 pub struct Choice {
     /// The adapter.
     pub adapter: AdapterKind,
-    /// The model, or `None` for what the program itself is set to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The reasoning effort, or `None` for what the program itself is set to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
 }
 
 /// The first `config.toml` of an installation.
@@ -358,8 +352,6 @@ mod tests {
         std::fs::write(game.join("Game.uproject"), "").unwrap();
         let choice = Choice {
             adapter: AdapterKind::Claude,
-            model: Some("opus".to_owned()),
-            effort: None,
         };
         let providers = BTreeMap::from([("claude".to_owned(), choice)]);
         assert!(write_settings(&home, &BTreeMap::new()).is_err());
@@ -367,10 +359,7 @@ mod tests {
         let settings = home.settings().unwrap();
         assert_eq!(settings.machine.heavy_programs, HEAVY_PROGRAMS);
         let claude = &settings.providers["claude"];
-        assert_eq!(
-            (claude.model.as_deref(), &claude.program),
-            (Some("opus"), &None)
-        );
+        assert_eq!((&claude.model, &claude.program), (&None, &None));
         assert!(matches!(
             write_settings(&home, &providers),
             Err(SetupError::Exists(_))

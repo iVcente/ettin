@@ -108,7 +108,7 @@ fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice, models: &
                 ui.label("Model");
                 ui.label(model);
             }
-            None => choose_model(ui, &spec.id, &own, models, choice),
+            None => choose_model(ui, &spec.id, Some(&own), models, choice),
         }
         ui.add_space(12.0);
         match &spec.wanted.effort {
@@ -116,7 +116,7 @@ fn show_choice(ui: &mut Ui, spec: &TaskSpec, choice: &mut ModelChoice, models: &
                 ui.label("Effort");
                 ui.label(effort);
             }
-            None => choose_effort(ui, &spec.id, &own, models, choice),
+            None => choose_effort(ui, &spec.id, Some(&own), models, choice),
         }
         if !spec.wanted.is_empty() {
             theme::note(ui, "set by the handoff");

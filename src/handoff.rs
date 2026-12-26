@@ -302,10 +302,7 @@ pub fn resolve(
         snapshot,
         window_hours: handoff.window_hours,
         control: RunControl::Active,
-        tasks: specs
-            .into_iter()
-            .map(|spec| new_task(spec, providers))
-            .collect(),
+        tasks: specs.into_iter().map(new_task).collect(),
     })
 }
 
@@ -523,13 +520,9 @@ fn digest(handoff: &Handoff, specs: &[TaskSpec], documents: &Documents) -> Strin
 }
 
 /// Returns the progress record of a task that was never tried.
-///
-/// The defaults in `providers` are copied, so later changes of the settings don't alter a plan.
-fn new_task(spec: TaskSpec, providers: &BTreeMap<String, Provider>) -> Task {
-    let default = providers.get(&spec.provider);
-    let default = default.map_or_else(ModelChoice::default, Provider::default_choice);
+fn new_task(spec: TaskSpec) -> Task {
     Task {
-        choice: spec.wanted.or(&default),
+        choice: spec.wanted.clone(),
         spec,
         status: TaskStatus::Pending,
         attempts: 0,

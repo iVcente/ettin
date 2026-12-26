@@ -714,11 +714,8 @@ impl Scheduler {
                 provider,
                 place,
             } => {
-                let known = provider.map(|name| {
-                    let known = self.settings.providers.get(&name);
-                    (known.map(Provider::default_choice), name)
-                });
-                if let Some((None, name)) = &known {
+                let is_known = |name: &&String| self.settings.providers.contains_key(*name);
+                if let Some(name) = provider.as_ref().filter(|name| !is_known(name)) {
                     let problem = format!("there is no provider '{name}'");
                     return Ok(Reply::error(ErrorCode::NotFound, problem));
                 }
@@ -726,8 +723,8 @@ impl Scheduler {
                 let place = |state: &mut State| {
                     // Both happen or none, and it can't start in between.
                     let mut after = state.clone();
-                    if let Some((Some(default), name)) = known {
-                        engine::move_to(&mut after, &run, &name, default, &limits)?;
+                    if let Some(name) = provider {
+                        engine::move_to(&mut after, &run, &name, &limits)?;
                     }
                     engine::arrange(&mut after, &run, place)?;
                     *state = after;
@@ -742,10 +739,6 @@ impl Scheduler {
                 brief,
                 choice,
             } => {
-                let task = self.state.runs.get(&run).and_then(|run| run.tasks.first());
-                let known = task.and_then(|task| self.settings.providers.get(&task.spec.provider));
-                let default = known.map(Provider::default_choice).unwrap_or_default();
-                let choice = choice.map(|choice| (choice, default));
                 let message = format!("Handoff '{run}' is changed.");
                 (
                     self.commit(|state| engine::revise(state, &run, &title, &brief, choice))?,
@@ -758,16 +751,13 @@ impl Scheduler {
                 task,
                 provider,
             } => {
-                let Some(known) = self.settings.providers.get(&provider) else {
+                if !self.settings.providers.contains_key(&provider) {
                     let problem = format!("there is no provider '{provider}'");
                     return Ok(Reply::error(ErrorCode::NotFound, problem));
-                };
-                let default = known.default_choice();
+                }
                 let message = format!("{provider} takes over task '{task}' of handoff '{run}'.");
                 (
-                    self.commit(|state| {
-                        engine::hand_over(state, &run, &task, &provider, default, &limits)
-                    })?,
+                    self.commit(|state| engine::hand_over(state, &run, &task, &provider, &limits))?,
                     message,
                 )
             }

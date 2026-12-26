@@ -50,6 +50,8 @@ pub(super) struct Form {
     old: Fields,
     /// The place of a new handoff, while the timeline is open to choose it.
     pub(super) place: Option<Arrangement>,
+    /// Whether the place gave it to another agent, so that the timeline asks for the model too.
+    moved: bool,
     /// Where a chosen file arrives while the system dialog is open.
     chosen: Option<Receiver<Option<Chosen>>>,
     /// Whether it was sent and no answer came yet.
@@ -66,6 +68,7 @@ impl Form {
             old: fields.clone(),
             fields,
             place: None,
+            moved: false,
             chosen: None,
             saving: false,
         }
@@ -85,6 +88,10 @@ impl Form {
             Some("It needs a name.")
         } else if self.fields.brief.trim().is_empty() {
             Some("It needs a description.")
+        } else if self.fields.choice.model.is_none() {
+            Some("It needs a model.")
+        } else if self.fields.choice.effort.is_none() {
+            Some("It needs an effort.")
         } else {
             None
         }
@@ -109,20 +116,12 @@ impl Dashboard {
     }
 
     /// Returns what the form shows for `run`, whose first task is `task`.
-    fn fields_of(&self, run: &Run, task: &Task) -> Fields {
-        let default = self.options.defaults.get(&task.spec.provider);
-        let default = default.cloned().unwrap_or_default();
-        let own = |own: &Option<String>, usual: &Option<String>| {
-            own.clone().filter(|own| usual.as_ref() != Some(own))
-        };
+    fn fields_of(run: &Run, task: &Task) -> Fields {
         Fields {
             title: run.title.clone(),
             brief: task.spec.brief.clone(),
             provider: task.spec.provider.clone(),
-            choice: ModelChoice {
-                model: own(&task.choice.model, &default.model),
-                effort: own(&task.choice.effort, &default.effort),
-            },
+            choice: task.choice.clone(),
         }
     }
 
@@ -131,7 +130,7 @@ impl Dashboard {
         let Some(task) = run.tasks.first() else {
             return;
         };
-        let current = self.fields_of(run, task);
+        let current = Self::fields_of(run, task);
         // It is taken out, so that it can use the rest of the dashboard.
         let known = self.drafts.remove(&run.id);
         // Without any changes in the form it follows the handoff, which can move meanwhile.
@@ -275,13 +274,6 @@ impl Dashboard {
     fn show_model_choice(&self, ui: &mut Ui, form: &mut Fields) {
         let models = self.models.get(&form.provider);
         let models = models.map_or(&[][..], Vec::as_slice);
-        let default = self.options.defaults.get(&form.provider);
-        let own = |known: Option<&String>| match known {
-            Some(name) => format!("Default ({name})"),
-            None => "Default".to_owned(),
-        };
-        let model = own(default.and_then(|known| known.model.as_ref()));
-        let effort = own(default.and_then(|known| known.effort.as_ref()));
         ui.columns(2, |columns| {
             for ui in columns.iter_mut() {
                 ui.spacing_mut().interact_size.y = ROW;
@@ -290,8 +282,8 @@ impl Dashboard {
                 return;
             };
             let key = &form.provider;
-            choose_model(left, key, &model, models, &mut form.choice);
-            choose_effort(right, key, &effort, models, &mut form.choice);
+            choose_model(left, key, None, models, &mut form.choice);
+            choose_effort(right, key, None, models, &mut form.choice);
         });
     }
 
@@ -361,6 +353,7 @@ impl Dashboard {
             form.fields.provider = provider;
             // A model belongs to one agent.
             form.fields.choice = ModelChoice::default();
+            form.moved = true;
         }
         form.place = Some(place);
     }
@@ -381,7 +374,21 @@ impl Dashboard {
             );
         }
         ui.add_space(12.0);
-        let ready = self.is_online() && self.form.as_ref().is_some_and(|form| !form.saving);
+        let moved = self.form.as_ref().filter(|form| form.moved);
+        if let Some(mut fields) = moved.map(|form| form.fields.clone()) {
+            ui.scope(|ui| {
+                ui.set_max_width(464.0);
+                self.show_model_choice(ui, &mut fields);
+            });
+            ui.add_space(12.0);
+            if let Some(form) = &mut self.form {
+                form.fields = fields;
+            }
+        }
+        let missing = self.form.as_ref().and_then(Form::missing);
+        let ready = missing.is_none()
+            && self.is_online()
+            && self.form.as_ref().is_some_and(|form| !form.saving);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(ready, |ui| {
                 if theme::action(ui, "Add it here").clicked() {
@@ -392,6 +399,10 @@ impl Dashboard {
                 && let Some(form) = &mut self.form
             {
                 form.place = None;
+                form.moved = false;
+            }
+            if let Some(missing) = missing {
+                theme::note(ui, missing);
             }
         });
     }
